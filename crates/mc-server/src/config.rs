@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -8,6 +9,8 @@ use std::{
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::game_state::{Difficulty, GameMode, GameRules};
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -16,6 +19,7 @@ pub struct Config {
     pub login: LoginConfig,
     pub play: PlayConfig,
     pub world: WorldConfig,
+    pub game: GameConfig,
     pub logging: LoggingConfig,
 }
 
@@ -61,6 +65,51 @@ pub struct WorldConfig {
     pub spawn_x: f64,
     pub spawn_y: f64,
     pub spawn_z: f64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GameConfig {
+    /// Game mode for players joining for the first time.
+    pub default_game_mode: GameMode,
+    /// Applied at every start unless the stored difficulty is locked.
+    pub difficulty: Difficulty,
+    pub hardcore: bool,
+    /// World seed (read by terrain generation).
+    pub seed: i64,
+    /// Radius (blocks) around spawn where non-operators may not build.
+    pub spawn_protection: u32,
+    /// Initial game rules, applied only when a world has no level.json yet.
+    pub gamerules: BTreeMap<String, toml::Value>,
+}
+
+impl Default for GameConfig {
+    fn default() -> Self {
+        Self {
+            default_game_mode: GameMode::Survival,
+            difficulty: Difficulty::Normal,
+            hardcore: false,
+            seed: 0,
+            spawn_protection: 16,
+            gamerules: BTreeMap::new(),
+        }
+    }
+}
+
+impl GameConfig {
+    /// Configured game rules as `(name, text value)` pairs.
+    pub fn gamerule_strings(&self) -> Vec<(String, String)> {
+        self.gamerules
+            .iter()
+            .map(|(name, value)| {
+                let text = match value {
+                    toml::Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                (name.clone(), text)
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -207,6 +256,12 @@ impl Config {
                 "world spawn is outside the supported bounds",
             ));
         }
+        let mut rules = GameRules::default();
+        for (name, value) in self.game.gamerule_strings() {
+            rules
+                .set(&name, &value)
+                .map_err(|error| ConfigError::InvalidRule(error.to_string()))?;
+        }
         Ok(())
     }
 }
@@ -219,6 +274,8 @@ pub enum ConfigError {
     Parse(#[from] toml::de::Error),
     #[error("invalid configuration: {0}")]
     Invalid(&'static str),
+    #[error("invalid game rule in [game.gamerules]: {0}")]
+    InvalidRule(String),
 }
 
 #[cfg(test)]
@@ -228,6 +285,47 @@ mod tests {
     #[test]
     fn defaults_are_valid() {
         Config::default().validate().unwrap();
+    }
+
+    #[test]
+    fn game_section_defaults_when_missing() {
+        let config: Config = toml::from_str("[network]
+max_connections = 5
+").unwrap();
+        assert_eq!(config.game.default_game_mode, GameMode::Survival);
+        assert_eq!(config.game.difficulty, Difficulty::Normal);
+        assert!(!config.game.hardcore);
+        assert_eq!(config.game.seed, 0);
+        assert_eq!(config.game.spawn_protection, 16);
+        assert!(config.game.gamerules.is_empty());
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn game_section_parses_and_validates_rules() {
+        let config: Config = toml::from_str(
+            "[game]
+default_game_mode = \"creative\"
+difficulty = \"hard\"
+hardcore = true
+seed = -42
+spawn_protection = 0
+[game.gamerules]
+keepInventory = true
+spawnRadius = 3
+",
+        )
+        .unwrap();
+        assert_eq!(config.game.default_game_mode, GameMode::Creative);
+        assert_eq!(config.game.difficulty, Difficulty::Hard);
+        assert_eq!(config.game.seed, -42);
+        config.validate().unwrap();
+
+        let bad: Config =
+            toml::from_str("[game.gamerules]
+keepInventory = 3
+").unwrap();
+        assert!(matches!(bad.validate(), Err(ConfigError::InvalidRule(_))));
     }
 
     #[test]

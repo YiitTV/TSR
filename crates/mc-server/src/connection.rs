@@ -24,7 +24,10 @@ use tracing::{debug, info, warn};
 
 use crate::{
     Config,
+    container,
     authentication::{AuthenticationError, LoginService, offline_uuid, valid_username},
+    game_state::{GameMode, GameState, GameSync},
+    players::{self, JoinInfo, PlayerRegistry},
     survival, terrain,
     world::{PlayerState, World, WorldError, valid_position},
 };
@@ -49,6 +52,8 @@ pub async fn handle(
     config: Arc<Config>,
     login: Arc<LoginService>,
     world: Arc<World>,
+    players: Arc<PlayerRegistry>,
+    game: Arc<GameState>,
     peer_ip: IpAddr,
 ) -> Result<(), ConnectionError> {
     stream.set_nodelay(true)?;
@@ -92,7 +97,7 @@ pub async fn handle(
             timeout(config.login_timeout(), handle_configuration(&mut transport))
                 .await
                 .map_err(|_| ConnectionError::Timeout)??;
-            handle_play(&mut transport, &config, &profile, world).await
+            handle_play(&mut transport, &config, &profile, world, players, game).await
         }
     }
 }
@@ -274,12 +279,23 @@ async fn handle_play(
     config: &Config,
     profile: &GameProfile,
     world: Arc<World>,
+    players: Arc<PlayerRegistry>,
+    game: Arc<GameState>,
 ) -> Result<(), ConnectionError> {
+    let entity_id = players.allocate_entity_id();
     let mut state = world.load_player(profile.uuid).await?;
     if state.health <= 0.0 {
         state = world.spawn_state();
     }
+    // Players with no saved progress get the configured default game mode.
+    if state == world.spawn_state() {
+        state.game_mode = config.game.default_game_mode.id();
+    }
+    let game_rx_initial = game.snapshot();
     let login = PlayLogin {
+        entity_id,
+        hardcore: config.game.hardcore,
+        enable_respawn_screen: !game_rx_initial.rules.immediate_respawn(),
         max_players: config.status.max_players,
         view_distance: config.play.view_distance,
         simulation_distance: config.play.simulation_distance,
@@ -303,28 +319,24 @@ async fn handle_play(
         )
         .await?;
     transport
-        .write_frame(play::SERVER_ABILITIES_ID, &play::encode_abilities())
+        .write_frame(
+            play::SERVER_ABILITIES_ID,
+            &play::encode_abilities_flags(
+                GameMode::from_id(state.game_mode).unwrap_or_default().ability_flags(),
+            ),
+        )
         .await?;
+    let mut game_sync = GameSync::new();
+    for (id, payload) in game_sync.packets(&game_rx_initial, true) {
+        transport.write_frame(id, &payload).await?;
+    }
     transport
         .write_frame(
             play::SERVER_UPDATE_HEALTH_ID,
             &play::encode_health(state.health, state.food, state.saturation),
         )
         .await?;
-    for (index, slot) in state.inventory.hotbar.iter().enumerate() {
-        transport
-            .write_frame(
-                play::SERVER_SET_PLAYER_INVENTORY_ID,
-                &play::encode_player_inventory_slot(index as i32, slot.item_id, slot.count),
-            )
-            .await?;
-    }
-    transport
-        .write_frame(
-            play::SERVER_HELD_ITEM_SLOT_ID,
-            &play::encode_held_item_slot(state.inventory.selected),
-        )
-        .await?;
+    container::send_inventory(transport, &state.inventory).await?;
     let position = play::PlayerPosition {
         teleport_id: 1,
         x: state.x,
@@ -356,6 +368,12 @@ async fn handle_play(
     let mut timer = interval(keep_alive_interval);
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut survival_timer = interval(std::time::Duration::from_millis(50));
+    let mut game_rx = game.subscribe();
+    let mut game_time_timer = tokio::time::interval_at(
+        Instant::now() + std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(1),
+    );
+    game_time_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     survival_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut next_keep_alive = 1_i64;
     let mut pending_keep_alive: Option<(i64, Instant)> = None;
@@ -364,10 +382,31 @@ async fn handle_play(
     let mut fall_distance = 0.0_f64;
     let mut sprinting = false;
     let mut sneaking = false;
+    let mut containers = container::Session::new(container::ChestStore::shared(&config.world.path));
     let mut active_dig = None;
+    let mut sent_pose = (false, false);
+    let mut outbound = players.join(JoinInfo {
+        entity_id,
+        uuid: profile.uuid,
+        username: profile.username.clone(),
+        properties: profile.properties.clone(),
+        game_mode: state.game_mode,
+        x: state.x,
+        y: state.y,
+        z: state.z,
+        yaw: state.yaw,
+        pitch: state.pitch,
+    })?;
+    players.broadcast_system_message(&format!("{} joined the game", profile.username));
     let result = async {
         loop {
             tokio::select! {
+                packet = outbound.recv() => {
+                    let Some(packet) = packet else {
+                        return Ok(());
+                    };
+                    transport.write_frame(packet.id, &packet.payload).await?;
+                }
                 _ = timer.tick() => {
                     if let Some((_, sent_at)) = pending_keep_alive {
                         if sent_at.elapsed() >= keep_alive_interval * 3 {
@@ -382,7 +421,7 @@ async fn handle_play(
                     next_keep_alive = next_keep_alive.wrapping_add(1);
                 }
                 _ = survival_timer.tick() => {
-                    let update = survival::tick(&mut state);
+                    let update = survival::tick(&mut state, survival::SurvivalRules::from(&game.snapshot()));
                     if update.sync_health {
                         transport.write_frame(
                             play::SERVER_UPDATE_HEALTH_ID,
@@ -399,6 +438,18 @@ async fn handle_play(
                             ),
                         ).await?;
                         active_dig = None;
+                    }
+                }
+                _ = game_time_timer.tick() => {
+                    for (id, payload) in game_sync.packets(&game.snapshot(), true) {
+                        transport.write_frame(id, &payload).await?;
+                    }
+                }
+                changed = game_rx.changed() => {
+                    if changed.is_ok() {
+                        for (id, payload) in game_sync.packets(&game.snapshot(), true) {
+                            transport.write_frame(id, &payload).await?;
+                        }
                     }
                 }
                 frame = transport.read_frame() => {
@@ -434,13 +485,16 @@ async fn handle_play(
                                 config.play.view_distance,
                                 &mut loaded_chunks,
                                 next_teleport,
+                                game.snapshot().rules.keep_inventory(),
                             ).await?;
+                            players.teleport(entity_id, state.x, state.y, state.z, state.yaw, state.pitch);
                             pending_teleport = Some(next_teleport);
                             next_teleport = next_teleport.wrapping_add(1).max(1);
                             fall_distance = 0.0;
                             sprinting = false;
                             sneaking = false;
                             active_dig = None;
+                            containers.reset();
                         } else if !(0..=1).contains(&action) {
                             return Err(CodecError::InvalidValue("invalid client command").into());
                         }
@@ -467,12 +521,21 @@ async fn handle_play(
                         }
                         let dig = play::BlockDig::decode(&frame.payload)?;
                         handle_block_dig(transport, &world, &mut state, &mut active_dig, dig).await?;
+                        broadcast_block(&players, &world, entity_id, dig.x, dig.y, dig.z).await;
                     } else if frame.id == play::CLIENT_BLOCK_PLACE_ID {
                         if pending_teleport.is_some() {
                             return Err(ConnectionError::ActionBeforeTeleport);
                         }
                         let place = play::BlockPlace::decode(&frame.payload)?;
+                        if containers
+                            .try_open_block(transport, &world, &mut state, sneaking, &place)
+                            .await?
+                        {
+                            continue;
+                        }
                         handle_block_place(transport, &world, &mut state, place).await?;
+                        let (target_x, target_y, target_z) = place_target(&place);
+                        broadcast_block(&players, &world, entity_id, target_x, target_y, target_z).await;
                     } else if frame.id == play::CLIENT_HELD_ITEM_SLOT_ID {
                         let mut reader = PacketReader::new(&frame.payload);
                         let slot = reader.read_i16()?;
@@ -481,6 +544,12 @@ async fn handle_play(
                             return Err(CodecError::InvalidValue("invalid hotbar slot").into());
                         }
                         state.inventory.selected = slot as u8;
+                    } else if frame.id == play::CLIENT_CONTAINER_CLICK_ID {
+                        containers.handle_click(transport, &mut state, &frame.payload).await?;
+                    } else if frame.id == play::CLIENT_CONTAINER_CLOSE_ID {
+                        containers.handle_close(transport, &mut state, &frame.payload).await?;
+                    } else if frame.id == play::CLIENT_SET_CREATIVE_SLOT_ID {
+                        containers.handle_creative(transport, &mut state, &frame.payload).await?;
                     } else if frame.id == play::CLIENT_CHUNK_BATCH_RECEIVED_ID {
                         let mut reader = PacketReader::new(&frame.payload);
                         let chunks_per_tick = reader.read_f32()?;
@@ -496,7 +565,13 @@ async fn handle_play(
                             (state.x.floor() as i32).div_euclid(16),
                             (state.z.floor() as i32).div_euclid(16),
                         );
-                        let update = apply_movement(&world, &mut state, movement, &mut fall_distance, sprinting).await?;
+                        let health_before_move = state.health;
+                        let mut update = apply_movement(&world, &mut state, movement, &mut fall_distance, sprinting).await?;
+                        if !game.snapshot().rules.fall_damage() && (update.health_changed || update.died) {
+                            state.health = health_before_move;
+                            update.health_changed = false;
+                            update.died = false;
+                        }
                         if update.corrected {
                             let position = play::PlayerPosition {
                                 teleport_id: next_teleport,
@@ -531,6 +606,9 @@ async fn handle_play(
                             (state.x.floor() as i32).div_euclid(16),
                             (state.z.floor() as i32).div_euclid(16),
                         );
+                        players.update_transform(
+                            entity_id, state.x, state.y, state.z, state.yaw, state.pitch, movement.on_ground,
+                        );
                         if new_center != previous_center {
                             update_chunks(
                                 transport,
@@ -541,14 +619,25 @@ async fn handle_play(
                             )
                             .await?;
                         }
+                    } else if frame.id == play::CLIENT_ARM_ANIMATION_ID {
+                        let hand = play::decode_arm_animation(&frame.payload)?;
+                        players.swing(entity_id, hand);
                     } else {
                         debug!(packet_id = frame.id, "play packet waiting for gameplay implementation");
+                    }
+                    if sent_pose != (sneaking, sprinting) {
+                        sent_pose = (sneaking, sprinting);
+                        players.set_pose(entity_id, sneaking, sprinting);
                     }
                 }
             }
         }
     }
     .await;
+    if players.leave(entity_id) {
+        players.broadcast_system_message(&format!("{} left the game", profile.username));
+    }
+    containers.close(&mut state.inventory);
     let save_result = world.save_player(profile.uuid, state).await;
     match result {
         Ok(()) => save_result.map_err(ConnectionError::from),
@@ -556,6 +645,35 @@ async fn handle_play(
             save_result?;
             Err(error)
         }
+    }
+}
+
+/// Position of the block a placement packet affects.
+fn place_target(place: &play::BlockPlace) -> (i32, i32, i32) {
+    if place.inside_block {
+        return (place.x, place.y, place.z);
+    }
+    match place.direction {
+        0 => (place.x, place.y - 1, place.z),
+        1 => (place.x, place.y + 1, place.z),
+        2 => (place.x, place.y, place.z - 1),
+        3 => (place.x, place.y, place.z + 1),
+        4 => (place.x - 1, place.y, place.z),
+        _ => (place.x + 1, place.y, place.z),
+    }
+}
+
+/// Tells every other player the current state of a block after an edit.
+async fn broadcast_block(
+    players: &PlayerRegistry,
+    world: &Arc<World>,
+    entity_id: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    if let Ok(state) = world.block_state(x, y, z).await {
+        players.broadcast_block_change(x, y, z, state, Some(entity_id));
     }
 }
 
@@ -567,8 +685,17 @@ async fn handle_respawn(
     view_distance: u8,
     loaded_chunks: &mut HashSet<(i32, i32)>,
     teleport_id: i32,
+    keep_inventory: bool,
 ) -> Result<(), ConnectionError> {
+    let previous = state.clone();
     *state = world.spawn_state();
+    state.game_mode = previous.game_mode;
+    if keep_inventory {
+        state.inventory = previous.inventory;
+    }
+    let mut login = login.clone();
+    login.game_mode = state.game_mode as i8;
+    let login = &login;
     transport
         .write_frame(play::SERVER_RESPAWN_ID, &login.encode_respawn(0)?)
         .await?;
@@ -585,7 +712,12 @@ async fn handle_respawn(
         )
         .await?;
     transport
-        .write_frame(play::SERVER_ABILITIES_ID, &play::encode_abilities())
+        .write_frame(
+            play::SERVER_ABILITIES_ID,
+            &play::encode_abilities_flags(
+                GameMode::from_id(state.game_mode).unwrap_or_default().ability_flags(),
+            ),
+        )
         .await?;
     transport
         .write_frame(
@@ -593,20 +725,7 @@ async fn handle_respawn(
             &play::encode_health(state.health, state.food, state.saturation),
         )
         .await?;
-    for (index, slot) in state.inventory.hotbar.iter().enumerate() {
-        transport
-            .write_frame(
-                play::SERVER_SET_PLAYER_INVENTORY_ID,
-                &play::encode_player_inventory_slot(index as i32, slot.item_id, slot.count),
-            )
-            .await?;
-    }
-    transport
-        .write_frame(
-            play::SERVER_HELD_ITEM_SLOT_ID,
-            &play::encode_held_item_slot(state.inventory.selected),
-        )
-        .await?;
+    container::send_inventory(transport, &state.inventory).await?;
     let position = play::PlayerPosition {
         teleport_id,
         x: state.x,
@@ -643,12 +762,20 @@ async fn handle_block_dig(
     let mut changed_slots = Vec::new();
     match dig.status {
         0 => {
-            let minimum_duration = match state {
-                terrain::GRASS => std::time::Duration::from_millis(900),
-                terrain::DIRT => std::time::Duration::from_millis(750),
-                terrain::STONE => std::time::Duration::from_millis(7500),
-                _ => std::time::Duration::ZERO,
-            };
+            // Registered blocks use the vanilla dig formula for the held item
+            // (with 20% slack for client/server rounding); unbreakable blocks
+            // (bedrock, fluids) can never be finished.
+            let held = player.inventory.selected_slot().item_id;
+            let dig_time = crate::blocks::by_state(state)
+                .map_or(Some(std::time::Duration::ZERO), |block| {
+                    crate::blocks::dig_duration(block, held)
+                });
+            let minimum_duration = dig_time.map_or(std::time::Duration::MAX, |time| time.mul_f32(0.8));
+            let creative = player.game_mode == 1 && dig_time.is_some();
+            if creative && state != terrain::AIR {
+                world.set_block(dig.x, dig.y, dig.z, terrain::AIR).await?;
+                state = terrain::AIR;
+            }
             *active = (state != terrain::AIR).then_some(ActiveDig {
                 x: dig.x,
                 y: dig.y,
@@ -665,16 +792,14 @@ async fn handle_block_dig(
                         >= active.minimum_duration
             });
             if allowed {
-                let drop = match state {
-                    terrain::GRASS | terrain::DIRT => Some(28),
-                    terrain::STONE => Some(35),
-                    _ => None,
-                };
+                let held = player.inventory.selected_slot().item_id;
+                let drop = crate::blocks::by_state(state)
+                    .and_then(|block| crate::blocks::drop_for(block, held));
                 world.set_block(dig.x, dig.y, dig.z, terrain::AIR).await?;
                 survival::add_exhaustion(player, 0.005);
                 state = terrain::AIR;
-                if let Some(item) = drop {
-                    let (_, changed) = player.inventory.add(item, 1);
+                if let Some((item, count)) = drop.filter(|_| player.game_mode != 1) {
+                    let (_, changed) = player.inventory.add(item, count);
                     changed_slots = changed;
                 }
             }
@@ -726,11 +851,15 @@ async fn handle_block_place(
         + (f64::from(target_y) + 0.5 - player.y).powi(2)
         + (f64::from(target_z) + 0.5 - player.z).powi(2);
     let stack = player.inventory.selected_slot();
-    let block_state = match stack.item_id {
-        28 => Some(terrain::DIRT),
-        35 => Some(14),
-        _ => None,
-    };
+    let block_state = crate::blocks::by_item(stack.item_id)
+        .and_then(|block| crate::blocks::placement_state(block, place.direction as u8));
+    // Torches need a solid block to be attached to.
+    let is_torch = block_state.is_some_and(|state| {
+        crate::blocks::by_state(state).is_some_and(|block| block.name.ends_with("torch"))
+    });
+    let supported = !is_torch
+        || (!place.inside_block
+            && crate::blocks::is_solid(world.block_state(place.x, place.y, place.z).await?));
     let mut current = world.block_state(target_x, target_y, target_z).await?;
     let intersects_player =
         block_intersects_player((target_x, target_y, target_z), player.x, player.y, player.z);
@@ -740,17 +869,16 @@ async fn handle_block_place(
         && target_reach <= 36.0
         && stack.count > 0
         && block_state.is_some()
-        && current == terrain::AIR
-        && !intersects_player;
+        && supported
+        && crate::blocks::is_replaceable(current)
+        && !(block_state.is_some_and(crate::blocks::is_solid) && intersects_player);
     if allowed {
         let new_state = block_state.expect("checked placement block");
         world
             .set_block(target_x, target_y, target_z, new_state)
             .await?;
-        let selected = player.inventory.selected_slot_mut();
-        selected.count -= 1;
-        if selected.count == 0 {
-            selected.item_id = 0;
+        if player.game_mode != 1 {
+            player.inventory.selected_slot_mut().shrink(1);
         }
         current = new_state;
     }
@@ -767,7 +895,7 @@ async fn handle_block_place(
         )
         .await?;
     if allowed {
-        sync_inventory_slot(transport, player, usize::from(player.inventory.selected)).await?;
+        sync_inventory_slot(transport, player, player.inventory.selected_index()).await?;
     }
     Ok(())
 }
@@ -786,14 +914,7 @@ async fn sync_inventory_slot(
     player: &PlayerState,
     slot: usize,
 ) -> Result<(), ConnectionError> {
-    let stack = player.inventory.hotbar[slot];
-    transport
-        .write_frame(
-            play::SERVER_SET_PLAYER_INVENTORY_ID,
-            &play::encode_player_inventory_slot(slot as i32, stack.item_id, stack.count),
-        )
-        .await?;
-    Ok(())
+    container::send_player_slot(transport, &player.inventory, slot).await
 }
 
 async fn update_chunks(
@@ -858,6 +979,7 @@ async fn apply_movement(
     state: &mut PlayerState,
     movement: play::PlayerMovement,
     fall_distance: &mut f64,
+    sprinting: bool,
 ) -> Result<MovementUpdate, ConnectionError> {
     let x = movement.x.unwrap_or(state.x);
     let y = movement.y.unwrap_or(state.y);
@@ -893,6 +1015,10 @@ async fn apply_movement(
             died = state.health == 0.0;
         }
         *fall_distance = 0.0;
+    }
+    if sprinting && state.game_mode == 0 {
+        let horizontal = ((x - state.x).powi(2) + (z - state.z).powi(2)).sqrt();
+        survival::add_exhaustion(state, 0.1 * horizontal as f32);
     }
     state.x = x;
     state.y = y;
@@ -1029,6 +1155,8 @@ pub enum ConnectionError {
     ActionBeforeTeleport,
     #[error("movement contains an invalid position or rotation")]
     InvalidMovement,
+    #[error(transparent)]
+    Players(#[from] players::PlayersError),
 }
 
 #[cfg(test)]
@@ -1079,7 +1207,7 @@ mod tests {
             on_ground: true,
             ..play::PlayerMovement::default()
         };
-        let update = apply_movement(&world, &mut state, collision, &mut distance)
+        let update = apply_movement(&world, &mut state, collision, &mut distance, false)
             .await
             .unwrap();
         assert!(update.corrected);
@@ -1094,7 +1222,7 @@ mod tests {
             on_ground: true,
             ..play::PlayerMovement::default()
         };
-        let update = apply_movement(&world, &mut state, landing, &mut distance)
+        let update = apply_movement(&world, &mut state, landing, &mut distance, false)
             .await
             .unwrap();
         assert!(!update.corrected);
@@ -1113,7 +1241,7 @@ mod tests {
         send_handshake(&mut client, address, 1).await;
         client.write_frame(STATUS_REQUEST_ID, &[]).await.unwrap();
 
-        let response = client.read_frame().await.unwrap().unwrap();
+        let response = read_game_frame(&mut client).await;
         assert_eq!(response.id, STATUS_RESPONSE_ID);
         let mut reader = PacketReader::new(&response.payload);
         let status: Value =
@@ -1131,7 +1259,7 @@ mod tests {
             .await
             .unwrap();
 
-        let pong = client.read_frame().await.unwrap().unwrap();
+        let pong = read_game_frame(&mut client).await;
         assert_eq!(pong.id, PONG_RESPONSE_ID);
         let mut reader = PacketReader::new(&pong.payload);
         assert_eq!(reader.read_i64().unwrap(), ping_value);
@@ -1156,7 +1284,7 @@ mod tests {
             .await
             .unwrap();
 
-        let compression = client.read_frame().await.unwrap().unwrap();
+        let compression = read_game_frame(&mut client).await;
         assert_eq!(compression.id, SET_COMPRESSION_ID);
         let mut reader = PacketReader::new(&compression.payload);
         let threshold = reader.read_varint().unwrap();
@@ -1164,7 +1292,7 @@ mod tests {
         assert_eq!(threshold, 8);
         client.enable_compression(threshold as usize);
 
-        let success = client.read_frame().await.unwrap().unwrap();
+        let success = read_game_frame(&mut client).await;
         assert_eq!(success.id, LOGIN_SUCCESS_ID);
         let mut reader = PacketReader::new(&success.payload);
         assert_eq!(reader.read_uuid().unwrap(), offline_uuid(username));
@@ -1186,19 +1314,19 @@ mod tests {
             .write_frame(play::CLIENT_POSITION_ID, &movement.into_inner())
             .await
             .unwrap();
-        let view = client.read_frame().await.unwrap().unwrap();
+        let view = read_game_frame(&mut client).await;
         assert_eq!(view.id, play::SERVER_UPDATE_VIEW_POSITION_ID);
         for _ in 0..9 {
-            let unload = client.read_frame().await.unwrap().unwrap();
+            let unload = read_game_frame(&mut client).await;
             assert_eq!(unload.id, play::SERVER_UNLOAD_CHUNK_ID);
         }
-        let start = client.read_frame().await.unwrap().unwrap();
+        let start = read_game_frame(&mut client).await;
         assert_eq!(start.id, play::SERVER_CHUNK_BATCH_START_ID);
         for _ in 0..9 {
-            let chunk = client.read_frame().await.unwrap().unwrap();
+            let chunk = read_game_frame(&mut client).await;
             assert_eq!(chunk.id, play::SERVER_CHUNK_ID);
         }
-        let finished = client.read_frame().await.unwrap().unwrap();
+        let finished = read_game_frame(&mut client).await;
         assert_eq!(finished.id, play::SERVER_CHUNK_BATCH_FINISHED_ID);
 
         let mut start_dig = PacketWriter::new();
@@ -1210,9 +1338,9 @@ mod tests {
             .write_frame(play::CLIENT_BLOCK_DIG_ID, &start_dig.into_inner())
             .await
             .unwrap();
-        let acknowledged = client.read_frame().await.unwrap().unwrap();
+        let acknowledged = read_game_frame(&mut client).await;
         assert_eq!(acknowledged.id, play::SERVER_ACKNOWLEDGE_DIGGING_ID);
-        let block = client.read_frame().await.unwrap().unwrap();
+        let block = read_game_frame(&mut client).await;
         assert_eq!(block.id, play::SERVER_BLOCK_CHANGE_ID);
         tokio::time::sleep(std::time::Duration::from_millis(950)).await;
         let mut finish_dig = PacketWriter::new();
@@ -1224,15 +1352,15 @@ mod tests {
             .write_frame(play::CLIENT_BLOCK_DIG_ID, &finish_dig.into_inner())
             .await
             .unwrap();
-        let acknowledged = client.read_frame().await.unwrap().unwrap();
+        let acknowledged = read_game_frame(&mut client).await;
         assert_eq!(acknowledged.id, play::SERVER_ACKNOWLEDGE_DIGGING_ID);
-        let block = client.read_frame().await.unwrap().unwrap();
+        let block = read_game_frame(&mut client).await;
         assert_eq!(block.id, play::SERVER_BLOCK_CHANGE_ID);
         let mut reader = PacketReader::new(&block.payload);
         assert_eq!(reader.read_position().unwrap(), (20, 64, -9));
         assert_eq!(reader.read_varint().unwrap(), 0);
         reader.finish().unwrap();
-        let inventory = client.read_frame().await.unwrap().unwrap();
+        let inventory = read_game_frame(&mut client).await;
         assert_eq!(inventory.id, play::SERVER_SET_PLAYER_INVENTORY_ID);
         let mut reader = PacketReader::new(&inventory.payload);
         assert_eq!(reader.read_varint().unwrap(), 0);
@@ -1256,15 +1384,15 @@ mod tests {
             .write_frame(play::CLIENT_BLOCK_PLACE_ID, &place.into_inner())
             .await
             .unwrap();
-        let acknowledged = client.read_frame().await.unwrap().unwrap();
+        let acknowledged = read_game_frame(&mut client).await;
         assert_eq!(acknowledged.id, play::SERVER_ACKNOWLEDGE_DIGGING_ID);
-        let block = client.read_frame().await.unwrap().unwrap();
+        let block = read_game_frame(&mut client).await;
         assert_eq!(block.id, play::SERVER_BLOCK_CHANGE_ID);
         let mut reader = PacketReader::new(&block.payload);
         assert_eq!(reader.read_position().unwrap(), (21, 65, -9));
         assert_eq!(reader.read_varint().unwrap(), 10);
         reader.finish().unwrap();
-        let inventory = client.read_frame().await.unwrap().unwrap();
+        let inventory = read_game_frame(&mut client).await;
         assert_eq!(inventory.id, play::SERVER_SET_PLAYER_INVENTORY_ID);
         let mut reader = PacketReader::new(&inventory.payload);
         assert_eq!(reader.read_varint().unwrap(), 0);
@@ -1296,13 +1424,13 @@ mod tests {
             .write_frame(LOGIN_START_ID, &start.into_inner())
             .await
             .unwrap();
-        let compression = client.read_frame().await.unwrap().unwrap();
+        let compression = read_game_frame(&mut client).await;
         let mut reader = PacketReader::new(&compression.payload);
         let threshold = reader.read_varint().unwrap();
         reader.finish().unwrap();
         client.enable_compression(threshold as usize);
         assert_eq!(
-            client.read_frame().await.unwrap().unwrap().id,
+            read_game_frame(&mut client).await.id,
             LOGIN_SUCCESS_ID
         );
         client
@@ -1322,11 +1450,11 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let health = client.read_frame().await.unwrap().unwrap();
+        let health = read_game_frame(&mut client).await;
         assert_eq!(health.id, play::SERVER_UPDATE_HEALTH_ID);
         let mut reader = PacketReader::new(&health.payload);
         assert_eq!(reader.read_f32().unwrap(), 0.0);
-        let death = client.read_frame().await.unwrap().unwrap();
+        let death = read_game_frame(&mut client).await;
         assert_eq!(death.id, play::SERVER_DEATH_COMBAT_EVENT_ID);
         let mut reader = PacketReader::new(&death.payload);
         assert_eq!(reader.read_varint().unwrap(), 1);
@@ -1344,7 +1472,7 @@ mod tests {
             play::SERVER_ABILITIES_ID,
             play::SERVER_UPDATE_HEALTH_ID,
         ] {
-            let frame = client.read_frame().await.unwrap().unwrap();
+            let frame = read_game_frame(&mut client).await;
             assert_eq!(frame.id, expected);
             if expected == play::SERVER_UPDATE_HEALTH_ID {
                 let mut reader = PacketReader::new(&frame.payload);
@@ -1356,15 +1484,15 @@ mod tests {
         }
         for _ in 0..9 {
             assert_eq!(
-                client.read_frame().await.unwrap().unwrap().id,
+                read_game_frame(&mut client).await.id,
                 play::SERVER_SET_PLAYER_INVENTORY_ID
             );
         }
         assert_eq!(
-            client.read_frame().await.unwrap().unwrap().id,
+            read_game_frame(&mut client).await.id,
             play::SERVER_HELD_ITEM_SLOT_ID
         );
-        let position = client.read_frame().await.unwrap().unwrap();
+        let position = read_game_frame(&mut client).await;
         assert_eq!(position.id, play::SERVER_POSITION_ID);
         let mut reader = PacketReader::new(&position.payload);
         let teleport_id = reader.read_varint().unwrap();
@@ -1375,21 +1503,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            client.read_frame().await.unwrap().unwrap().id,
+            read_game_frame(&mut client).await.id,
             play::SERVER_UPDATE_VIEW_POSITION_ID
         );
         assert_eq!(
-            client.read_frame().await.unwrap().unwrap().id,
+            read_game_frame(&mut client).await.id,
             play::SERVER_CHUNK_BATCH_START_ID
         );
         for _ in 0..25 {
             assert_eq!(
-                client.read_frame().await.unwrap().unwrap().id,
+                read_game_frame(&mut client).await.id,
                 play::SERVER_CHUNK_ID
             );
         }
         assert_eq!(
-            client.read_frame().await.unwrap().unwrap().id,
+            read_game_frame(&mut client).await.id,
             play::SERVER_CHUNK_BATCH_FINISHED_ID
         );
         drop(client);
@@ -1415,14 +1543,14 @@ mod tests {
         let mut client = connect_offline(address, username).await;
         complete_configuration_and_play(&mut client).await;
 
-        let health = client.read_frame().await.unwrap().unwrap();
+        let health = read_game_frame(&mut client).await;
         assert_eq!(health.id, play::SERVER_UPDATE_HEALTH_ID);
         let mut reader = PacketReader::new(&health.payload);
         assert_eq!(reader.read_f32().unwrap(), 0.0);
         assert_eq!(reader.read_varint().unwrap(), 0);
         assert_eq!(reader.read_f32().unwrap(), 0.0);
         reader.finish().unwrap();
-        let death = client.read_frame().await.unwrap().unwrap();
+        let death = read_game_frame(&mut client).await;
         assert_eq!(death.id, play::SERVER_DEATH_COMBAT_EVENT_ID);
         assert!(
             death
@@ -1463,7 +1591,7 @@ mod tests {
             .await
             .unwrap();
 
-        let request = client.read_frame().await.unwrap().unwrap();
+        let request = read_game_frame(&mut client).await;
         assert_eq!(request.id, ENCRYPTION_REQUEST_ID);
         let mut reader = PacketReader::new(&request.payload);
         assert_eq!(reader.read_string(20).unwrap(), "");
@@ -1504,7 +1632,7 @@ mod tests {
         assert_eq!(threshold, 8);
         client.enable_compression(threshold as usize);
 
-        let success = client.read_frame().await.unwrap().unwrap();
+        let success = read_game_frame(&mut client).await;
         assert_eq!(success.id, LOGIN_SUCCESS_ID);
         let mut reader = PacketReader::new(&success.payload);
         assert_eq!(reader.read_uuid().unwrap(), profile_uuid);
@@ -1536,14 +1664,14 @@ mod tests {
             .write_frame(LOGIN_START_ID, &start.into_inner())
             .await
             .unwrap();
-        let compression = client.read_frame().await.unwrap().unwrap();
+        let compression = read_game_frame(&mut client).await;
         assert_eq!(compression.id, SET_COMPRESSION_ID);
         let mut reader = PacketReader::new(&compression.payload);
         let threshold = reader.read_varint().unwrap();
         reader.finish().unwrap();
         client.enable_compression(threshold as usize);
         assert_eq!(
-            client.read_frame().await.unwrap().unwrap().id,
+            read_game_frame(&mut client).await.id,
             LOGIN_SUCCESS_ID
         );
         client
@@ -1588,6 +1716,9 @@ mod tests {
         for expected in [
             play::SERVER_SPAWN_POSITION_ID,
             play::SERVER_ABILITIES_ID,
+            play::SERVER_CHANGE_DIFFICULTY_ID,
+            play::SERVER_UPDATE_TIME_ID,
+            play::SERVER_GAME_EVENT_ID,
             play::SERVER_UPDATE_HEALTH_ID,
         ] {
             let frame = client.read_frame().await.unwrap().unwrap();
@@ -1650,8 +1781,18 @@ mod tests {
             .await
             .unwrap();
 
-        let keep_alive = client.read_frame().await.unwrap().unwrap();
-        assert_eq!(keep_alive.id, play::SERVER_KEEP_ALIVE_ID);
+        // Join broadcasts (system chat, player info, time sync) may arrive before keep-alive.
+        let keep_alive = loop {
+            let frame = client.read_frame().await.unwrap().unwrap();
+            match frame.id {
+                play::SERVER_KEEP_ALIVE_ID => break frame,
+                play::SERVER_SYSTEM_CHAT_ID
+                | play::SERVER_PLAYER_INFO_ID
+                | play::SERVER_UPDATE_TIME_ID
+                | play::SERVER_GAME_EVENT_ID => continue,
+                other => panic!("unexpected packet before keep-alive: {other}"),
+            }
+        };
         let mut reader = PacketReader::new(&keep_alive.payload);
         let value = reader.read_i64().unwrap();
         reader.finish().unwrap();
@@ -1661,6 +1802,16 @@ mod tests {
             .write_frame(play::CLIENT_KEEP_ALIVE_ID, &response.into_inner())
             .await
             .unwrap();
+    }
+
+    /// Reads the next frame, skipping periodic time sync packets that can arrive at any point.
+    async fn read_game_frame(client: &mut ServerTransport) -> Frame {
+        loop {
+            let frame = client.read_frame().await.unwrap().unwrap();
+            if frame.id != play::SERVER_UPDATE_TIME_ID {
+                return frame;
+            }
+        }
     }
 
     async fn spawn_session_server(profile_uuid: Uuid) -> (String, JoinHandle<String>) {
@@ -1742,7 +1893,8 @@ mod tests {
         let task_world = world.clone();
         let server = tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.unwrap();
-            handle(stream, config, login, task_world, peer.ip()).await
+            handle(stream, config, login, task_world, Arc::new(PlayerRegistry::new()), // Hard so starvation can kill, as the starvation test expects.
+                crate::game_state::GameState::in_memory(crate::game_state::LevelState { difficulty: crate::game_state::Difficulty::Hard, ..Default::default() }), peer.ip()).await
         });
         (address, server, world)
     }

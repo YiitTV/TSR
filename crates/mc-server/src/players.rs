@@ -1,0 +1,657 @@
+#![allow(dead_code)] // public API consumed by later modules (chat, commands)
+
+//! Shared registry of online players and the broadcast machinery that lets
+//! connections see each other.
+//!
+//! Every connected player owns an unbounded channel of already-encoded
+//! packets (`Packet { id, payload }`). Connections drain their channel in the
+//! play loop and write the frames to their transport. Other modules (chat,
+//! commands, ...) use [`PlayerRegistry::broadcast`], [`PlayerRegistry::send_to_uuid`],
+//! [`PlayerRegistry::send_to_name`], [`PlayerRegistry::list`] and
+//! [`PlayerRegistry::broadcast_system_message`].
+
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicI32, Ordering},
+    },
+};
+
+use mc_protocol::{login::ProfileProperty, play};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+/// An encoded play-state clientbound packet: id plus payload.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Packet {
+    pub id: i32,
+    pub payload: Vec<u8>,
+}
+
+impl Packet {
+    pub fn new(id: i32, payload: Vec<u8>) -> Self {
+        Self { id, payload }
+    }
+}
+
+pub type PacketReceiver = mpsc::UnboundedReceiver<Packet>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PlayersError {
+    #[error("player {0} is already online")]
+    AlreadyOnline(Uuid),
+    #[error(transparent)]
+    Codec(#[from] mc_protocol::codec::CodecError),
+}
+
+/// Public, copyable view of an online player.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerSnapshot {
+    pub entity_id: i32,
+    pub uuid: Uuid,
+    pub username: String,
+    pub game_mode: u8,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub on_ground: bool,
+    pub sneaking: bool,
+    pub sprinting: bool,
+}
+
+/// Everything needed to register a player.
+#[derive(Clone, Debug)]
+pub struct JoinInfo {
+    pub entity_id: i32,
+    pub uuid: Uuid,
+    pub username: String,
+    pub properties: Vec<ProfileProperty>,
+    pub game_mode: u8,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+struct Entry {
+    snapshot: PlayerSnapshot,
+    properties: Vec<ProfileProperty>,
+    /// Position as the other clients currently believe it to be.
+    sent: (f64, f64, f64),
+    sender: mpsc::UnboundedSender<Packet>,
+}
+
+impl Entry {
+    fn send(&self, id: i32, payload: Vec<u8>) {
+        let _ = self.sender.send(Packet { id, payload });
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    players: BTreeMap<i32, Entry>,
+}
+
+impl Inner {
+    fn broadcast(&self, packet: &Packet, except: Option<i32>) {
+        for (id, entry) in &self.players {
+            if Some(*id) != except {
+                let _ = entry.sender.send(packet.clone());
+            }
+        }
+    }
+
+    fn broadcast_raw(&self, id: i32, payload: Vec<u8>, except: Option<i32>) {
+        self.broadcast(&Packet { id, payload }, except);
+    }
+}
+
+pub struct PlayerRegistry {
+    next_entity_id: AtomicI32,
+    inner: Mutex<Inner>,
+}
+
+impl Default for PlayerRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlayerRegistry {
+    pub fn new() -> Self {
+        Self {
+            next_entity_id: AtomicI32::new(1),
+            inner: Mutex::new(Inner::default()),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Allocates a unique entity id (never negative, never 0).
+    pub fn allocate_entity_id(&self) -> i32 {
+        self.next_entity_id
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+                Some(if id == i32::MAX { 1 } else { id + 1 })
+            })
+            .expect("closure always returns Some")
+    }
+
+    /// Registers a player. Queues the info + spawn of every online player on
+    /// the new player's channel and announces the new player to everyone else.
+    pub fn join(&self, info: JoinInfo) -> Result<PacketReceiver, PlayersError> {
+        let mut inner = self.lock();
+        if inner
+            .players
+            .values()
+            .any(|entry| entry.snapshot.uuid == info.uuid)
+        {
+            return Err(PlayersError::AlreadyOnline(info.uuid));
+        }
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let snapshot = PlayerSnapshot {
+            entity_id: info.entity_id,
+            uuid: info.uuid,
+            username: info.username.clone(),
+            game_mode: info.game_mode,
+            x: info.x,
+            y: info.y,
+            z: info.z,
+            yaw: info.yaw,
+            pitch: info.pitch,
+            on_ground: true,
+            sneaking: false,
+            sprinting: false,
+        };
+        let add = play::encode_player_info_add(
+            info.uuid,
+            &info.username,
+            &info.properties,
+            i32::from(info.game_mode),
+            0,
+        )?;
+        let spawn = play::encode_spawn_player(
+            info.entity_id,
+            info.uuid,
+            info.x,
+            info.y,
+            info.z,
+            info.yaw,
+            info.pitch,
+        );
+        for entry in inner.players.values() {
+            let other = &entry.snapshot;
+            let other_add = play::encode_player_info_add(
+                other.uuid,
+                &other.username,
+                &entry.properties,
+                i32::from(other.game_mode),
+                0,
+            )?;
+            let _ = sender.send(Packet::new(play::SERVER_PLAYER_INFO_ID, other_add));
+            let _ = sender.send(Packet::new(
+                play::SERVER_SPAWN_ENTITY_ID,
+                play::encode_spawn_player(
+                    other.entity_id,
+                    other.uuid,
+                    other.x,
+                    other.y,
+                    other.z,
+                    other.yaw,
+                    other.pitch,
+                ),
+            ));
+            let _ = sender.send(Packet::new(
+                play::SERVER_ENTITY_HEAD_ROTATION_ID,
+                play::encode_head_rotation(other.entity_id, other.yaw),
+            ));
+            if other.sneaking || other.sprinting {
+                let _ = sender.send(Packet::new(
+                    play::SERVER_ENTITY_METADATA_ID,
+                    play::encode_entity_pose_metadata(
+                        other.entity_id,
+                        other.sneaking,
+                        other.sprinting,
+                    ),
+                ));
+            }
+            entry.send(play::SERVER_PLAYER_INFO_ID, add.clone());
+            entry.send(play::SERVER_SPAWN_ENTITY_ID, spawn.clone());
+            entry.send(
+                play::SERVER_ENTITY_HEAD_ROTATION_ID,
+                play::encode_head_rotation(info.entity_id, info.yaw),
+            );
+        }
+        inner.players.insert(
+            info.entity_id,
+            Entry {
+                sent: (info.x, info.y, info.z),
+                snapshot,
+                properties: info.properties,
+                sender,
+            },
+        );
+        Ok(receiver)
+    }
+
+    /// Unregisters a player and tells everyone else to forget them.
+    /// Returns false if the entity was not registered.
+    pub fn leave(&self, entity_id: i32) -> bool {
+        let mut inner = self.lock();
+        let Some(entry) = inner.players.remove(&entity_id) else {
+            return false;
+        };
+        inner.broadcast_raw(
+            play::SERVER_ENTITY_DESTROY_ID,
+            play::encode_remove_entities(&[entity_id]),
+            None,
+        );
+        inner.broadcast_raw(
+            play::SERVER_PLAYER_REMOVE_ID,
+            play::encode_player_info_remove(&[entry.snapshot.uuid]),
+            None,
+        );
+        true
+    }
+
+    /// Records a new transform and sends the matching relative move / look /
+    /// teleport packets to everyone else.
+    pub fn update_transform(
+        &self,
+        entity_id: i32,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+        on_ground: bool,
+    ) {
+        let mut inner = self.lock();
+        let Some(entry) = inner.players.get_mut(&entity_id) else {
+            return;
+        };
+        let snap = &mut entry.snapshot;
+        let moved = (snap.x, snap.y, snap.z) != (x, y, z);
+        let turned = (snap.yaw, snap.pitch) != (yaw, pitch);
+        let ground_changed = snap.on_ground != on_ground;
+        snap.x = x;
+        snap.y = y;
+        snap.z = z;
+        snap.yaw = yaw;
+        snap.pitch = pitch;
+        snap.on_ground = on_ground;
+
+        let mut packets: Vec<Packet> = Vec::new();
+        if moved {
+            let delta = |new: f64, old: f64| ((new - old) * 4096.0).round();
+            let (dx, dy, dz) = (
+                delta(x, entry.sent.0),
+                delta(y, entry.sent.1),
+                delta(z, entry.sent.2),
+            );
+            let limit = f64::from(i16::MAX);
+            if dx.abs() > limit || dy.abs() > limit || dz.abs() > limit {
+                entry.sent = (x, y, z);
+                packets.push(Packet::new(
+                    play::SERVER_SYNC_ENTITY_POSITION_ID,
+                    play::encode_entity_sync_position(entity_id, x, y, z, yaw, pitch, on_ground),
+                ));
+            } else if dx != 0.0 || dy != 0.0 || dz != 0.0 {
+                entry.sent.0 += dx / 4096.0;
+                entry.sent.1 += dy / 4096.0;
+                entry.sent.2 += dz / 4096.0;
+                let (dx, dy, dz) = (dx as i16, dy as i16, dz as i16);
+                packets.push(if turned {
+                    Packet::new(
+                        play::SERVER_ENTITY_MOVE_LOOK_ID,
+                        play::encode_entity_position_rotation(
+                            entity_id, dx, dy, dz, yaw, pitch, on_ground,
+                        ),
+                    )
+                } else {
+                    Packet::new(
+                        play::SERVER_REL_ENTITY_MOVE_ID,
+                        play::encode_entity_position(entity_id, dx, dy, dz, on_ground),
+                    )
+                });
+            } else if turned || ground_changed {
+                packets.push(Packet::new(
+                    play::SERVER_ENTITY_LOOK_ID,
+                    play::encode_entity_rotation(entity_id, yaw, pitch, on_ground),
+                ));
+            }
+        } else if turned || ground_changed {
+            packets.push(Packet::new(
+                play::SERVER_ENTITY_LOOK_ID,
+                play::encode_entity_rotation(entity_id, yaw, pitch, on_ground),
+            ));
+        }
+        if turned {
+            packets.push(Packet::new(
+                play::SERVER_ENTITY_HEAD_ROTATION_ID,
+                play::encode_head_rotation(entity_id, yaw),
+            ));
+        }
+        for packet in &packets {
+            inner.broadcast(packet, Some(entity_id));
+        }
+    }
+
+    /// Moves a player to an absolute position for everyone else (respawn,
+    /// server-side teleport).
+    pub fn teleport(&self, entity_id: i32, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) {
+        let mut inner = self.lock();
+        let Some(entry) = inner.players.get_mut(&entity_id) else {
+            return;
+        };
+        let snap = &mut entry.snapshot;
+        snap.x = x;
+        snap.y = y;
+        snap.z = z;
+        snap.yaw = yaw;
+        snap.pitch = pitch;
+        entry.sent = (x, y, z);
+        let on_ground = snap.on_ground;
+        inner.broadcast_raw(
+            play::SERVER_SYNC_ENTITY_POSITION_ID,
+            play::encode_entity_sync_position(entity_id, x, y, z, yaw, pitch, on_ground),
+            Some(entity_id),
+        );
+        inner.broadcast_raw(
+            play::SERVER_ENTITY_HEAD_ROTATION_ID,
+            play::encode_head_rotation(entity_id, yaw),
+            Some(entity_id),
+        );
+    }
+
+    /// Updates sneak/sprint state; broadcasts metadata only when it changed.
+    pub fn set_pose(&self, entity_id: i32, sneaking: bool, sprinting: bool) {
+        let mut inner = self.lock();
+        let Some(entry) = inner.players.get_mut(&entity_id) else {
+            return;
+        };
+        if entry.snapshot.sneaking == sneaking && entry.snapshot.sprinting == sprinting {
+            return;
+        }
+        entry.snapshot.sneaking = sneaking;
+        entry.snapshot.sprinting = sprinting;
+        inner.broadcast_raw(
+            play::SERVER_ENTITY_METADATA_ID,
+            play::encode_entity_pose_metadata(entity_id, sneaking, sprinting),
+            Some(entity_id),
+        );
+    }
+
+    /// Broadcasts an arm swing (`hand` 0 = main, 1 = off hand) to everyone else.
+    pub fn swing(&self, entity_id: i32, hand: i32) {
+        let animation = if hand == 0 { 0 } else { 3 };
+        self.broadcast(
+            Packet::new(
+                play::SERVER_ANIMATION_ID,
+                play::encode_entity_animation(entity_id, animation),
+            ),
+            Some(entity_id),
+        );
+    }
+
+    /// Broadcasts a Block Update packet.
+    pub fn broadcast_block_change(&self, x: i32, y: i32, z: i32, state: u32, except: Option<i32>) {
+        self.broadcast(
+            Packet::new(
+                play::SERVER_BLOCK_CHANGE_ID,
+                play::encode_block_change(x, y, z, state),
+            ),
+            except,
+        );
+    }
+
+    /// Sends a packet to every online player except `except` (an entity id).
+    pub fn broadcast(&self, packet: Packet, except: Option<i32>) {
+        self.lock().broadcast(&packet, except);
+    }
+
+    /// Sends a packet to one player by uuid. Returns whether they are online.
+    pub fn send_to_uuid(&self, uuid: Uuid, packet: Packet) -> bool {
+        let inner = self.lock();
+        match inner
+            .players
+            .values()
+            .find(|entry| entry.snapshot.uuid == uuid)
+        {
+            Some(entry) => entry.sender.send(packet).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Sends a packet to one player by username (case-insensitive).
+    pub fn send_to_name(&self, name: &str, packet: Packet) -> bool {
+        let inner = self.lock();
+        match inner
+            .players
+            .values()
+            .find(|entry| entry.snapshot.username.eq_ignore_ascii_case(name))
+        {
+            Some(entry) => entry.sender.send(packet).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Sends a packet to one player by entity id.
+    pub fn send_to_entity(&self, entity_id: i32, packet: Packet) -> bool {
+        match self.lock().players.get(&entity_id) {
+            Some(entry) => entry.sender.send(packet).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Snapshot of every online player, ordered by entity id.
+    pub fn list(&self) -> Vec<PlayerSnapshot> {
+        self.lock()
+            .players
+            .values()
+            .map(|entry| entry.snapshot.clone())
+            .collect()
+    }
+
+    pub fn find_by_name(&self, name: &str) -> Option<PlayerSnapshot> {
+        self.lock()
+            .players
+            .values()
+            .find(|entry| entry.snapshot.username.eq_ignore_ascii_case(name))
+            .map(|entry| entry.snapshot.clone())
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock().players.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Shows a plain-text system chat message to every online player.
+    pub fn broadcast_system_message(&self, text: &str) {
+        self.broadcast(system_message_packet(text, false), None);
+    }
+
+    /// Shows a plain-text system chat message to one player by entity id.
+    pub fn send_system_message(&self, entity_id: i32, text: &str) -> bool {
+        self.send_to_entity(entity_id, system_message_packet(text, false))
+    }
+}
+
+pub fn system_message_packet(text: &str, action_bar: bool) -> Packet {
+    Packet::new(
+        play::SERVER_SYSTEM_CHAT_ID,
+        play::encode_system_chat(text, action_bar),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn join(registry: &PlayerRegistry, name: &str, uuid: u128) -> (i32, PacketReceiver) {
+        let entity_id = registry.allocate_entity_id();
+        let receiver = registry
+            .join(JoinInfo {
+                entity_id,
+                uuid: Uuid::from_u128(uuid),
+                username: name.to_owned(),
+                properties: Vec::new(),
+                game_mode: 0,
+                x: 0.0,
+                y: 64.0,
+                z: 0.0,
+                yaw: 0.0,
+                pitch: 0.0,
+            })
+            .unwrap();
+        (entity_id, receiver)
+    }
+
+    fn drain(receiver: &mut PacketReceiver) -> Vec<Packet> {
+        let mut packets = Vec::new();
+        while let Ok(packet) = receiver.try_recv() {
+            packets.push(packet);
+        }
+        packets
+    }
+
+    #[test]
+    fn entity_ids_are_unique() {
+        let registry = PlayerRegistry::new();
+        let a = registry.allocate_entity_id();
+        let b = registry.allocate_entity_id();
+        assert_ne!(a, b);
+        assert!(a > 0 && b > 0);
+    }
+
+    #[test]
+    fn join_exchanges_info_and_spawn() {
+        let registry = PlayerRegistry::new();
+        let (a, mut rx_a) = join(&registry, "Alice", 1);
+        assert!(drain(&mut rx_a).is_empty());
+        let (b, mut rx_b) = join(&registry, "Bob", 2);
+
+        let to_alice = drain(&mut rx_a);
+        assert_eq!(to_alice[0].id, play::SERVER_PLAYER_INFO_ID);
+        assert_eq!(to_alice[1].id, play::SERVER_SPAWN_ENTITY_ID);
+        assert_eq!(to_alice[1].payload[0] as i32, b);
+        let to_bob = drain(&mut rx_b);
+        assert_eq!(to_bob[0].id, play::SERVER_PLAYER_INFO_ID);
+        assert_eq!(to_bob[1].id, play::SERVER_SPAWN_ENTITY_ID);
+        assert_eq!(to_bob[1].payload[0] as i32, a);
+        assert_eq!(registry.len(), 2);
+    }
+
+    #[test]
+    fn duplicate_uuid_is_rejected() {
+        let registry = PlayerRegistry::new();
+        let _first = join(&registry, "Alice", 1);
+        let result = registry.join(JoinInfo {
+            entity_id: registry.allocate_entity_id(),
+            uuid: Uuid::from_u128(1),
+            username: "Alice".into(),
+            properties: Vec::new(),
+            game_mode: 0,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+        });
+        assert!(matches!(result, Err(PlayersError::AlreadyOnline(_))));
+    }
+
+    #[test]
+    fn movement_goes_to_others_only() {
+        let registry = PlayerRegistry::new();
+        let (a, mut rx_a) = join(&registry, "Alice", 1);
+        let (_b, mut rx_b) = join(&registry, "Bob", 2);
+        drain(&mut rx_a);
+        drain(&mut rx_b);
+
+        registry.update_transform(a, 1.0, 64.0, 0.0, 0.0, 0.0, true);
+        assert!(drain(&mut rx_a).is_empty());
+        let packets = drain(&mut rx_b);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].id, play::SERVER_REL_ENTITY_MOVE_ID);
+        assert_eq!(
+            packets[0].payload,
+            play::encode_entity_position(a, 4096, 0, 0, true)
+        );
+
+        registry.update_transform(a, 1.0, 64.0, 0.0, 90.0, 0.0, true);
+        let packets = drain(&mut rx_b);
+        assert_eq!(packets[0].id, play::SERVER_ENTITY_LOOK_ID);
+        assert_eq!(packets[1].id, play::SERVER_ENTITY_HEAD_ROTATION_ID);
+
+        registry.update_transform(a, 100.0, 64.0, 0.0, 90.0, 0.0, true);
+        let packets = drain(&mut rx_b);
+        assert_eq!(packets[0].id, play::SERVER_SYNC_ENTITY_POSITION_ID);
+    }
+
+    #[test]
+    fn leave_notifies_remaining_players() {
+        let registry = PlayerRegistry::new();
+        let (a, _rx_a) = join(&registry, "Alice", 1);
+        let (_b, mut rx_b) = join(&registry, "Bob", 2);
+        drain(&mut rx_b);
+        assert!(registry.leave(a));
+        assert!(!registry.leave(a));
+        let packets = drain(&mut rx_b);
+        assert_eq!(packets[0].id, play::SERVER_ENTITY_DESTROY_ID);
+        assert_eq!(packets[1].id, play::SERVER_PLAYER_REMOVE_ID);
+        assert_eq!(registry.list().len(), 1);
+    }
+
+    #[test]
+    fn send_to_and_broadcast() {
+        let registry = PlayerRegistry::new();
+        let (a, mut rx_a) = join(&registry, "Alice", 1);
+        let (_b, mut rx_b) = join(&registry, "Bob", 2);
+        drain(&mut rx_a);
+        drain(&mut rx_b);
+
+        assert!(registry.send_to_name("bob", Packet::new(1, vec![9])));
+        assert!(!registry.send_to_name("nobody", Packet::new(1, vec![9])));
+        assert!(registry.send_to_uuid(Uuid::from_u128(1), Packet::new(2, vec![8])));
+        assert_eq!(drain(&mut rx_b), vec![Packet::new(1, vec![9])]);
+        assert_eq!(drain(&mut rx_a), vec![Packet::new(2, vec![8])]);
+
+        registry.broadcast(Packet::new(3, vec![]), Some(a));
+        assert!(drain(&mut rx_a).is_empty());
+        assert_eq!(drain(&mut rx_b).len(), 1);
+
+        registry.broadcast_system_message("hello");
+        assert_eq!(drain(&mut rx_a)[0].id, play::SERVER_SYSTEM_CHAT_ID);
+        assert_eq!(
+            drain(&mut rx_b)[0].payload,
+            play::encode_system_chat("hello", false)
+        );
+    }
+
+    #[test]
+    fn pose_is_broadcast_on_change_only() {
+        let registry = PlayerRegistry::new();
+        let (a, _rx_a) = join(&registry, "Alice", 1);
+        let (_b, mut rx_b) = join(&registry, "Bob", 2);
+        drain(&mut rx_b);
+        registry.set_pose(a, true, false);
+        registry.set_pose(a, true, false);
+        assert_eq!(drain(&mut rx_b).len(), 1);
+        // Late joiners see the current pose.
+        let (_c, mut rx_c) = join(&registry, "Carol", 3);
+        assert!(
+            drain(&mut rx_c)
+                .iter()
+                .any(|packet| packet.id == play::SERVER_ENTITY_METADATA_ID)
+        );
+    }
+}

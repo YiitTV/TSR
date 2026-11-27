@@ -7,7 +7,6 @@ use std::{
 };
 
 use mc_protocol::{
-    chunk::{encode_chunk_data, encode_chunk_packet},
     codec::{CodecError, PacketReader, PacketWriter},
 };
 use thiserror::Error;
@@ -15,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{config::WorldConfig, inventory::Inventory, terrain};
 
-const PLAYER_VERSION: u8 = 3;
+const PLAYER_VERSION: u8 = 4;
 const CHUNK_VERSION: u8 = 1;
 const COMMIT_MARKER: u32 = 0x524d_4331;
 const MAX_RECORD_SIZE: usize = 2 * 1024 * 1024;
@@ -47,7 +46,7 @@ impl PlayerState {
     fn at_spawn(config: &WorldConfig) -> Self {
         Self {
             x: config.spawn_x,
-            y: config.spawn_y,
+            y: config.spawn_y.max(terrain::spawn_height(config.spawn_x, config.spawn_z)),
             z: config.spawn_z,
             yaw: 0.0,
             pitch: 0.0,
@@ -77,7 +76,7 @@ impl PlayerState {
         writer.put_bool(self.on_ground);
         writer.put_f32(self.exhaustion);
         writer.put_varint(i32::from(self.food_tick_timer));
-        for slot in self.inventory.hotbar {
+        for slot in self.inventory.slots {
             writer.put_varint(slot.item_id as i32);
             writer.put_varint(i32::from(slot.count));
         }
@@ -114,7 +113,14 @@ impl PlayerState {
                 .map_err(|_| WorldError::InvalidData("invalid food tick timer"))?;
         }
         if version >= 2 {
-            for slot in &mut state.inventory.hotbar {
+            // Versions 2 and 3 stored only the 9 hotbar slots (window 36-44);
+            // version 4 stores all 46 player-window slots.
+            let range = if version >= 4 {
+                0..crate::inventory::SLOT_COUNT
+            } else {
+                crate::inventory::HOTBAR
+            };
+            for slot in &mut state.inventory.slots[range] {
                 let item_id = reader.read_varint()?;
                 let count = reader.read_varint()?;
                 if item_id < 0 || !(0..=64).contains(&count) {
@@ -147,7 +153,7 @@ impl PlayerState {
             return Err(WorldError::InvalidData("invalid player state"));
         }
         if self.inventory.selected > 8
-            || self.inventory.hotbar.iter().any(|slot| {
+            || self.inventory.slots.iter().any(|slot| {
                 slot.count > 64
                     || (slot.count == 0 && slot.item_id != 0)
                     || (slot.count > 0 && slot.item_id == 0)
@@ -254,7 +260,7 @@ impl World {
             for block_z in (z - 0.2999).floor() as i32..=(z + 0.2999).floor() as i32 {
                 for block_x in (x - 0.2999).floor() as i32..=(x + 0.2999).floor() as i32 {
                     if (-64..320).contains(&block_y)
-                        && self.block_state_sync(block_x, block_y, block_z)? != terrain::AIR
+                        && crate::blocks::is_solid(self.block_state_sync(block_x, block_y, block_z)?)
                     {
                         return Ok(true);
                     }
@@ -270,12 +276,11 @@ impl World {
             return Ok(false);
         }
         for (offset_x, offset_z) in [(-0.29, -0.29), (-0.29, 0.29), (0.29, -0.29), (0.29, 0.29)] {
-            if self.block_state_sync(
+            if crate::blocks::is_solid(self.block_state_sync(
                 (x + offset_x).floor() as i32,
                 block_y,
                 (z + offset_z).floor() as i32,
-            )? != terrain::AIR
-            {
+            )?) {
                 return Ok(true);
             }
         }
@@ -283,7 +288,7 @@ impl World {
     }
 
     fn chunk_packet_sync(&self, chunk_x: i32, chunk_z: i32) -> Result<Vec<u8>, WorldError> {
-        let mut sections = terrain::flat_sections();
+        let mut sections = terrain::generate_sections(chunk_x, chunk_z);
         let changes = self
             .changes
             .read()
@@ -294,8 +299,7 @@ impl World {
                 sections[section].set_block(x as usize, (y + 64) as usize & 15, z as usize, state);
             }
         }
-        let data = encode_chunk_data(&sections);
-        Ok(encode_chunk_packet(chunk_x, chunk_z, &data))
+        Ok(terrain::encode_chunk(chunk_x, chunk_z, &sections))
     }
 
     fn block_state_sync(&self, x: i32, y: i32, z: i32) -> Result<u32, WorldError> {
@@ -310,7 +314,7 @@ impl World {
             .get(&chunk)
             .and_then(|blocks| blocks.get(&local))
             .copied()
-            .unwrap_or_else(|| terrain::flat_block(y)))
+            .unwrap_or_else(|| terrain::block_at(x, y, z)))
     }
 
     fn set_block_sync(&self, x: i32, y: i32, z: i32, state: u32) -> Result<u32, WorldError> {
@@ -329,12 +333,12 @@ impl World {
             .get(&chunk_key)
             .and_then(|blocks| blocks.get(&local))
             .copied()
-            .unwrap_or_else(|| terrain::flat_block(y));
+            .unwrap_or_else(|| terrain::block_at(x, y, z));
         if previous == state {
             return Ok(previous);
         }
         let mut updated = changes.get(&chunk_key).cloned().unwrap_or_default();
-        if state == terrain::flat_block(y) {
+        if state == terrain::block_at(x, y, z) {
             updated.remove(&local);
         } else {
             updated.insert(local, state);
@@ -575,6 +579,68 @@ mod tests {
         world.save_player_sync(uuid, &state).unwrap();
         assert_eq!(world.load_player_sync(uuid).unwrap(), state);
         fs::remove_dir_all(world.root()).unwrap();
+    }
+
+    #[test]
+    fn full_inventory_round_trips_and_old_versions_still_load() {
+        let mut state = PlayerState::at_spawn(&WorldConfig::default());
+        state.inventory.slots[9] = crate::inventory::ItemStack::new(28, 5);
+        state.inventory.slots[5] = crate::inventory::ItemStack::new(954, 1);
+        state.inventory.slots[45] = crate::inventory::ItemStack::new(35, 64);
+        state.inventory.selected = 3;
+        assert_eq!(PlayerState::decode(&state.encode()).unwrap(), state);
+
+        // Hand-built version 2 and 3 records with a hotbar-only inventory.
+        for version in [2_u8, 3] {
+            let mut writer = PacketWriter::new();
+            writer.put_u8(version);
+            writer.put_f64(1.5);
+            writer.put_f64(70.0);
+            writer.put_f64(-3.5);
+            writer.put_f32(10.0);
+            writer.put_f32(5.0);
+            writer.put_f32(18.0);
+            writer.put_varint(15);
+            writer.put_f32(2.0);
+            writer.put_u8(0);
+            writer.put_bool(true);
+            if version >= 3 {
+                writer.put_f32(1.0);
+                writer.put_varint(7);
+            }
+            for index in 0..9 {
+                if index == 2 {
+                    writer.put_varint(35);
+                    writer.put_varint(12);
+                } else {
+                    writer.put_varint(0);
+                    writer.put_varint(0);
+                }
+            }
+            writer.put_u8(2);
+            let loaded = PlayerState::decode(&writer.into_inner()).unwrap();
+            assert_eq!(loaded.inventory.slots[38].item_id, 35);
+            assert_eq!(loaded.inventory.slots[38].count, 12);
+            assert_eq!(loaded.inventory.selected, 2);
+            assert_eq!(loaded.inventory.selected_slot().count, 12);
+            assert!(loaded.inventory.slots[..36].iter().all(|slot| slot.is_empty()));
+        }
+
+        // Version 1 had no inventory at all.
+        let mut writer = PacketWriter::new();
+        writer.put_u8(1);
+        writer.put_f64(1.5);
+        writer.put_f64(70.0);
+        writer.put_f64(-3.5);
+        writer.put_f32(10.0);
+        writer.put_f32(5.0);
+        writer.put_f32(18.0);
+        writer.put_varint(15);
+        writer.put_f32(2.0);
+        writer.put_u8(0);
+        writer.put_bool(true);
+        let loaded = PlayerState::decode(&writer.into_inner()).unwrap();
+        assert!(loaded.inventory.slots.iter().all(|slot| slot.is_empty()));
     }
 
     #[test]

@@ -27,5 +27,23 @@ spawn_x = 0.5
 spawn_y = 65.0
 spawn_z = 0.5
 
+[game]
+default_game_mode = "survival"   # survival, creative, adventure, spectator (new players only)
+difficulty = "normal"            # peaceful, easy, normal, hard
+hardcore = false
+seed = 0
+spawn_protection = 16
+
+# Initial game rules; only used when the world has no level.json yet.
+[game.gamerules]
+doDaylightCycle = true
+doWeatherCycle = true
+keepInventory = false
+naturalRegeneration = true
+fallDamage = true
+doImmediateRespawn = false
+showDeathMessages = true
+spawnRadius = 10
+
 [logging]
 level = "info"

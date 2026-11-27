@@ -1,0 +1,1414 @@
+//! Inventory windows: click handling, crafting grids, chests and their
+//! persistence, plus the packet glue used by `connection.rs`.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+};
+
+use mc_protocol::{
+    codec::{PacketReader, PacketWriter},
+    play::{self, ContainerClick, CreativeSlot, HashedStack},
+    transport::Transport,
+};
+use tokio::net::TcpStream;
+use tracing::{debug, warn};
+
+use crate::{
+    connection::ConnectionError,
+    inventory::{self, Inventory, ItemStack, armor_slot, craft},
+    world::{PlayerState, World},
+};
+
+pub const CHEST_SIZE: usize = 27;
+pub type BlockPos = (i32, i32, i32);
+type ServerTransport = Transport<TcpStream>;
+
+/// Block state ids of 1.21.11 (PrismarineJS minecraft-data blocks.json).
+const CRAFTING_TABLE_STATE: u32 = 5109;
+const CHEST_STATES: std::ops::RangeInclusive<u32> = 3786..=3809;
+
+pub fn is_crafting_table(state: u32) -> bool {
+    state == CRAFTING_TABLE_STATE
+}
+
+pub fn is_chest(state: u32) -> bool {
+    CHEST_STATES.contains(&state)
+}
+
+// ---------------------------------------------------------------------------
+// Chest persistence
+// ---------------------------------------------------------------------------
+
+const CHEST_FILE_VERSION: u8 = 1;
+const MAX_CHESTS: i32 = 1_000_000;
+
+/// Contents of every chest of one world, stored in `containers.bin` under the
+/// world folder (separate from the chunk format).
+pub struct ChestStore {
+    path: PathBuf,
+    chests: Mutex<HashMap<BlockPos, [ItemStack; CHEST_SIZE]>>,
+}
+
+impl ChestStore {
+    /// Returns the process-wide store for a world folder, so that several
+    /// connections share the same contents.
+    pub fn shared(root: &Path) -> Arc<ChestStore> {
+        static STORES: OnceLock<Mutex<HashMap<PathBuf, Arc<ChestStore>>>> = OnceLock::new();
+        let mut stores = STORES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        stores
+            .entry(root.to_path_buf())
+            .or_insert_with(|| Arc::new(Self::open(root)))
+            .clone()
+    }
+
+    pub fn open(root: &Path) -> Self {
+        let path = root.join("containers.bin");
+        let chests = match fs::read(&path) {
+            Ok(bytes) => match decode_chests(&bytes) {
+                Some(chests) => chests,
+                None => {
+                    warn!(path = %path.display(), "ignoring unreadable chest file");
+                    HashMap::new()
+                }
+            },
+            Err(_) => HashMap::new(),
+        };
+        Self {
+            path,
+            chests: Mutex::new(chests),
+        }
+    }
+
+    pub fn get(&self, pos: BlockPos) -> [ItemStack; CHEST_SIZE] {
+        self.chests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&pos)
+            .copied()
+            .unwrap_or([ItemStack::EMPTY; CHEST_SIZE])
+    }
+
+    pub fn set(&self, pos: BlockPos, items: [ItemStack; CHEST_SIZE]) {
+        let mut chests = self.chests.lock().unwrap_or_else(|error| error.into_inner());
+        if items.iter().all(|stack| stack.is_empty()) {
+            if chests.remove(&pos).is_none() {
+                return;
+            }
+        } else if chests.get(&pos) == Some(&items) {
+            return;
+        } else {
+            chests.insert(pos, items);
+        }
+        let bytes = encode_chests(&chests);
+        let temporary = self.path.with_extension("tmp");
+        let result = fs::write(&temporary, bytes).and_then(|()| fs::rename(&temporary, &self.path));
+        if let Err(error) = result {
+            warn!(%error, "could not save chest contents");
+        }
+    }
+}
+
+fn encode_chests(chests: &HashMap<BlockPos, [ItemStack; CHEST_SIZE]>) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_u8(CHEST_FILE_VERSION);
+    writer.put_varint(chests.len() as i32);
+    let mut positions: Vec<_> = chests.keys().copied().collect();
+    positions.sort_unstable();
+    for pos in positions {
+        writer.put_i32(pos.0);
+        writer.put_i32(pos.1);
+        writer.put_i32(pos.2);
+        for stack in chests[&pos] {
+            writer.put_varint(stack.item_id as i32);
+            writer.put_varint(i32::from(stack.count));
+        }
+    }
+    writer.into_inner()
+}
+
+fn decode_chests(bytes: &[u8]) -> Option<HashMap<BlockPos, [ItemStack; CHEST_SIZE]>> {
+    let mut reader = PacketReader::new(bytes);
+    if reader.read_u8().ok()? != CHEST_FILE_VERSION {
+        return None;
+    }
+    let count = reader.read_varint().ok()?;
+    if !(0..=MAX_CHESTS).contains(&count) {
+        return None;
+    }
+    let mut chests = HashMap::new();
+    for _ in 0..count {
+        let pos = (
+            reader.read_i32().ok()?,
+            reader.read_i32().ok()?,
+            reader.read_i32().ok()?,
+        );
+        let mut items = [ItemStack::EMPTY; CHEST_SIZE];
+        for stack in &mut items {
+            let item_id = reader.read_varint().ok()?;
+            let amount = reader.read_varint().ok()?;
+            if item_id < 0 || !(0..=64).contains(&amount) {
+                return None;
+            }
+            *stack = ItemStack::new(item_id as u32, amount as u8);
+        }
+        chests.insert(pos, items);
+    }
+    reader.finish().ok()?;
+    Some(chests)
+}
+
+// ---------------------------------------------------------------------------
+// Menu (one open window) and click semantics
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    /// The player's own inventory window (id 0, 2x2 crafting).
+    Player,
+    /// Crafting table: slots 0 output, 1-9 grid, 10-36 main, 37-45 hotbar.
+    Crafting,
+    /// Single chest: slots 0-26 chest, 27-53 main, 54-62 hotbar.
+    Chest,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Loc {
+    Top(usize),
+    Inv(usize),
+}
+
+#[derive(Clone, Debug)]
+struct Drag {
+    kind: u8,
+    slots: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Menu {
+    pub kind: Kind,
+    pub window_id: i32,
+    pub state_id: i32,
+    pub cursor: ItemStack,
+    top: Vec<ItemStack>,
+    pub chest_pos: Option<BlockPos>,
+    drag: Option<Drag>,
+}
+
+impl Menu {
+    pub fn player(state_id: i32) -> Self {
+        Self {
+            kind: Kind::Player,
+            window_id: 0,
+            state_id,
+            cursor: ItemStack::EMPTY,
+            top: Vec::new(),
+            chest_pos: None,
+            drag: None,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self.kind {
+            Kind::Player | Kind::Crafting => inventory::SLOT_COUNT,
+            Kind::Chest => CHEST_SIZE + 36,
+        }
+    }
+
+    fn loc(&self, slot: usize) -> Loc {
+        match self.kind {
+            Kind::Player => Loc::Inv(slot),
+            Kind::Crafting => match slot {
+                0..=9 => Loc::Top(slot),
+                10..=36 => Loc::Inv(slot - 10 + 9),
+                _ => Loc::Inv(slot - 37 + 36),
+            },
+            Kind::Chest => match slot {
+                0..=26 => Loc::Top(slot),
+                27..=53 => Loc::Inv(slot - 27 + 9),
+                _ => Loc::Inv(slot - 54 + 36),
+            },
+        }
+    }
+
+    fn get(&self, inv: &Inventory, loc: Loc) -> ItemStack {
+        match loc {
+            Loc::Top(index) => self.top[index],
+            Loc::Inv(index) => inv.slots[index],
+        }
+    }
+
+    fn set(&mut self, inv: &mut Inventory, loc: Loc, stack: ItemStack) {
+        let stack = if stack.is_empty() { ItemStack::EMPTY } else { stack };
+        match loc {
+            Loc::Top(index) => self.top[index] = stack,
+            Loc::Inv(index) => inv.slots[index] = stack,
+        }
+    }
+
+    pub fn slot(&self, inv: &Inventory, slot: usize) -> ItemStack {
+        self.get(inv, self.loc(slot))
+    }
+
+    fn is_output(&self, loc: Loc) -> bool {
+        matches!(
+            (self.kind, loc),
+            (Kind::Player, Loc::Inv(0)) | (Kind::Crafting, Loc::Top(0))
+        )
+    }
+
+    fn may_place(&self, loc: Loc, stack: ItemStack) -> bool {
+        if self.is_output(loc) {
+            return false;
+        }
+        if let (Kind::Player, Loc::Inv(index @ 5..=8)) = (self.kind, loc) {
+            return armor_slot(stack.item_id) == Some((index - 5) as u8);
+        }
+        true
+    }
+
+    fn limit(&self, loc: Loc, stack: ItemStack) -> u8 {
+        if let (Kind::Player, Loc::Inv(5..=8)) = (self.kind, loc) {
+            1
+        } else {
+            stack.max()
+        }
+    }
+
+    fn grid(&self) -> Option<(Vec<Loc>, usize)> {
+        match self.kind {
+            Kind::Player => Some(((1..5).map(Loc::Inv).collect(), 2)),
+            Kind::Crafting => Some(((1..10).map(Loc::Top).collect(), 3)),
+            Kind::Chest => None,
+        }
+    }
+
+    pub fn refresh_output(&mut self, inv: &mut Inventory) {
+        let Some((locs, width)) = self.grid() else {
+            return;
+        };
+        let items: Vec<ItemStack> = locs.iter().map(|&loc| self.get(inv, loc)).collect();
+        let output = craft(&items, width, width);
+        let output_loc = if self.kind == Kind::Player {
+            Loc::Inv(0)
+        } else {
+            Loc::Top(0)
+        };
+        self.set(inv, output_loc, output);
+    }
+
+    fn consume_grid(&mut self, inv: &mut Inventory) {
+        if let Some((locs, _)) = self.grid() {
+            for loc in locs {
+                let mut stack = self.get(inv, loc);
+                stack.shrink(1);
+                self.set(inv, loc, stack);
+            }
+        }
+    }
+
+    /// Vanilla `moveItemStackTo`: merge into matching stacks, then fill empty
+    /// slots, over a window-slot range (optionally back to front).
+    fn move_to(&mut self, inv: &mut Inventory, stack: &mut ItemStack, range: Range<usize>, reverse: bool) {
+        let slots: Vec<usize> = if reverse {
+            range.rev().collect()
+        } else {
+            range.collect()
+        };
+        for pass in 0..2 {
+            for &slot in &slots {
+                if stack.is_empty() {
+                    return;
+                }
+                let loc = self.loc(slot);
+                let current = self.get(inv, loc);
+                if pass == 0 {
+                    if current.is_empty() || !current.same_item(*stack) {
+                        continue;
+                    }
+                    let room = self.limit(loc, *stack).saturating_sub(current.count);
+                    let moved = room.min(stack.count);
+                    if moved > 0 {
+                        self.set(inv, loc, ItemStack::new(current.item_id, current.count + moved));
+                        stack.shrink(moved);
+                    }
+                } else {
+                    if !current.is_empty() || !self.may_place(loc, *stack) {
+                        continue;
+                    }
+                    let moved = self.limit(loc, *stack).min(stack.count);
+                    self.set(inv, loc, ItemStack::new(stack.item_id, moved));
+                    stack.shrink(moved);
+                }
+            }
+        }
+    }
+
+    fn take_output(&mut self, inv: &mut Inventory, loc: Loc) {
+        let output = self.get(inv, loc);
+        if output.is_empty() {
+            return;
+        }
+        if self.cursor.is_empty() {
+            self.cursor = output;
+        } else if self.cursor.same_item(output)
+            && u16::from(self.cursor.count) + u16::from(output.count) <= u16::from(self.cursor.max())
+        {
+            self.cursor.count += output.count;
+        } else {
+            return;
+        }
+        self.consume_grid(inv);
+        self.refresh_output(inv);
+    }
+
+    fn click_normal(&mut self, inv: &mut Inventory, loc: Loc, right: bool) {
+        if self.is_output(loc) {
+            self.take_output(inv, loc);
+            return;
+        }
+        let current = self.get(inv, loc);
+        let cursor = self.cursor;
+        if current.is_empty() {
+            if cursor.is_empty() || !self.may_place(loc, cursor) {
+                return;
+            }
+            let wanted = if right { 1 } else { cursor.count };
+            let amount = wanted.min(self.limit(loc, cursor));
+            self.set(inv, loc, ItemStack::new(cursor.item_id, amount));
+            self.cursor.shrink(amount);
+        } else if cursor.is_empty() {
+            let amount = if right { current.count.div_ceil(2) } else { current.count };
+            self.cursor = ItemStack::new(current.item_id, amount);
+            let mut rest = current;
+            rest.shrink(amount);
+            self.set(inv, loc, rest);
+        } else if current.same_item(cursor) {
+            let room = self.limit(loc, cursor).saturating_sub(current.count);
+            let wanted = if right { 1 } else { cursor.count };
+            let amount = wanted.min(room);
+            if amount > 0 {
+                self.set(inv, loc, ItemStack::new(current.item_id, current.count + amount));
+                self.cursor.shrink(amount);
+            }
+        } else if self.may_place(loc, cursor) && cursor.count <= self.limit(loc, cursor) {
+            self.set(inv, loc, cursor);
+            self.cursor = current;
+        }
+    }
+
+    /// Shift-click one step. Returns whether anything moved.
+    fn quick_move(&mut self, inv: &mut Inventory, slot: usize) -> bool {
+        let loc = self.loc(slot);
+        let mut stack = self.get(inv, loc);
+        if stack.is_empty() {
+            return false;
+        }
+        let original = stack.count;
+        let all = inventory::SLOT_COUNT;
+        let (range, reverse) = match (self.kind, slot) {
+            (Kind::Player, 0) => (9..all - 1, true),
+            (Kind::Player, 1..=8) | (Kind::Player, 45) => (9..all - 1, false),
+            (Kind::Player, 9..=35) => {
+                if let Some(armor) = armor_slot(stack.item_id) {
+                    let target = Loc::Inv(5 + usize::from(armor));
+                    if self.get(inv, target).is_empty() {
+                        self.set(inv, target, ItemStack::new(stack.item_id, 1));
+                        stack.shrink(1);
+                        self.set(inv, loc, stack);
+                        return true;
+                    }
+                }
+                (36..45, false)
+            }
+            (Kind::Player, _) => {
+                if let Some(armor) = armor_slot(stack.item_id) {
+                    let target = Loc::Inv(5 + usize::from(armor));
+                    if self.get(inv, target).is_empty() {
+                        self.set(inv, target, ItemStack::new(stack.item_id, 1));
+                        stack.shrink(1);
+                        self.set(inv, loc, stack);
+                        return true;
+                    }
+                }
+                (9..36, false)
+            }
+            (Kind::Crafting, 0) => (10..all, true),
+            (Kind::Crafting, 1..=9) => (10..all, false),
+            (Kind::Crafting, 10..=36) => (37..all, false),
+            (Kind::Crafting, _) => (10..37, false),
+            (Kind::Chest, 0..=26) => (27..CHEST_SIZE + 36, true),
+            (Kind::Chest, _) => (0..CHEST_SIZE, false),
+        };
+        if self.is_output(loc) {
+            let saved_top = self.top.clone();
+            let saved_inv = inv.clone();
+            self.move_to(inv, &mut stack, range, reverse);
+            if !stack.is_empty() {
+                self.top = saved_top;
+                *inv = saved_inv;
+                return false;
+            }
+            self.consume_grid(inv);
+            self.refresh_output(inv);
+            return true;
+        }
+        self.move_to(inv, &mut stack, range, reverse);
+        if stack.count == original {
+            return false;
+        }
+        self.set(inv, loc, stack);
+        true
+    }
+
+    fn click_number_key(&mut self, inv: &mut Inventory, loc: Loc, button: i8) -> bool {
+        let hot = match button {
+            0..=8 => Loc::Inv(inventory::HOTBAR.start + button as usize),
+            40 => Loc::Inv(inventory::OFFHAND),
+            _ => return false,
+        };
+        if hot == loc {
+            return true;
+        }
+        let a = self.get(inv, loc);
+        let b = self.get(inv, hot);
+        if self.is_output(loc) {
+            if b.is_empty() && !a.is_empty() {
+                self.set(inv, hot, a);
+                self.consume_grid(inv);
+                self.refresh_output(inv);
+            }
+            return true;
+        }
+        if a.is_empty() && b.is_empty() {
+            return true;
+        }
+        if a.is_empty() {
+            if self.may_place(loc, b) {
+                let amount = b.count.min(self.limit(loc, b));
+                self.set(inv, loc, ItemStack::new(b.item_id, amount));
+                let mut rest = b;
+                rest.shrink(amount);
+                self.set(inv, hot, rest);
+            }
+        } else if b.is_empty() {
+            self.set(inv, hot, a);
+            self.set(inv, loc, ItemStack::EMPTY);
+        } else if self.may_place(loc, b)
+            && b.count <= self.limit(loc, b)
+            && self.may_place(hot, a)
+            && a.count <= self.limit(hot, a)
+        {
+            self.set(inv, loc, b);
+            self.set(inv, hot, a);
+        }
+        true
+    }
+
+    fn drag(&mut self, inv: &mut Inventory, slot: i16, button: i8) -> bool {
+        let kind = match button {
+            0 | 1 | 2 => 0,
+            4 | 5 | 6 => 1,
+            8 | 9 | 10 => 2,
+            _ => return false,
+        };
+        match button {
+            0 | 4 | 8 => {
+                self.drag = Some(Drag {
+                    kind,
+                    slots: Vec::new(),
+                });
+                true
+            }
+            1 | 5 | 9 => {
+                let Some(mut drag) = self.drag.take() else {
+                    return false;
+                };
+                if drag.kind != kind || slot < 0 || slot as usize >= self.len() {
+                    return false;
+                }
+                let slot = slot as usize;
+                let loc = self.loc(slot);
+                let current = self.get(inv, loc);
+                if !self.cursor.is_empty()
+                    && !drag.slots.contains(&slot)
+                    && self.may_place(loc, self.cursor)
+                    && (current.is_empty() || current.same_item(self.cursor))
+                {
+                    drag.slots.push(slot);
+                }
+                self.drag = Some(drag);
+                true
+            }
+            _ => {
+                let Some(drag) = self.drag.take() else {
+                    return false;
+                };
+                if drag.kind != kind {
+                    return false;
+                }
+                self.finish_drag(inv, drag);
+                true
+            }
+        }
+    }
+
+    fn finish_drag(&mut self, inv: &mut Inventory, drag: Drag) {
+        let cursor = self.cursor;
+        if drag.slots.is_empty() || cursor.is_empty() {
+            return;
+        }
+        if drag.slots.len() == 1 {
+            if drag.kind != 2 {
+                let loc = self.loc(drag.slots[0]);
+                self.click_normal(inv, loc, drag.kind == 1);
+            }
+            return;
+        }
+        let per = match drag.kind {
+            0 => cursor.count / drag.slots.len() as u8,
+            1 => 1,
+            _ => cursor.max(),
+        };
+        let mut remaining = cursor.count;
+        for slot in drag.slots {
+            let loc = self.loc(slot);
+            let current = self.get(inv, loc);
+            let room = self.limit(loc, cursor).saturating_sub(current.count);
+            let mut put = per.min(room);
+            if drag.kind != 2 {
+                put = put.min(remaining);
+            }
+            if put == 0 {
+                continue;
+            }
+            self.set(inv, loc, ItemStack::new(cursor.item_id, current.count + put));
+            if drag.kind != 2 {
+                remaining -= put;
+            }
+        }
+        self.cursor = ItemStack::new(cursor.item_id, remaining);
+    }
+
+    fn double_click(&mut self, inv: &mut Inventory) {
+        if self.cursor.is_empty() {
+            return;
+        }
+        for pass in 0..2 {
+            for slot in 0..self.len() {
+                if self.cursor.count >= self.cursor.max() {
+                    return;
+                }
+                let loc = self.loc(slot);
+                if self.is_output(loc) {
+                    continue;
+                }
+                let mut stack = self.get(inv, loc);
+                if stack.is_empty() || !stack.same_item(self.cursor) {
+                    continue;
+                }
+                if pass == 0 && stack.count >= stack.max() {
+                    continue;
+                }
+                let take = (self.cursor.max() - self.cursor.count).min(stack.count);
+                self.cursor.count += take;
+                stack.shrink(take);
+                self.set(inv, loc, stack);
+            }
+        }
+    }
+
+    /// Applies one click. Returns false when the click is malformed.
+    pub fn click(&mut self, inv: &mut Inventory, creative: bool, slot: i16, button: i8, mode: i32) -> bool {
+        if mode != 5 {
+            self.drag = None;
+        }
+        let outside = slot == -999;
+        if mode != 5 && !outside && (slot < 0 || slot as usize >= self.len()) {
+            return false;
+        }
+        let valid_slot = (slot >= 0 && (slot as usize) < self.len()).then(|| self.loc(slot as usize));
+        let ok = match mode {
+            0 => {
+                if !(0..=1).contains(&button) {
+                    return false;
+                }
+                if outside {
+                    // Dropping deletes the item (no item entities yet).
+                    if button == 0 {
+                        self.cursor = ItemStack::EMPTY;
+                    } else {
+                        self.cursor.shrink(1);
+                    }
+                } else if let Some(loc) = valid_slot {
+                    self.click_normal(inv, loc, button == 1);
+                }
+                true
+            }
+            1 => {
+                if !(0..=1).contains(&button) {
+                    return false;
+                }
+                if valid_slot.is_some() {
+                    let slot = slot as usize;
+                    let mut guard = 0;
+                    loop {
+                        let before = self.slot(inv, slot);
+                        if guard > 2304 || !self.quick_move(inv, slot) {
+                            break;
+                        }
+                        guard += 1;
+                        let after = self.slot(inv, slot);
+                        if after.is_empty() || !after.same_item(before) {
+                            break;
+                        }
+                    }
+                }
+                true
+            }
+            2 => match valid_slot {
+                Some(loc) => self.click_number_key(inv, loc, button),
+                None => false,
+            },
+            3 => {
+                if creative && self.cursor.is_empty() {
+                    if let Some(loc) = valid_slot {
+                        let stack = self.get(inv, loc);
+                        if !stack.is_empty() {
+                            self.cursor = ItemStack::new(stack.item_id, stack.max());
+                        }
+                    }
+                }
+                true
+            }
+            4 => {
+                if !(0..=1).contains(&button) {
+                    return false;
+                }
+                if let Some(loc) = valid_slot {
+                    if self.cursor.is_empty() {
+                        if self.is_output(loc) {
+                            self.consume_grid(inv);
+                            self.refresh_output(inv);
+                        } else {
+                            // Dropping deletes the item (no item entities yet).
+                            let mut stack = self.get(inv, loc);
+                            stack.shrink(if button == 0 { 1 } else { stack.count });
+                            self.set(inv, loc, stack);
+                        }
+                    }
+                }
+                true
+            }
+            5 => {
+                if (8..=10).contains(&button) && !creative {
+                    // middle-button drags are creative only
+                    self.drag = None;
+                    return true;
+                }
+                self.drag(inv, slot, button)
+            }
+            6 => {
+                if button != 0 {
+                    return false;
+                }
+                self.double_click(inv);
+                true
+            }
+            _ => false,
+        };
+        self.refresh_output(inv);
+        ok
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session: the open window of one player
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct ClickOutcome {
+    /// Send the full window content again.
+    pub resync: bool,
+    /// Window slots the client could not predict (e.g. crafting output).
+    pub slot_updates: Vec<usize>,
+}
+
+pub struct Session {
+    pub menu: Menu,
+    store: Arc<ChestStore>,
+    next_window_id: i32,
+    player_state_id: i32,
+}
+
+fn claim_matches(claim: Option<&HashedStack>, server: ItemStack) -> bool {
+    match claim {
+        None => server.is_empty(),
+        Some(claim) if claim.count <= 0 => server.is_empty(),
+        Some(claim) => {
+            !server.is_empty()
+                && claim.item_id == server.item_id as i32
+                && claim.count == i32::from(server.count)
+                && claim.components == 0
+                && claim.removed_components == 0
+        }
+    }
+}
+
+impl Session {
+    pub fn new(store: Arc<ChestStore>) -> Self {
+        Self {
+            menu: Menu::player(0),
+            store,
+            next_window_id: 1,
+            player_state_id: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.menu = Menu::player(self.player_state_id);
+        self.menu.cursor = ItemStack::EMPTY;
+    }
+
+    fn bump_state(&mut self) -> i32 {
+        self.menu.state_id = (self.menu.state_id + 1) & 0x7fff;
+        if self.menu.kind == Kind::Player {
+            self.player_state_id = self.menu.state_id;
+        }
+        self.menu.state_id
+    }
+
+    fn sync_chest_from_store(&mut self) {
+        if let Some(pos) = self.menu.chest_pos {
+            self.menu.top = self.store.get(pos).to_vec();
+        }
+    }
+
+    fn save_chest(&self) {
+        if let Some(pos) = self.menu.chest_pos {
+            let mut items = [ItemStack::EMPTY; CHEST_SIZE];
+            items.copy_from_slice(&self.menu.top);
+            self.store.set(pos, items);
+        }
+    }
+
+    /// Validates and applies a click against the server state.
+    pub fn apply_click(&mut self, inv: &mut Inventory, creative: bool, click: &ContainerClick) -> ClickOutcome {
+        if click.window_id != self.menu.window_id {
+            debug!(window = click.window_id, "click for a window that is not open");
+            return ClickOutcome::default();
+        }
+        if click.state_id != self.menu.state_id {
+            return ClickOutcome {
+                resync: true,
+                slot_updates: Vec::new(),
+            };
+        }
+        self.sync_chest_from_store();
+        let length = self.menu.len();
+        let before: Vec<ItemStack> = (0..length).map(|slot| self.menu.slot(inv, slot)).collect();
+        let valid = self
+            .menu
+            .click(inv, creative, click.slot, click.button, click.mode);
+        self.save_chest();
+        let mut outcome = ClickOutcome::default();
+        if !valid {
+            outcome.resync = true;
+            return outcome;
+        }
+        let mut claimed = HashSet::new();
+        for (location, claim) in &click.changed {
+            if *location < 0 || *location as usize >= length {
+                outcome.resync = true;
+                return outcome;
+            }
+            let slot = *location as usize;
+            claimed.insert(slot);
+            if !claim_matches(claim.as_ref(), self.menu.slot(inv, slot)) {
+                if self.is_output_slot(slot) {
+                    outcome.slot_updates.push(slot);
+                } else {
+                    outcome.resync = true;
+                }
+            }
+        }
+        for slot in 0..length {
+            if self.menu.slot(inv, slot) != before[slot] && !claimed.contains(&slot) {
+                if self.is_output_slot(slot) {
+                    outcome.slot_updates.push(slot);
+                } else {
+                    outcome.resync = true;
+                }
+            }
+        }
+        if !claim_matches(click.cursor.as_ref(), self.menu.cursor) {
+            outcome.resync = true;
+        }
+        outcome.slot_updates.sort_unstable();
+        outcome.slot_updates.dedup();
+        outcome
+    }
+
+    fn is_output_slot(&self, slot: usize) -> bool {
+        slot == 0 && matches!(self.menu.kind, Kind::Player | Kind::Crafting)
+    }
+
+    pub fn content(&self, inv: &Inventory) -> Vec<(u32, u8)> {
+        (0..self.menu.len())
+            .map(|slot| {
+                let stack = self.menu.slot(inv, slot);
+                (stack.item_id, stack.count)
+            })
+            .collect()
+    }
+
+    /// Closes the current window: grid items and the cursor stack go back to
+    /// the inventory (what does not fit is deleted).
+    pub fn close(&mut self, inv: &mut Inventory) {
+        self.save_chest();
+        if self.menu.kind == Kind::Crafting {
+            for slot in 1..10 {
+                let stack = std::mem::take(&mut self.menu.top[slot]);
+                if !stack.is_empty() {
+                    inv.insert(stack);
+                }
+            }
+        }
+        inv.return_crafting_items();
+        let cursor = std::mem::take(&mut self.menu.cursor);
+        if !cursor.is_empty() {
+            inv.insert(cursor);
+        }
+        self.menu = Menu::player(self.player_state_id);
+    }
+
+    fn open(&mut self, inv: &mut Inventory, kind: Kind, chest_pos: Option<BlockPos>) {
+        if self.menu.kind != Kind::Player {
+            self.close(inv);
+        }
+        let cursor = self.menu.cursor;
+        self.menu = Menu::player(self.player_state_id);
+        self.menu.cursor = cursor;
+        self.menu.kind = kind;
+        self.menu.window_id = self.next_window_id;
+        self.next_window_id = self.next_window_id % 100 + 1;
+        self.menu.state_id = 0;
+        self.menu.chest_pos = chest_pos;
+        match kind {
+            Kind::Chest => self.sync_chest_from_store(),
+            Kind::Crafting => self.menu.top = vec![ItemStack::EMPTY; 10],
+            Kind::Player => {}
+        }
+    }
+
+    // -- packet glue ---------------------------------------------------------
+
+    async fn send_content(&mut self, transport: &mut ServerTransport, inv: &Inventory) -> Result<(), ConnectionError> {
+        let state_id = self.bump_state();
+        let cursor = (self.menu.cursor.item_id, self.menu.cursor.count);
+        transport
+            .write_frame(
+                play::SERVER_SET_CONTAINER_CONTENT_ID,
+                &play::encode_container_content(self.menu.window_id, state_id, &self.content(inv), cursor),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn handle_click(
+        &mut self,
+        transport: &mut ServerTransport,
+        player: &mut PlayerState,
+        payload: &[u8],
+    ) -> Result<(), ConnectionError> {
+        let click = ContainerClick::decode(payload)?;
+        let creative = player.game_mode == 1;
+        let outcome = self.apply_click(&mut player.inventory, creative, &click);
+        if outcome.resync {
+            self.send_content(transport, &player.inventory).await?;
+            return Ok(());
+        }
+        for slot in outcome.slot_updates {
+            let state_id = self.bump_state();
+            let stack = self.menu.slot(&player.inventory, slot);
+            transport
+                .write_frame(
+                    play::SERVER_SET_CONTAINER_SLOT_ID,
+                    &play::encode_container_slot(
+                        self.menu.window_id,
+                        state_id,
+                        slot as i16,
+                        (stack.item_id, stack.count),
+                    ),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn handle_close(
+        &mut self,
+        transport: &mut ServerTransport,
+        player: &mut PlayerState,
+        payload: &[u8],
+    ) -> Result<(), ConnectionError> {
+        let window_id = play::decode_container_close(payload)?;
+        if window_id != self.menu.window_id {
+            return Ok(());
+        }
+        self.close(&mut player.inventory);
+        self.send_content(transport, &player.inventory).await
+    }
+
+    pub async fn handle_creative(
+        &mut self,
+        transport: &mut ServerTransport,
+        player: &mut PlayerState,
+        payload: &[u8],
+    ) -> Result<(), ConnectionError> {
+        let request = CreativeSlot::decode(payload)?;
+        if player.game_mode != 1 || self.menu.kind != Kind::Player {
+            return self.send_content(transport, &player.inventory).await;
+        }
+        if request.had_components {
+            debug!("creative item components were dropped");
+        }
+        if request.slot == -1 {
+            return Ok(()); // dropping from creative deletes
+        }
+        if !(1..inventory::SLOT_COUNT as i16).contains(&request.slot) {
+            return self.send_content(transport, &player.inventory).await;
+        }
+        let stack = match request.item {
+            None => ItemStack::EMPTY,
+            Some((item_id, count)) => {
+                if item_id <= 0 || item_id as u32 > inventory::MAX_ITEM_ID || count <= 0 {
+                    return self.send_content(transport, &player.inventory).await;
+                }
+                let stack = ItemStack::new(item_id as u32, count.min(64) as u8);
+                ItemStack::new(stack.item_id, stack.count.min(stack.max()))
+            }
+        };
+        let slot = request.slot as usize;
+        if !self.menu.may_place(Loc::Inv(slot), stack) && !stack.is_empty() {
+            return self.send_content(transport, &player.inventory).await;
+        }
+        player.inventory.slots[slot] = stack;
+        self.menu.refresh_output(&mut player.inventory);
+        Ok(())
+    }
+
+    /// Right click on a block: opens the crafting table / chest screen.
+    /// Returns true when the click was consumed.
+    pub async fn try_open_block(
+        &mut self,
+        transport: &mut ServerTransport,
+        world: &Arc<World>,
+        player: &mut PlayerState,
+        sneaking: bool,
+        place: &play::BlockPlace,
+    ) -> Result<bool, ConnectionError> {
+        if sneaking && !player.inventory.selected_slot().is_empty() {
+            return Ok(false);
+        }
+        let reach = (f64::from(place.x) + 0.5 - player.x).powi(2)
+            + (f64::from(place.y) + 0.5 - player.y).powi(2)
+            + (f64::from(place.z) + 0.5 - player.z).powi(2);
+        if reach > 36.0 {
+            return Ok(false);
+        }
+        let state = world.block_state(place.x, place.y, place.z).await?;
+        let (kind, menu_type, title) = if is_crafting_table(state) {
+            (Kind::Crafting, play::MENU_CRAFTING, "Crafting")
+        } else if is_chest(state) {
+            (Kind::Chest, play::MENU_GENERIC_9X3, "Chest")
+        } else {
+            return Ok(false);
+        };
+        let pos = (place.x, place.y, place.z);
+        self.open(&mut player.inventory, kind, (kind == Kind::Chest).then_some(pos));
+        transport
+            .write_frame(
+                play::SERVER_ACKNOWLEDGE_DIGGING_ID,
+                &play::encode_sequence(place.sequence),
+            )
+            .await?;
+        transport
+            .write_frame(
+                play::SERVER_OPEN_SCREEN_ID,
+                &play::encode_open_screen(self.menu.window_id, menu_type, title),
+            )
+            .await?;
+        self.send_content(transport, &player.inventory).await?;
+        Ok(true)
+    }
+}
+
+/// Sends the whole player inventory with Set Player Inventory packets: the 9
+/// hotbar slots always (also when empty), other slots only when occupied,
+/// then the selected hotbar slot.
+pub async fn send_inventory(transport: &mut ServerTransport, inventory: &Inventory) -> Result<(), ConnectionError> {
+    for slot in inventory::HOTBAR {
+        send_player_slot(transport, inventory, slot).await?;
+    }
+    for slot in (inventory::ARMOR.start..inventory::SLOT_COUNT).filter(|slot| !inventory::HOTBAR.contains(slot)) {
+        if !inventory.slots[slot].is_empty() {
+            send_player_slot(transport, inventory, slot).await?;
+        }
+    }
+    transport
+        .write_frame(
+            play::SERVER_HELD_ITEM_SLOT_ID,
+            &play::encode_held_item_slot(inventory.selected),
+        )
+        .await?;
+    Ok(())
+}
+
+/// Sends one window slot of the player inventory (no-op for crafting slots).
+pub async fn send_player_slot(
+    transport: &mut ServerTransport,
+    inventory: &Inventory,
+    window_slot: usize,
+) -> Result<(), ConnectionError> {
+    let Some(index) = Inventory::player_inventory_index(window_slot) else {
+        return Ok(());
+    };
+    let stack = inventory.slots[window_slot];
+    transport
+        .write_frame(
+            play::SERVER_SET_PLAYER_INVENTORY_ID,
+            &play::encode_player_inventory_slot(index as i32, stack.item_id, stack.count),
+        )
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inv_with(slots: &[(usize, u32, u8)]) -> Inventory {
+        let mut inv = Inventory::default();
+        for &(slot, id, count) in slots {
+            inv.slots[slot] = ItemStack::new(id, count);
+        }
+        inv
+    }
+
+    fn player_menu() -> Menu {
+        Menu::player(0)
+    }
+
+    fn crafting_menu() -> Menu {
+        let mut menu = Menu::player(0);
+        menu.kind = Kind::Crafting;
+        menu.window_id = 1;
+        menu.top = vec![ItemStack::EMPTY; 10];
+        menu
+    }
+
+    fn chest_menu() -> Menu {
+        let mut menu = Menu::player(0);
+        menu.kind = Kind::Chest;
+        menu.window_id = 1;
+        menu.top = vec![ItemStack::EMPTY; CHEST_SIZE];
+        menu
+    }
+
+    #[test]
+    fn left_and_right_clicks_move_stacks_through_the_cursor() {
+        let mut inv = inv_with(&[(36, 28, 10)]);
+        let mut menu = player_menu();
+        assert!(menu.click(&mut inv, false, 36, 1, 0)); // right: take half
+        assert_eq!(menu.cursor, ItemStack::new(28, 5));
+        assert_eq!(inv.slots[36].count, 5);
+        assert!(menu.click(&mut inv, false, 37, 1, 0)); // right: place one
+        assert_eq!(inv.slots[37], ItemStack::new(28, 1));
+        assert_eq!(menu.cursor.count, 4);
+        assert!(menu.click(&mut inv, false, 36, 0, 0)); // left: merge all
+        assert_eq!(inv.slots[36].count, 9);
+        assert!(menu.cursor.is_empty());
+        // swap different items
+        inv.slots[38] = ItemStack::new(35, 3);
+        menu.click(&mut inv, false, 37, 0, 0);
+        menu.click(&mut inv, false, 38, 0, 0);
+        assert_eq!(inv.slots[38], ItemStack::new(28, 1));
+        assert_eq!(menu.cursor, ItemStack::new(35, 3));
+        // click outside drops (deletes)
+        menu.click(&mut inv, false, -999, 0, 0);
+        assert!(menu.cursor.is_empty());
+        // invalid slot is rejected
+        assert!(!menu.click(&mut inv, false, 99, 0, 0));
+    }
+
+    #[test]
+    fn stack_limits_are_enforced_when_merging_and_in_armor_slots() {
+        let mut inv = inv_with(&[(36, 28, 60), (37, 28, 10), (9, 954, 1), (10, 28, 1)]);
+        let mut menu = player_menu();
+        menu.click(&mut inv, false, 37, 0, 0);
+        menu.click(&mut inv, false, 36, 0, 0);
+        assert_eq!(inv.slots[36].count, 64);
+        assert_eq!(menu.cursor.count, 6);
+        // dirt cannot go into the helmet slot, a helmet can
+        menu.click(&mut inv, false, 5, 0, 0);
+        assert!(inv.slots[5].is_empty());
+        menu.click(&mut inv, false, 20, 0, 0);
+        let mut menu = player_menu();
+        menu.click(&mut inv, false, 9, 0, 0);
+        menu.click(&mut inv, false, 5, 0, 0);
+        assert_eq!(inv.slots[5].item_id, 954);
+        // output slot cannot be placed into
+        menu.cursor = ItemStack::new(28, 1);
+        menu.click(&mut inv, false, 0, 0, 0);
+        assert!(inv.slots[0].is_empty());
+    }
+
+    #[test]
+    fn shift_click_moves_between_hotbar_and_main_and_armor() {
+        let mut inv = inv_with(&[(36, 28, 64), (37, 954, 1)]);
+        let mut menu = player_menu();
+        menu.click(&mut inv, false, 36, 0, 1);
+        assert!(inv.slots[36].is_empty());
+        assert_eq!(inv.slots[9], ItemStack::new(28, 64));
+        menu.click(&mut inv, false, 37, 0, 1);
+        assert_eq!(inv.slots[5].item_id, 954); // helmet auto-equipped
+        assert!(inv.slots[37].is_empty());
+        menu.click(&mut inv, false, 9, 0, 1); // main -> hotbar
+        assert_eq!(inv.slots[36], ItemStack::new(28, 64));
+    }
+
+    #[test]
+    fn number_keys_swap_with_hotbar_slots() {
+        let mut inv = inv_with(&[(9, 35, 5), (38, 28, 2)]);
+        let mut menu = player_menu();
+        menu.click(&mut inv, false, 9, 2, 2); // hotbar slot index 2 = window 38
+        assert_eq!(inv.slots[9], ItemStack::new(28, 2));
+        assert_eq!(inv.slots[38], ItemStack::new(35, 5));
+        menu.click(&mut inv, false, 9, 40, 2); // offhand
+        assert_eq!(inv.slots[45], ItemStack::new(28, 2));
+        assert!(inv.slots[9].is_empty());
+        assert!(!menu.click(&mut inv, false, 9, 20, 2));
+    }
+
+    #[test]
+    fn drop_keys_delete_one_or_the_whole_stack() {
+        let mut inv = inv_with(&[(36, 28, 5)]);
+        let mut menu = player_menu();
+        menu.click(&mut inv, false, 36, 0, 4);
+        assert_eq!(inv.slots[36].count, 4);
+        menu.click(&mut inv, false, 36, 1, 4);
+        assert!(inv.slots[36].is_empty());
+    }
+
+    #[test]
+    fn double_click_collects_matching_stacks_into_the_cursor() {
+        let mut inv = inv_with(&[(36, 28, 20), (37, 28, 30), (9, 28, 64), (10, 35, 5)]);
+        let mut menu = player_menu();
+        menu.cursor = ItemStack::new(28, 10);
+        menu.click(&mut inv, false, 36, 0, 6);
+        assert_eq!(menu.cursor, ItemStack::new(28, 64));
+        assert!(inv.slots[36].is_empty());
+        assert!(inv.slots[37].is_empty());
+        assert_eq!(inv.slots[9].count, 60);
+        assert_eq!(inv.slots[10], ItemStack::new(35, 5));
+    }
+
+    #[test]
+    fn drag_distributes_evenly_or_one_each() {
+        let mut inv = Inventory::default();
+        let mut menu = player_menu();
+        menu.cursor = ItemStack::new(28, 10);
+        for (slot, button) in [(-999, 0), (9, 1), (10, 1), (11, 1), (-999, 2)] {
+            assert!(menu.click(&mut inv, false, slot, button, 5));
+        }
+        assert_eq!(inv.slots[9].count, 3);
+        assert_eq!(inv.slots[11].count, 3);
+        assert_eq!(menu.cursor.count, 1);
+        let mut menu = player_menu();
+        menu.cursor = ItemStack::new(28, 5);
+        for (slot, button) in [(-999, 4), (20, 5), (21, 5), (-999, 6)] {
+            assert!(menu.click(&mut inv, false, slot, button, 5));
+        }
+        assert_eq!(inv.slots[20].count, 1);
+        assert_eq!(inv.slots[21].count, 1);
+        assert_eq!(menu.cursor.count, 3);
+        // unmatched drag add is rejected
+        assert!(!menu.click(&mut inv, false, 22, 1, 5));
+    }
+
+    #[test]
+    fn crafting_in_the_player_grid_and_shift_click_output() {
+        let mut inv = inv_with(&[(36, items_oak_log(), 3)]);
+        let mut menu = player_menu();
+        menu.click(&mut inv, false, 36, 0, 0);
+        menu.click(&mut inv, false, 1, 1, 0); // one log into the grid
+        assert_eq!(inv.slots[0], ItemStack::new(36, 4));
+        menu.click(&mut inv, false, 36, 0, 0); // put the rest back
+        menu.click(&mut inv, false, 0, 0, 0); // take planks
+        assert_eq!(menu.cursor, ItemStack::new(36, 4));
+        assert!(inv.slots[0].is_empty());
+        assert!(inv.slots[1].is_empty());
+        menu.click(&mut inv, false, 1, 1, 0); // cursor is planks now: put one in grid
+        assert_eq!(inv.slots[1], ItemStack::new(36, 1));
+        // shift-click output repeatedly crafts all logs
+        let mut inv = inv_with(&[(1, items_oak_log(), 3)]);
+        let mut menu = player_menu();
+        menu.refresh_output(&mut inv);
+        menu.click(&mut inv, false, 0, 0, 1);
+        assert!(inv.slots[1].is_empty());
+        let planks: u32 = inv.slots.iter().filter(|s| s.item_id == 36).map(|s| u32::from(s.count)).sum();
+        assert_eq!(planks, 12);
+        assert!(inv.slots[0].is_empty());
+    }
+
+    fn items_oak_log() -> u32 {
+        inventory::items::OAK_LOG
+    }
+
+    #[test]
+    fn crafting_table_window_makes_a_pickaxe_and_returns_items_on_close() {
+        let mut inv = inv_with(&[(36, 36, 3), (37, 946, 2)]);
+        let mut menu = crafting_menu();
+        // window slots: grid 1..=9, hotbar 37..=45
+        menu.click(&mut inv, false, 37, 0, 0);
+        for slot in [1, 2, 3] {
+            menu.click(&mut inv, false, slot, 1, 0);
+        }
+        menu.click(&mut inv, false, 38, 0, 0);
+        for slot in [5, 8] {
+            menu.click(&mut inv, false, slot, 1, 0);
+        }
+        assert_eq!(menu.top[0], ItemStack::new(inventory::items::WOODEN_PICKAXE, 1));
+        menu.click(&mut inv, false, 0, 0, 0);
+        assert_eq!(menu.cursor.item_id, inventory::items::WOODEN_PICKAXE);
+        assert!(menu.top[0].is_empty());
+        // leftover grid content comes back on close
+        let store = Arc::new(ChestStore::open(&std::env::temp_dir().join("rustmc-none")));
+        let mut session = Session::new(store);
+        session.menu = menu;
+        session.close(&mut inv);
+        assert!(session.menu.kind == Kind::Player);
+        let pickaxes = inv.slots.iter().filter(|s| s.item_id == inventory::items::WOODEN_PICKAXE).count();
+        assert_eq!(pickaxes, 1);
+    }
+
+    #[test]
+    fn chest_window_transfers_items_both_ways() {
+        let mut inv = inv_with(&[(36, 28, 10)]);
+        let mut menu = chest_menu();
+        // hotbar 0 is window slot 54
+        menu.click(&mut inv, false, 54, 0, 1);
+        assert_eq!(menu.top[0], ItemStack::new(28, 10));
+        assert!(inv.slots[36].is_empty());
+        menu.click(&mut inv, false, 0, 0, 1);
+        assert!(menu.top[0].is_empty());
+        assert_eq!(inv.slots[44], ItemStack::new(28, 10)); // reverse fill is not used into the player
+        assert_eq!(menu.len(), 63);
+    }
+
+    #[test]
+    fn session_validates_state_ids_and_claims_and_resyncs() {
+        let dir = std::env::temp_dir().join(format!("rustmc-chest-{}", rand::random::<u64>()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(ChestStore::open(&dir));
+        let mut session = Session::new(store);
+        let mut inv = inv_with(&[(36, 28, 10)]);
+        let claim = |id: i32, count: i32| {
+            Some(HashedStack {
+                item_id: id,
+                count,
+                components: 0,
+                removed_components: 0,
+            })
+        };
+        let mut click = ContainerClick {
+            window_id: 0,
+            state_id: 0,
+            slot: 36,
+            button: 0,
+            mode: 0,
+            changed: vec![(36, None)],
+            cursor: claim(28, 10),
+        };
+        // matching prediction: nothing to send
+        let outcome = session.apply_click(&mut inv, false, &click);
+        assert_eq!(outcome, ClickOutcome::default());
+        assert_eq!(session.menu.cursor, ItemStack::new(28, 10));
+        // wrong prediction (client thinks cursor stays empty) -> resync
+        click.slot = 37;
+        click.changed = vec![(37, claim(28, 5))];
+        click.cursor = None;
+        assert!(session.apply_click(&mut inv, false, &click).resync);
+        // stale state id is ignored and resynced, click not applied
+        let before = inv.clone();
+        click.state_id = 7;
+        assert!(session.apply_click(&mut inv, false, &click).resync);
+        assert_eq!(inv, before);
+        // click on another window is ignored
+        click.window_id = 5;
+        click.state_id = 0;
+        assert_eq!(session.apply_click(&mut inv, false, &click), ClickOutcome::default());
+        // unclaimed server-side change in a normal slot -> resync
+        click.window_id = 0;
+        click.slot = 38;
+        click.changed = vec![];
+        click.cursor = claim(28, 10);
+        assert!(session.apply_click(&mut inv, false, &click).resync);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn crafting_output_changes_are_sent_as_slot_updates_not_resyncs() {
+        let dir = std::env::temp_dir().join(format!("rustmc-chest-{}", rand::random::<u64>()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut session = Session::new(Arc::new(ChestStore::open(&dir)));
+        let log = inventory::items::OAK_LOG;
+        let mut inv = inv_with(&[(36, log, 1)]);
+        let held = HashedStack { item_id: log as i32, count: 1, components: 0, removed_components: 0 };
+        let pick = ContainerClick {
+            window_id: 0, state_id: 0, slot: 36, button: 0, mode: 0,
+            changed: vec![(36, None)], cursor: Some(held),
+        };
+        assert_eq!(session.apply_click(&mut inv, false, &pick), ClickOutcome::default());
+        let place = ContainerClick {
+            window_id: 0, state_id: 0, slot: 1, button: 0, mode: 0,
+            changed: vec![(1, Some(held))], cursor: None,
+        };
+        let outcome = session.apply_click(&mut inv, false, &place);
+        assert!(!outcome.resync);
+        assert_eq!(outcome.slot_updates, vec![0]);
+        assert_eq!(inv.slots[0], ItemStack::new(36, 4));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn chest_contents_persist_across_store_reopen() {
+        let dir = std::env::temp_dir().join(format!("rustmc-chest-{}", rand::random::<u64>()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = ChestStore::open(&dir);
+        let mut items = [ItemStack::EMPTY; CHEST_SIZE];
+        items[3] = ItemStack::new(35, 64);
+        items[26] = ItemStack::new(inventory::items::STONE_SWORD, 1);
+        store.set((10, 64, -20), items);
+        let reopened = ChestStore::open(&dir);
+        assert_eq!(reopened.get((10, 64, -20)), items);
+        assert_eq!(reopened.get((0, 0, 0)), [ItemStack::EMPTY; CHEST_SIZE]);
+        reopened.set((10, 64, -20), [ItemStack::EMPTY; CHEST_SIZE]);
+        assert_eq!(ChestStore::open(&dir).get((10, 64, -20)), [ItemStack::EMPTY; CHEST_SIZE]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn block_state_helpers_match_registry_ranges() {
+        assert!(is_crafting_table(5109));
+        assert!(is_chest(3786) && is_chest(3809));
+        assert!(!is_chest(3810) && !is_crafting_table(1));
+    }
+}

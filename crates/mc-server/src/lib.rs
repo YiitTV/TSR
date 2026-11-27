@@ -1,7 +1,11 @@
 mod authentication;
+mod blocks;
 mod config;
+mod container;
 mod connection;
+mod game_state;
 mod inventory;
+mod players;
 mod server;
 mod survival;
 mod terrain;
