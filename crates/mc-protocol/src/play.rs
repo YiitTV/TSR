@@ -435,6 +435,8 @@ pub const SERVER_GAME_EVENT_ID: i32 = 0x26;
 pub const SERVER_CHANGE_DIFFICULTY_ID: i32 = 0x0a;
 /// Serverbound set_difficulty. Vanilla dedicated servers ignore it, so it is not decoded.
 pub const CLIENT_CHANGE_DIFFICULTY_ID: i32 = 0x03;
+/// Serverbound change_gamemode (F3+F4 switcher): a single varint mode.
+pub const CLIENT_CHANGE_GAMEMODE_ID: i32 = 0x04;
 
 pub const GAME_EVENT_START_RAINING: u8 = 1;
 pub const GAME_EVENT_STOP_RAINING: u8 = 2;
@@ -458,6 +460,10 @@ pub fn encode_update_time(world_age: i64, time_of_day: i64, tick_day_time: bool)
 }
 
 /// Game Event: event id (u8) followed by an f32 value.
+/// Game Event 13: the client keeps its loading screen up until it gets this
+/// event and the chunk the player stands in.
+pub const GAME_EVENT_LEVEL_CHUNKS_LOAD_START: u8 = 13;
+
 pub fn encode_game_event(event: u8, value: f32) -> Vec<u8> {
     let mut writer = PacketWriter::new();
     writer.put_u8(event);

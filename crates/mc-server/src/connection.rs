@@ -414,6 +414,12 @@ async fn handle_play(
     transport
         .write_frame(play::SERVER_POSITION_ID, &position.encode())
         .await?;
+    transport
+        .write_frame(
+            play::SERVER_GAME_EVENT_ID,
+            &play::encode_game_event(play::GAME_EVENT_LEVEL_CHUNKS_LOAD_START, 0.0),
+        )
+        .await?;
     let center = (
         (state.x.floor() as i32).div_euclid(16),
         (state.z.floor() as i32).div_euclid(16),
@@ -928,6 +934,21 @@ async fn handle_play(
                             return Err(CodecError::InvalidValue("invalid hotbar slot").into());
                         }
                         state.inventory.selected = slot as u8;
+                    } else if frame.id == play::CLIENT_CHANGE_GAMEMODE_ID {
+                        let mut reader = PacketReader::new(&frame.payload);
+                        let mode = reader.read_varint()?;
+                        reader.finish()?;
+                        let mode = u8::try_from(mode)
+                            .ok()
+                            .and_then(GameMode::from_id)
+                            .ok_or(CodecError::InvalidValue("invalid game mode"))?;
+                        if permission_level >= 2 {
+                            for (id, payload) in survival::set_game_mode(&mut state, mode) {
+                                transport.write_frame(id, &payload).await?;
+                            }
+                            players.update_game_mode(entity_id, mode.id());
+                            info!(username = %profile.username, mode = mode.id(), "game mode changed via F3+F4");
+                        }
                     } else if frame.id == play::CLIENT_CONTAINER_CLICK_ID {
                         containers.handle_click(transport, &mut state, &frame.payload).await?;
                     } else if frame.id == play::CLIENT_CONTAINER_CLOSE_ID {
@@ -1131,6 +1152,12 @@ async fn handle_respawn(
     };
     transport
         .write_frame(play::SERVER_POSITION_ID, &position.encode())
+        .await?;
+    transport
+        .write_frame(
+            play::SERVER_GAME_EVENT_ID,
+            &play::encode_game_event(play::GAME_EVENT_LEVEL_CHUNKS_LOAD_START, 0.0),
+        )
         .await?;
     loaded_chunks.clear();
     let center = (
@@ -1914,6 +1941,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             read_game_frame(&mut client).await.id,
+            play::SERVER_GAME_EVENT_ID
+        );
+        assert_eq!(
+            read_game_frame(&mut client).await.id,
             play::SERVER_UPDATE_VIEW_POSITION_ID
         );
         assert_eq!(
@@ -2161,6 +2192,7 @@ mod tests {
         assert_eq!(held.id, play::SERVER_HELD_ITEM_SLOT_ID);
         for expected in [
             play::SERVER_POSITION_ID,
+            play::SERVER_GAME_EVENT_ID,
             play::SERVER_UPDATE_VIEW_POSITION_ID,
         ] {
             let frame = client.read_frame().await.unwrap().unwrap();
