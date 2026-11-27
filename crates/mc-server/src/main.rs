@@ -33,7 +33,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .with_env_filter(EnvFilter::try_new(&config.logging.level)?)
                 .with_target(false)
                 .try_init()?;
-            Server::new(config)?.run().await?;
+            let root = config_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            Server::with_root(config, root)?.run().await?;
             Ok(())
         }
     }

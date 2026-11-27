@@ -19,17 +19,21 @@ use serde_json::json;
 use thiserror::Error;
 use tokio::{
     net::TcpStream,
+    sync::watch,
     time::{Instant, MissedTickBehavior, interval, timeout},
 };
 use tracing::{debug, info, warn};
 
 use crate::{
     Config,
+    admin::{AdminStore, LoginCheck},
     authentication::{AuthenticationError, LoginService, offline_uuid, valid_username},
-    chat, container,
+    chat, commands, container,
     game_state::{GameMode, GameState, GameSync},
-    players::{self, JoinInfo, PlayerRegistry},
+    inventory::ItemStack,
+    players::{self, JoinInfo, PlayerCommand, PlayerRegistry},
     survival, terrain,
+    text::Text,
     world::{PlayerState, World, WorldError, valid_position},
 };
 
@@ -48,6 +52,7 @@ struct ActiveDig {
     minimum_duration: std::time::Duration,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn handle(
     stream: TcpStream,
     config: Arc<Config>,
@@ -55,6 +60,8 @@ pub async fn handle(
     world: Arc<World>,
     players: Arc<PlayerRegistry>,
     game: Arc<GameState>,
+    admin: Arc<AdminStore>,
+    shutdown: watch::Sender<bool>,
     peer_ip: IpAddr,
 ) -> Result<(), ConnectionError> {
     stream.set_nodelay(true)?;
@@ -86,6 +93,7 @@ pub async fn handle(
                     &mut transport,
                     &config,
                     &login,
+                    &admin,
                     peer_ip,
                     handshake.protocol_version,
                 ),
@@ -98,7 +106,18 @@ pub async fn handle(
             timeout(config.login_timeout(), handle_configuration(&mut transport))
                 .await
                 .map_err(|_| ConnectionError::Timeout)??;
-            handle_play(&mut transport, &config, &profile, world, players, game).await
+            handle_play(
+                &mut transport,
+                config,
+                &profile,
+                world,
+                players,
+                game,
+                admin,
+                shutdown,
+                peer_ip,
+            )
+            .await
         }
     }
 }
@@ -154,6 +173,7 @@ async fn handle_login(
     transport: &mut ServerTransport,
     config: &Config,
     login: &LoginService,
+    admin: &AdminStore,
     peer_ip: IpAddr,
     protocol_version: i32,
 ) -> Result<Option<GameProfile>, ConnectionError> {
@@ -191,6 +211,40 @@ async fn handle_login(
             properties: Vec::new(),
         }
     };
+
+    match admin.check_login(profile.uuid, &profile.username, peer_ip) {
+        LoginCheck::Allowed => {}
+        LoginCheck::BannedPlayer { reason } => {
+            send_login_disconnect_json(
+                transport,
+                json!({
+                    "translate": "multiplayer.disconnect.banned.reason",
+                    "with": [{ "text": reason }]
+                }),
+            )
+            .await?;
+            return Ok(None);
+        }
+        LoginCheck::BannedIp { reason } => {
+            send_login_disconnect_json(
+                transport,
+                json!({
+                    "translate": "multiplayer.disconnect.banned_ip.reason",
+                    "with": [{ "text": reason }]
+                }),
+            )
+            .await?;
+            return Ok(None);
+        }
+        LoginCheck::NotWhitelisted => {
+            send_login_disconnect_json(
+                transport,
+                json!({ "translate": "multiplayer.disconnect.not_whitelisted" }),
+            )
+            .await?;
+            return Ok(None);
+        }
+    }
 
     let mut compression = PacketWriter::new();
     compression.put_varint(config.login.compression_threshold as i32);
@@ -247,10 +301,7 @@ async fn handle_configuration(transport: &mut ServerTransport) -> Result<(), Con
                         .await?;
                 }
                 transport
-                    .write_frame(
-                        configuration::SERVER_TAGS_ID,
-                        &configuration::encode_empty_list(),
-                    )
+                    .write_frame(configuration::SERVER_TAGS_ID, registries::VANILLA_TAGS)
                     .await?;
                 transport
                     .write_frame(configuration::SERVER_FINISH_CONFIGURATION_ID, &[])
@@ -285,13 +336,17 @@ async fn handle_configuration(transport: &mut ServerTransport) -> Result<(), Con
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_play(
     transport: &mut ServerTransport,
-    config: &Config,
+    config: Arc<Config>,
     profile: &GameProfile,
     world: Arc<World>,
     players: Arc<PlayerRegistry>,
     game: Arc<GameState>,
+    admin: Arc<AdminStore>,
+    shutdown: watch::Sender<bool>,
+    peer_ip: IpAddr,
 ) -> Result<(), ConnectionError> {
     let entity_id = players.allocate_entity_id();
     let mut state = world.load_player(profile.uuid).await?;
@@ -390,6 +445,20 @@ async fn handle_play(
     transport
         .write_frame(play::SERVER_PLAYER_INFO_ID, &self_info)
         .await?;
+    let mut permission_level = admin.permission_level(profile.uuid, &profile.username);
+    transport
+        .write_frame(
+            play::SERVER_ENTITY_STATUS_ID,
+            &play::encode_entity_status(
+                entity_id,
+                play::op_level_entity_status(permission_level),
+            ),
+        )
+        .await?;
+    let commands_pkt = commands::commands_packet(permission_level)?;
+    transport
+        .write_frame(commands_pkt.id, &commands_pkt.payload)
+        .await?;
     info!(username = profile.username, uuid = %profile.uuid, "entered play state");
 
     let keep_alive_interval =
@@ -418,27 +487,206 @@ async fn handle_play(
     let mut active_dig = None;
     let mut sent_pose = (false, false);
     let mut spam_limiter = chat::SpamLimiter::default();
-    let mut outbound = players.join(JoinInfo {
-        entity_id,
-        uuid: profile.uuid,
-        username: profile.username.clone(),
-        properties: profile.properties.clone(),
-        game_mode: state.game_mode,
-        x: state.x,
-        y: state.y,
-        z: state.z,
-        yaw: state.yaw,
-        pitch: state.pitch,
-    })?;
+    let (mut outbound, mut control_rx) = players.join_with_commands(
+        JoinInfo {
+            entity_id,
+            uuid: profile.uuid,
+            username: profile.username.clone(),
+            properties: profile.properties.clone(),
+            game_mode: state.game_mode,
+            x: state.x,
+            y: state.y,
+            z: state.z,
+            yaw: state.yaw,
+            pitch: state.pitch,
+        },
+        Some(peer_ip),
+    )?;
+    let mut shutdown_rx = shutdown.subscribe();
+    let cmd_ctx = commands::CommandContext {
+        config: config.clone(),
+        players: players.clone(),
+        game: game.clone(),
+        admin: admin.clone(),
+        shutdown,
+    };
     chat::broadcast_join(&players, &profile.username);
     let result = async {
+        if *shutdown_rx.borrow() {
+            let kick = chat::disconnect_packet(&Text::translate(
+                "multiplayer.disconnect.server_shutdown",
+                vec![],
+            ));
+            let _ = transport.write_frame(kick.id, &kick.payload).await;
+            return Ok(());
+        }
         loop {
             tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_ok() && *shutdown_rx.borrow() {
+                        let kick = chat::disconnect_packet(&Text::translate(
+                            "multiplayer.disconnect.server_shutdown",
+                            vec![],
+                        ));
+                        let _ = transport.write_frame(kick.id, &kick.payload).await;
+                        return Ok(());
+                    }
+                }
                 packet = outbound.recv() => {
                     let Some(packet) = packet else {
                         return Ok(());
                     };
                     transport.write_frame(packet.id, &packet.payload).await?;
+                }
+                cmd = control_rx.recv() => {
+                    let Some(cmd) = cmd else {
+                        return Ok(());
+                    };
+                    match cmd {
+                        PlayerCommand::SetGameMode(mode) => {
+                            for (id, payload) in survival::set_game_mode(&mut state, mode) {
+                                transport.write_frame(id, &payload).await?;
+                            }
+                            players.update_game_mode(entity_id, mode.id());
+                        }
+                        PlayerCommand::Teleport { x, y, z, yaw, pitch } => {
+                            let previous_center = (
+                                (state.x.floor() as i32).div_euclid(16),
+                                (state.z.floor() as i32).div_euclid(16),
+                            );
+                            state.x = x;
+                            state.y = y;
+                            state.z = z;
+                            if let Some(yaw) = yaw {
+                                state.yaw = yaw;
+                            }
+                            if let Some(pitch) = pitch {
+                                state.pitch = pitch;
+                            }
+                            fall_distance = 0.0;
+                            let position = play::PlayerPosition {
+                                teleport_id: next_teleport,
+                                x: state.x,
+                                y: state.y,
+                                z: state.z,
+                                yaw: state.yaw,
+                                pitch: state.pitch,
+                            };
+                            transport
+                                .write_frame(play::SERVER_POSITION_ID, &position.encode())
+                                .await?;
+                            pending_teleport = Some(next_teleport);
+                            next_teleport = next_teleport.wrapping_add(1).max(1);
+                            players.teleport(entity_id, state.x, state.y, state.z, state.yaw, state.pitch);
+                            let new_center = (
+                                (state.x.floor() as i32).div_euclid(16),
+                                (state.z.floor() as i32).div_euclid(16),
+                            );
+                            if new_center != previous_center {
+                                update_chunks(
+                                    transport,
+                                    new_center,
+                                    &world,
+                                    config.play.view_distance,
+                                    &mut loaded_chunks,
+                                )
+                                .await?;
+                            }
+                        }
+                        PlayerCommand::Give { item_id, count } => {
+                            let mut remaining = count;
+                            let mut changed = Vec::new();
+                            while remaining > 0 {
+                                let batch = remaining.min(255) as u8;
+                                let (added, slots) = state.inventory.add(item_id, batch);
+                                changed.extend(slots);
+                                if added == 0 {
+                                    break;
+                                }
+                                remaining -= u32::from(added);
+                            }
+                            changed.sort_unstable();
+                            changed.dedup();
+                            for slot in changed {
+                                sync_inventory_slot(transport, &state, slot).await?;
+                            }
+                        }
+                        PlayerCommand::ClearInventory => {
+                            let mut cleared = Vec::new();
+                            for (slot, stack) in state.inventory.slots.iter_mut().enumerate() {
+                                if !stack.is_empty() {
+                                    *stack = ItemStack::EMPTY;
+                                    cleared.push(slot);
+                                }
+                            }
+                            containers.reset();
+                            for slot in cleared {
+                                sync_inventory_slot(transport, &state, slot).await?;
+                            }
+                        }
+                        PlayerCommand::Kill => {
+                            if state.health > 0.0 {
+                                state.health = 0.0;
+                                transport
+                                    .write_frame(
+                                        play::SERVER_UPDATE_HEALTH_ID,
+                                        &play::encode_health(state.health, state.food, state.saturation),
+                                    )
+                                    .await?;
+                                let death_nbt = chat::death_component(
+                                    &profile.username,
+                                    "death.attack.genericKill",
+                                )
+                                .to_nbt();
+                                transport
+                                    .write_frame(
+                                        play::SERVER_DEATH_COMBAT_EVENT_ID,
+                                        &play::encode_death_nbt(login.entity_id, &death_nbt),
+                                    )
+                                    .await?;
+                                if game.snapshot().rules.show_death_messages() {
+                                    let chat_payload = play::encode_system_chat_nbt(&death_nbt, false);
+                                    transport
+                                        .write_frame(play::SERVER_SYSTEM_CHAT_ID, &chat_payload)
+                                        .await?;
+                                    players.broadcast(
+                                        players::Packet::new(play::SERVER_SYSTEM_CHAT_ID, chat_payload),
+                                        Some(entity_id),
+                                    );
+                                }
+                                active_dig = None;
+                            }
+                        }
+                        PlayerCommand::Kick(reason) => {
+                            let kick = chat::disconnect_packet(&reason);
+                            let _ = transport.write_frame(kick.id, &kick.payload).await;
+                            return Ok(());
+                        }
+                        PlayerCommand::UpdatePermissionLevel(level) => {
+                            permission_level = level.min(4);
+                            transport
+                                .write_frame(
+                                    play::SERVER_ENTITY_STATUS_ID,
+                                    &play::encode_entity_status(
+                                        entity_id,
+                                        play::op_level_entity_status(permission_level),
+                                    ),
+                                )
+                                .await?;
+                            let commands_pkt = commands::commands_packet(permission_level)?;
+                            transport
+                                .write_frame(commands_pkt.id, &commands_pkt.payload)
+                                .await?;
+                        }
+                        PlayerCommand::Save(reply) => {
+                            if let Err(error) = world.save_player(profile.uuid, state.clone()).await {
+                                warn!(username = profile.username, %error, "could not save player state");
+                            }
+                            if let Some(tx) = reply {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
                 }
                 _ = timer.tick() => {
                     if let Some((_, sent_at)) = pending_keep_alive {
@@ -511,6 +759,58 @@ async fn handle_play(
                         pending_keep_alive = None;
                         let rtt_ms = sent_at.elapsed().as_millis().min(i32::MAX as u128) as i32;
                         players.update_latency(entity_id, rtt_ms);
+                    } else if frame.id == play::CLIENT_CHAT_COMMAND_ID
+                        || frame.id == play::CLIENT_CHAT_COMMAND_SIGNED_ID
+                    {
+                        let command_text = if frame.id == play::CLIENT_CHAT_COMMAND_ID {
+                            play::decode_chat_command(&frame.payload)?
+                        } else {
+                            play::ChatCommandSigned::decode(&frame.payload)?.command
+                        };
+                        if chat::has_illegal_characters(&command_text) {
+                            warn!(
+                                username = profile.username,
+                                "disconnecting player for illegal characters in command"
+                            );
+                            let kick = chat::disconnect_packet(&chat::illegal_characters_reason());
+                            transport.write_frame(kick.id, &kick.payload).await?;
+                            return Ok(());
+                        }
+                        if !spam_limiter.check_now() {
+                            warn!(
+                                username = profile.username,
+                                "disconnecting player for command spam"
+                            );
+                            let kick = chat::disconnect_packet(&chat::spam_reason());
+                            transport.write_frame(kick.id, &kick.payload).await?;
+                            return Ok(());
+                        }
+                        let sender = commands::CommandSender::Player {
+                            entity_id,
+                            uuid: profile.uuid,
+                            username: profile.username.clone(),
+                            permission_level,
+                        };
+                        commands::execute(&cmd_ctx, &sender, &command_text).await;
+                    } else if frame.id == play::CLIENT_TAB_COMPLETE_ID {
+                        let req = play::CommandSuggestionsRequest::decode(&frame.payload)?;
+                        let sender = commands::CommandSender::Player {
+                            entity_id,
+                            uuid: profile.uuid,
+                            username: profile.username.clone(),
+                            permission_level,
+                        };
+                        let (start, length, matches) =
+                            commands::suggest(&cmd_ctx, &sender, &req.text);
+                        let payload = play::encode_command_suggestions(
+                            req.transaction_id,
+                            start,
+                            length,
+                            &matches,
+                        )?;
+                        transport
+                            .write_frame(play::SERVER_TAB_COMPLETE_ID, &payload)
+                            .await?;
                     } else if frame.id == play::CLIENT_CHAT_MESSAGE_ID {
                         let chat_msg = play::ChatMessage::decode(&frame.payload)?;
                         if chat::has_illegal_characters(&chat_msg.message) {
@@ -1187,7 +1487,14 @@ async fn send_login_disconnect(
     transport: &mut ServerTransport,
     reason: String,
 ) -> Result<(), ConnectionError> {
-    let reason = serde_json::to_string(&json!({ "text": reason }))?;
+    send_login_disconnect_json(transport, json!({ "text": reason })).await
+}
+
+async fn send_login_disconnect_json(
+    transport: &mut ServerTransport,
+    reason: serde_json::Value,
+) -> Result<(), ConnectionError> {
+    let reason = serde_json::to_string(&reason)?;
     let mut payload = PacketWriter::new();
     payload.put_string(&reason, MAX_STRING_CHARS)?;
     transport
@@ -1899,15 +2206,19 @@ mod tests {
             .await
             .unwrap();
 
-        // Join broadcasts (server data, tab list, system chat, player info, time sync) may arrive before keep-alive.
+        // Join broadcasts (server data, tab list, entity status, commands, system chat, player info, time sync) may arrive before keep-alive.
         let mut saw_server_data = false;
         let mut saw_tab_list = false;
+        let mut saw_entity_status = false;
+        let mut saw_commands = false;
         let keep_alive = loop {
             let frame = client.read_frame().await.unwrap().unwrap();
             match frame.id {
                 play::SERVER_KEEP_ALIVE_ID => break frame,
                 play::SERVER_SERVER_DATA_ID => saw_server_data = true,
                 play::SERVER_TAB_LIST_ID => saw_tab_list = true,
+                play::SERVER_ENTITY_STATUS_ID => saw_entity_status = true,
+                play::SERVER_DECLARE_COMMANDS_ID => saw_commands = true,
                 play::SERVER_SYSTEM_CHAT_ID
                 | play::SERVER_PLAYER_INFO_ID
                 | play::SERVER_UPDATE_TIME_ID
@@ -1917,6 +2228,8 @@ mod tests {
         };
         assert!(saw_server_data, "server data packet was not sent on join");
         assert!(saw_tab_list, "tab list header/footer packet was not sent on join");
+        assert!(saw_entity_status, "entity status op-level packet was not sent on join");
+        assert!(saw_commands, "declare commands packet was not sent on join");
         let mut reader = PacketReader::new(&keep_alive.payload);
         let value = reader.read_i64().unwrap();
         reader.finish().unwrap();
@@ -2087,8 +2400,21 @@ mod tests {
     }
 
     async fn spawn_server_with_login(
+        config: Config,
+        login: LoginService,
+    ) -> (
+        SocketAddr,
+        JoinHandle<Result<(), ConnectionError>>,
+        Arc<World>,
+    ) {
+        let admin = AdminStore::in_memory(config.admin.whitelist, config.admin.op_permission_level);
+        spawn_server_with_admin(config, login, admin).await
+    }
+
+    async fn spawn_server_with_admin(
         mut config: Config,
         login: LoginService,
+        admin: Arc<AdminStore>,
     ) -> (
         SocketAddr,
         JoinHandle<Result<(), ConnectionError>>,
@@ -2103,11 +2429,179 @@ mod tests {
         let login = Arc::new(login);
         let config = Arc::new(config);
         let task_world = world.clone();
+        let (shutdown, _shutdown_rx) = watch::channel(false);
         let server = tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.unwrap();
-            handle(stream, config, login, task_world, Arc::new(PlayerRegistry::new()), // Hard so starvation can kill, as the starvation test expects.
-                crate::game_state::GameState::in_memory(crate::game_state::LevelState { difficulty: crate::game_state::Difficulty::Hard, ..Default::default() }), peer.ip()).await
+            handle(
+                stream,
+                config,
+                login,
+                task_world,
+                Arc::new(PlayerRegistry::new()),
+                // Hard so starvation can kill, as the starvation test expects.
+                crate::game_state::GameState::in_memory(crate::game_state::LevelState {
+                    difficulty: crate::game_state::Difficulty::Hard,
+                    ..Default::default()
+                }),
+                admin,
+                shutdown,
+                peer.ip(),
+            )
+            .await
         });
         (address, server, world)
+    }
+
+    #[tokio::test]
+    async fn rejects_banned_and_unwhitelisted_players_at_login() {
+        // 1. Banned player
+        let config = Config {
+            login: crate::config::LoginConfig {
+                online_mode: false,
+                compression_threshold: 8,
+                ..crate::config::LoginConfig::default()
+            },
+            ..Config::default()
+        };
+        let admin = AdminStore::in_memory(false, 4);
+        admin
+            .ban_player(offline_uuid("BadGuy"), "BadGuy", "Server", Some("No griefing"))
+            .unwrap();
+        let login = LoginService::new(config.login.clone()).unwrap();
+        let (address, server, world) = spawn_server_with_admin(config.clone(), login, admin).await;
+        let stream = TcpStream::connect(address).await.unwrap();
+        let mut client = Transport::new(stream, 64 * 1024);
+        send_handshake(&mut client, address, 2).await;
+        let mut start = PacketWriter::new();
+        start.put_string("BadGuy", 16).unwrap();
+        start.put_uuid(offline_uuid("BadGuy"));
+        client
+            .write_frame(LOGIN_START_ID, &start.into_inner())
+            .await
+            .unwrap();
+        let disconnect = client.read_frame().await.unwrap().unwrap();
+        assert_eq!(disconnect.id, LOGIN_DISCONNECT_ID);
+        let mut reader = PacketReader::new(&disconnect.payload);
+        let reason_json = reader.read_string(MAX_STRING_CHARS).unwrap();
+        assert!(reason_json.contains("multiplayer.disconnect.banned.reason"));
+        assert!(reason_json.contains("No griefing"));
+        server.await.unwrap().unwrap();
+        std::fs::remove_dir_all(world.root()).unwrap();
+
+        // 2. Whitelist enabled and player not listed
+        let admin_wl = AdminStore::in_memory(true, 4);
+        let login = LoginService::new(config.login.clone()).unwrap();
+        let (address, server, world) = spawn_server_with_admin(config, login, admin_wl).await;
+        let stream = TcpStream::connect(address).await.unwrap();
+        let mut client = Transport::new(stream, 64 * 1024);
+        send_handshake(&mut client, address, 2).await;
+        let mut start = PacketWriter::new();
+        start.put_string("Stranger", 16).unwrap();
+        start.put_uuid(offline_uuid("Stranger"));
+        client
+            .write_frame(LOGIN_START_ID, &start.into_inner())
+            .await
+            .unwrap();
+        let disconnect = client.read_frame().await.unwrap().unwrap();
+        assert_eq!(disconnect.id, LOGIN_DISCONNECT_ID);
+        let mut reader = PacketReader::new(&disconnect.payload);
+        let reason_json = reader.read_string(MAX_STRING_CHARS).unwrap();
+        assert!(reason_json.contains("multiplayer.disconnect.not_whitelisted"));
+        server.await.unwrap().unwrap();
+        std::fs::remove_dir_all(world.root()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn executes_chat_commands_and_tab_complete_over_tcp() {
+        let config = Config {
+            login: crate::config::LoginConfig {
+                online_mode: false,
+                compression_threshold: 8,
+                ..crate::config::LoginConfig::default()
+            },
+            ..Config::default()
+        };
+        let admin = AdminStore::in_memory(false, 4);
+        admin
+            .add_op(offline_uuid("AdminPlayer"), "AdminPlayer", Some(4))
+            .unwrap();
+        let login = LoginService::new(config.login.clone()).unwrap();
+        let (address, server, world) = spawn_server_with_admin(config, login, admin).await;
+        let mut client = connect_offline(address, "AdminPlayer").await;
+        complete_configuration_and_play(&mut client).await;
+
+        // Tab complete player name
+        let mut req = PacketWriter::new();
+        req.put_varint(9);
+        req.put_string("/tp Adm", 256).unwrap();
+        client
+            .write_frame(play::CLIENT_TAB_COMPLETE_ID, &req.into_inner())
+            .await
+            .unwrap();
+        let tab = read_game_frame(&mut client).await;
+        assert_eq!(tab.id, play::SERVER_TAB_COMPLETE_ID);
+        let mut r = PacketReader::new(&tab.payload);
+        assert_eq!(r.read_varint().unwrap(), 9);
+        assert_eq!(r.read_varint().unwrap(), 4);
+        assert_eq!(r.read_varint().unwrap(), 3);
+        assert_eq!(r.read_varint().unwrap(), 1);
+        assert_eq!(r.read_string(32).unwrap(), "AdminPlayer");
+
+        // Unsigned chat command: /gamemode creative
+        let mut gm = PacketWriter::new();
+        gm.put_string("gamemode creative", 256).unwrap();
+        client
+            .write_frame(play::CLIENT_CHAT_COMMAND_ID, &gm.into_inner())
+            .await
+            .unwrap();
+        let mut saw_game_event = false;
+        let mut saw_abilities = false;
+        for _ in 0..8 {
+            let frame = read_game_frame(&mut client).await;
+            if frame.id == play::SERVER_GAME_EVENT_ID {
+                saw_game_event = true;
+            } else if frame.id == play::SERVER_ABILITIES_ID {
+                saw_abilities = true;
+            }
+            if saw_game_event && saw_abilities {
+                break;
+            }
+        }
+        assert!(saw_game_event && saw_abilities);
+
+        // Signed chat command: /say hello from signed
+        let mut signed = PacketWriter::new();
+        signed.put_string("say hello from signed", 256).unwrap();
+        signed.put_i64(1_700_000_000_000);
+        signed.put_i64(42);
+        signed.put_varint(0);
+        signed.put_varint(0);
+        signed.put_bytes(&[0, 0, 0]);
+        signed.put_i8(0);
+        client
+            .write_frame(play::CLIENT_CHAT_COMMAND_SIGNED_ID, &signed.into_inner())
+            .await
+            .unwrap();
+        let announcement = loop {
+            let frame = read_game_frame(&mut client).await;
+            if frame.id == play::SERVER_SYSTEM_CHAT_ID
+                && frame
+                    .payload
+                    .windows(b"hello from signed".len())
+                    .any(|w| w == b"hello from signed")
+            {
+                break frame;
+            }
+        };
+        assert!(
+            announcement
+                .payload
+                .windows(b"chat.type.announcement".len())
+                .any(|w| w == b"chat.type.announcement")
+        );
+
+        drop(client);
+        server.await.unwrap().unwrap();
+        std::fs::remove_dir_all(world.root()).unwrap();
     }
 }

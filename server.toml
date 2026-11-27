@@ -49,5 +49,9 @@ spawnRadius = 10
 tab_header = "RustMC"
 tab_footer = "Minecraft 1.21.11"
 
+[admin]
+whitelist = false
+op_permission_level = 4
+
 [logging]
 level = "info"

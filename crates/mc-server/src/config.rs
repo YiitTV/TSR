@@ -21,6 +21,7 @@ pub struct Config {
     pub world: WorldConfig,
     pub game: GameConfig,
     pub chat: ChatConfig,
+    pub admin: AdminConfig,
     pub logging: LoggingConfig,
 }
 
@@ -125,6 +126,22 @@ impl Default for ChatConfig {
         Self {
             tab_header: "RustMC".to_owned(),
             tab_footer: "Minecraft 1.21.11".to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AdminConfig {
+    pub whitelist: bool,
+    pub op_permission_level: u8,
+}
+
+impl Default for AdminConfig {
+    fn default() -> Self {
+        Self {
+            whitelist: false,
+            op_permission_level: 4,
         }
     }
 }
@@ -286,6 +303,11 @@ impl Config {
                 .set(&name, &value)
                 .map_err(|error| ConfigError::InvalidRule(error.to_string()))?;
         }
+        if self.admin.op_permission_level > 4 {
+            return Err(ConfigError::Invalid(
+                "admin.op_permission_level must be between 0 and 4",
+            ));
+        }
         Ok(())
     }
 }
@@ -372,5 +394,21 @@ keepInventory = 3
         assert_eq!(custom.chat.tab_header, "Welcome");
         assert_eq!(custom.chat.tab_footer, "Have fun");
         custom.validate().unwrap();
+    }
+
+    #[test]
+    fn admin_section_parses_and_validates() {
+        let default_cfg: Config = toml::from_str("").unwrap();
+        assert!(!default_cfg.admin.whitelist);
+        assert_eq!(default_cfg.admin.op_permission_level, 4);
+
+        let custom: Config =
+            toml::from_str("[admin]\nwhitelist = true\nop_permission_level = 3\n").unwrap();
+        assert!(custom.admin.whitelist);
+        assert_eq!(custom.admin.op_permission_level, 3);
+        custom.validate().unwrap();
+
+        let bad: Config = toml::from_str("[admin]\nop_permission_level = 5\n").unwrap();
+        assert!(matches!(bad.validate(), Err(ConfigError::Invalid(_))));
     }
 }

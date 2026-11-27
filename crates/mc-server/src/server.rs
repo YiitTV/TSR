@@ -1,11 +1,22 @@
-use std::{io, sync::Arc};
+use std::{
+    io::{self, BufRead},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
-use tokio::{net::TcpListener, signal, sync::Semaphore};
+use tokio::{
+    net::TcpListener,
+    signal,
+    sync::{Semaphore, mpsc, watch},
+};
 use tracing::{debug, info, warn};
 
 use crate::{
     Config,
+    admin::{AdminError, AdminStore},
     authentication::LoginService,
+    commands::{self, CommandContext, CommandSender},
     connection,
     game_state::GameState,
     players::PlayerRegistry,
@@ -20,6 +31,8 @@ pub enum ServerError {
     World(#[from] WorldError),
     #[error(transparent)]
     Game(#[from] crate::game_state::GameStateError),
+    #[error(transparent)]
+    Admin(#[from] AdminError),
 }
 
 pub struct Server {
@@ -28,19 +41,30 @@ pub struct Server {
     world: Arc<World>,
     players: Arc<PlayerRegistry>,
     game: Arc<GameState>,
+    admin: Arc<AdminStore>,
 }
 
 impl Server {
     pub fn new(config: Config) -> Result<Self, ServerError> {
+        Self::with_root(config, PathBuf::from("."))
+    }
+
+    pub fn with_root(config: Config, root: PathBuf) -> Result<Self, ServerError> {
         let login = Arc::new(LoginService::new(config.login.clone())?);
         let world = Arc::new(World::open(config.world.clone())?);
         let game = GameState::load(&config.world.path, &config.game)?;
+        let admin = AdminStore::load(
+            &root,
+            config.admin.whitelist,
+            config.admin.op_permission_level,
+        )?;
         Ok(Self {
             config: Arc::new(config),
             login,
             world,
             players: Arc::new(PlayerRegistry::new()),
             game,
+            admin,
         })
     }
 
@@ -54,6 +78,17 @@ impl Server {
         }
 
         let _game_tick = self.game.spawn_tick_task();
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (conn_done_tx, mut conn_done_rx) = mpsc::channel::<()>(1);
+
+        let console_ctx = CommandContext {
+            config: self.config.clone(),
+            players: self.players.clone(),
+            game: self.game.clone(),
+            admin: self.admin.clone(),
+            shutdown: shutdown_tx.clone(),
+        };
+        spawn_console_task(console_ctx);
 
         loop {
             tokio::select! {
@@ -62,10 +97,14 @@ impl Server {
                         Ok(()) => info!("shutdown requested"),
                         Err(error) => warn!(%error, "could not listen for shutdown signal"),
                     }
-                    if let Err(error) = self.game.save() {
-                        warn!(%error, "could not save level state");
+                    let _ = shutdown_tx.send(true);
+                    break;
+                }
+                changed = shutdown_rx.changed() => {
+                    if changed.is_ok() && *shutdown_rx.borrow() {
+                        info!("shutdown requested");
+                        break;
                     }
-                    return Ok(());
                 }
                 accepted = listener.accept() => {
                     match accepted {
@@ -82,9 +121,25 @@ impl Server {
                             let world = self.world.clone();
                             let players = self.players.clone();
                             let game = self.game.clone();
+                            let admin = self.admin.clone();
+                            let shutdown = shutdown_tx.clone();
+                            let done_guard = conn_done_tx.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                if let Err(error) = connection::handle(stream, config, login, world, players, game, peer.ip()).await {
+                                let _done_guard = done_guard;
+                                if let Err(error) = connection::handle(
+                                    stream,
+                                    config,
+                                    login,
+                                    world,
+                                    players,
+                                    game,
+                                    admin,
+                                    shutdown,
+                                    peer.ip(),
+                                )
+                                .await
+                                {
                                     debug!(%peer, %error, "connection closed");
                                 }
                             });
@@ -94,5 +149,41 @@ impl Server {
                 }
             }
         }
+
+        drop(conn_done_tx);
+        if tokio::time::timeout(Duration::from_secs(5), conn_done_rx.recv())
+            .await
+            .is_err()
+        {
+            warn!("timed out waiting for active connections to save during shutdown");
+        }
+        if let Err(error) = self.game.save() {
+            warn!(%error, "could not save level state");
+        }
+        Ok(())
     }
+}
+
+fn spawn_console_task(ctx: CommandContext) {
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let _ = std::thread::Builder::new()
+        .name("console-stdin".to_owned())
+        .spawn(move || {
+            let stdin = io::stdin();
+            for line in stdin.lock().lines() {
+                match line {
+                    Ok(line) => {
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    tokio::spawn(async move {
+        while let Some(line) = rx.recv().await {
+            commands::execute(&ctx, &CommandSender::Console, &line).await;
+        }
+    });
 }

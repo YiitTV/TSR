@@ -561,6 +561,16 @@ pub fn encode_player_info_latency(uuid: uuid::Uuid, latency_ms: i32) -> Vec<u8> 
     writer.into_inner()
 }
 
+/// Player Info Update (`0x44`) updating only game mode for one player.
+pub fn encode_player_info_game_mode(uuid: uuid::Uuid, game_mode: i32) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_u8(PLAYER_INFO_GAME_MODE);
+    writer.put_varint(1);
+    writer.put_uuid(uuid);
+    writer.put_varint(game_mode);
+    writer.into_inner()
+}
+
 /// Spawn Entity for a player (zero velocity).
 pub fn encode_spawn_player(
     entity_id: i32,
@@ -1369,5 +1379,618 @@ mod chat_tests {
         expected.extend_from_slice(uuid.as_bytes());
         expected.push(42);
         assert_eq!(latency, expected);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command, tab completion, and entity status packets (protocol 774; ids and
+// layouts verified against PrismarineJS minecraft-data pc/1.21.11/protocol.json)
+// ---------------------------------------------------------------------------
+
+pub const CLIENT_CHAT_COMMAND_ID: i32 = 0x06;
+pub const CLIENT_CHAT_COMMAND_SIGNED_ID: i32 = 0x07;
+pub const CLIENT_TAB_COMPLETE_ID: i32 = 0x0e;
+
+pub const SERVER_TAB_COMPLETE_ID: i32 = 0x0f;
+pub const SERVER_DECLARE_COMMANDS_ID: i32 = 0x10;
+pub const SERVER_ENTITY_STATUS_ID: i32 = 0x22;
+
+pub const ENTITY_STATUS_OP_LEVEL_0: i8 = 24;
+
+const MAX_COMMAND_ARG_SIGNATURES: usize = 64;
+
+/// Converts an operator permission level (`0..=4`) into the Entity Event status byte (`24..=28`).
+pub fn op_level_entity_status(level: u8) -> i8 {
+    ENTITY_STATUS_OP_LEVEL_0 + level.min(4) as i8
+}
+
+/// Entity Event (`0x22`): `entity_id` (`i32`) followed by `entity_status` (`i8`).
+pub fn encode_entity_status(entity_id: i32, status: i8) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_i32(entity_id);
+    writer.put_i8(status);
+    writer.into_inner()
+}
+
+/// Serverbound Chat Command (`0x06` in protocol 774).
+pub fn decode_chat_command(payload: &[u8]) -> Result<String, CodecError> {
+    let mut reader = PacketReader::new(payload);
+    let command = reader.read_string(crate::MAX_STRING_CHARS)?;
+    reader.finish()?;
+    Ok(command)
+}
+
+/// Serverbound Signed Chat Command (`0x07` in protocol 774).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChatCommandSigned {
+    pub command: String,
+    pub timestamp: i64,
+    pub salt: i64,
+    pub argument_signatures: Vec<(String, [u8; CHAT_SIGNATURE_LEN])>,
+    pub message_count: i32,
+    pub acknowledged: [u8; CHAT_ACK_BITSET_LEN],
+    pub checksum: i8,
+}
+
+impl ChatCommandSigned {
+    pub fn decode(payload: &[u8]) -> Result<Self, CodecError> {
+        let mut reader = PacketReader::new(payload);
+        let command = reader.read_string(crate::MAX_STRING_CHARS)?;
+        let timestamp = reader.read_i64()?;
+        let salt = reader.read_i64()?;
+        let sig_count = reader.read_varint()?;
+        if !(0..=MAX_COMMAND_ARG_SIGNATURES as i32).contains(&sig_count) {
+            return Err(CodecError::InvalidValue("invalid command signature count"));
+        }
+        let mut argument_signatures = Vec::with_capacity(sig_count as usize);
+        for _ in 0..sig_count {
+            let name = reader.read_string(crate::MAX_STRING_CHARS)?;
+            let signature = read_fixed::<CHAT_SIGNATURE_LEN>(&mut reader)?;
+            argument_signatures.push((name, signature));
+        }
+        let message_count = reader.read_varint()?;
+        if message_count < 0 {
+            return Err(CodecError::InvalidValue("negative chat message count"));
+        }
+        let acknowledged = read_fixed::<CHAT_ACK_BITSET_LEN>(&mut reader)?;
+        let checksum = reader.read_i8()?;
+        reader.finish()?;
+        Ok(Self {
+            command,
+            timestamp,
+            salt,
+            argument_signatures,
+            message_count,
+            acknowledged,
+            checksum,
+        })
+    }
+}
+
+/// Serverbound Command Suggestions Request (`0x0e` in protocol 774).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommandSuggestionsRequest {
+    pub transaction_id: i32,
+    pub text: String,
+}
+
+impl CommandSuggestionsRequest {
+    pub fn decode(payload: &[u8]) -> Result<Self, CodecError> {
+        let mut reader = PacketReader::new(payload);
+        let transaction_id = reader.read_varint()?;
+        let text = reader.read_string(crate::MAX_STRING_CHARS)?;
+        reader.finish()?;
+        Ok(Self {
+            transaction_id,
+            text,
+        })
+    }
+}
+
+/// One entry in Clientbound Command Suggestions Response (`0x0f`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommandSuggestion {
+    pub text: String,
+    pub tooltip_nbt: Option<Vec<u8>>,
+}
+
+impl CommandSuggestion {
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            tooltip_nbt: None,
+        }
+    }
+}
+
+/// Encodes Clientbound Command Suggestions Response (`0x0f`).
+pub fn encode_command_suggestions(
+    transaction_id: i32,
+    start: i32,
+    length: i32,
+    matches: &[CommandSuggestion],
+) -> Result<Vec<u8>, CodecError> {
+    let mut writer = PacketWriter::new();
+    writer.put_varint(transaction_id);
+    writer.put_varint(start);
+    writer.put_varint(length);
+    writer.put_varint(matches.len() as i32);
+    for entry in matches {
+        writer.put_string(&entry.text, crate::MAX_STRING_CHARS)?;
+        match &entry.tooltip_nbt {
+            Some(nbt) => {
+                writer.put_bool(true);
+                writer.put_bytes(nbt);
+            }
+            None => writer.put_bool(false),
+        }
+    }
+    Ok(writer.into_inner())
+}
+
+/// Behavior for `brigadier:string` (parser id `5`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StringBehavior {
+    SingleWord = 0,
+    QuotablePhrase = 1,
+    GreedyPhrase = 2,
+}
+
+/// Brigadier argument parser types for protocol 774 (1.21.11).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ArgumentParser {
+    Bool,
+    Float { min: Option<f32>, max: Option<f32> },
+    Double { min: Option<f64>, max: Option<f64> },
+    Integer { min: Option<i32>, max: Option<i32> },
+    Long { min: Option<i64>, max: Option<i64> },
+    String(StringBehavior),
+    Entity { single: bool, players_only: bool },
+    GameProfile,
+    Vec3,
+    ItemStack,
+    Message,
+    GameMode,
+    Time { min: i32 },
+}
+
+impl ArgumentParser {
+    pub fn id(self) -> i32 {
+        match self {
+            Self::Bool => 0,
+            Self::Float { .. } => 1,
+            Self::Double { .. } => 2,
+            Self::Integer { .. } => 3,
+            Self::Long { .. } => 4,
+            Self::String(_) => 5,
+            Self::Entity { .. } => 6,
+            Self::GameProfile => 7,
+            Self::Vec3 => 10,
+            Self::ItemStack => 14,
+            Self::Message => 20,
+            Self::GameMode => 42,
+            Self::Time { .. } => 43,
+        }
+    }
+
+    fn encode(self, writer: &mut PacketWriter) {
+        writer.put_varint(self.id());
+        match self {
+            Self::Bool
+            | Self::GameProfile
+            | Self::Vec3
+            | Self::ItemStack
+            | Self::Message
+            | Self::GameMode => {}
+            Self::Float { min, max } => {
+                let flags = u8::from(min.is_some()) | (u8::from(max.is_some()) << 1);
+                writer.put_u8(flags);
+                if let Some(v) = min {
+                    writer.put_f32(v);
+                }
+                if let Some(v) = max {
+                    writer.put_f32(v);
+                }
+            }
+            Self::Double { min, max } => {
+                let flags = u8::from(min.is_some()) | (u8::from(max.is_some()) << 1);
+                writer.put_u8(flags);
+                if let Some(v) = min {
+                    writer.put_f64(v);
+                }
+                if let Some(v) = max {
+                    writer.put_f64(v);
+                }
+            }
+            Self::Integer { min, max } => {
+                let flags = u8::from(min.is_some()) | (u8::from(max.is_some()) << 1);
+                writer.put_u8(flags);
+                if let Some(v) = min {
+                    writer.put_i32(v);
+                }
+                if let Some(v) = max {
+                    writer.put_i32(v);
+                }
+            }
+            Self::Long { min, max } => {
+                let flags = u8::from(min.is_some()) | (u8::from(max.is_some()) << 1);
+                writer.put_u8(flags);
+                if let Some(v) = min {
+                    writer.put_i64(v);
+                }
+                if let Some(v) = max {
+                    writer.put_i64(v);
+                }
+            }
+            Self::String(behavior) => writer.put_varint(behavior as i32),
+            Self::Entity {
+                single,
+                players_only,
+            } => {
+                let flags = u8::from(single) | (u8::from(players_only) << 1);
+                writer.put_u8(flags);
+            }
+            Self::Time { min } => writer.put_i32(min),
+        }
+    }
+}
+
+/// Kind of node in the Clientbound Commands (`0x10`) Brigadier graph.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CommandNodeKind {
+    Root,
+    Literal {
+        name: String,
+    },
+    Argument {
+        name: String,
+        parser: ArgumentParser,
+        suggestions: Option<String>,
+    },
+}
+
+/// One node in the Clientbound Commands (`0x10`) Brigadier graph.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandNode {
+    pub kind: CommandNodeKind,
+    pub children: Vec<i32>,
+    pub executable: bool,
+    pub redirect: Option<i32>,
+}
+
+const NODE_TYPE_ROOT: u8 = 0x00;
+const NODE_TYPE_LITERAL: u8 = 0x01;
+const NODE_TYPE_ARGUMENT: u8 = 0x02;
+const NODE_FLAG_EXECUTABLE: u8 = 0x04;
+const NODE_FLAG_REDIRECT: u8 = 0x08;
+const NODE_FLAG_SUGGESTIONS: u8 = 0x10;
+
+/// Encodes Clientbound Commands (`0x10` in protocol 774).
+pub fn encode_commands(nodes: &[CommandNode], root_index: i32) -> Result<Vec<u8>, CodecError> {
+    let mut writer = PacketWriter::new();
+    writer.put_varint(nodes.len() as i32);
+    for node in nodes {
+        let mut flags = match &node.kind {
+            CommandNodeKind::Root => NODE_TYPE_ROOT,
+            CommandNodeKind::Literal { .. } => NODE_TYPE_LITERAL,
+            CommandNodeKind::Argument { suggestions, .. } => {
+                NODE_TYPE_ARGUMENT
+                    | if suggestions.is_some() {
+                        NODE_FLAG_SUGGESTIONS
+                    } else {
+                        0
+                    }
+            }
+        };
+        if node.executable {
+            flags |= NODE_FLAG_EXECUTABLE;
+        }
+        if node.redirect.is_some() {
+            flags |= NODE_FLAG_REDIRECT;
+        }
+        writer.put_u8(flags);
+        writer.put_varint(node.children.len() as i32);
+        for &child in &node.children {
+            writer.put_varint(child);
+        }
+        if let Some(redirect) = node.redirect {
+            writer.put_varint(redirect);
+        }
+        match &node.kind {
+            CommandNodeKind::Root => {}
+            CommandNodeKind::Literal { name } => {
+                writer.put_string(name, crate::MAX_STRING_CHARS)?;
+            }
+            CommandNodeKind::Argument {
+                name,
+                parser,
+                suggestions,
+            } => {
+                writer.put_string(name, crate::MAX_STRING_CHARS)?;
+                parser.encode(&mut writer);
+                if let Some(suggestion_type) = suggestions {
+                    writer.put_string(suggestion_type, crate::MAX_STRING_CHARS)?;
+                }
+            }
+        }
+    }
+    writer.put_varint(root_index);
+    Ok(writer.into_inner())
+}
+
+#[cfg(test)]
+mod command_packet_tests {
+    use super::*;
+
+    #[test]
+    fn decodes_unsigned_and_signed_chat_commands() {
+        let mut writer = PacketWriter::new();
+        writer.put_string("gamemode creative", 256).unwrap();
+        assert_eq!(
+            decode_chat_command(&writer.into_inner()).unwrap(),
+            "gamemode creative"
+        );
+
+        let sig = [0x55_u8; 256];
+        let mut signed = PacketWriter::new();
+        signed.put_string("say hello", 256).unwrap();
+        signed.put_i64(12345);
+        signed.put_i64(-7);
+        signed.put_varint(1);
+        signed.put_string("message", 64).unwrap();
+        signed.put_bytes(&sig);
+        signed.put_varint(2);
+        signed.put_bytes(&[1, 2, 3]);
+        signed.put_i8(9);
+        let decoded = ChatCommandSigned::decode(&signed.into_inner()).unwrap();
+        assert_eq!(decoded.command, "say hello");
+        assert_eq!(decoded.timestamp, 12345);
+        assert_eq!(decoded.salt, -7);
+        assert_eq!(decoded.argument_signatures.len(), 1);
+        assert_eq!(decoded.argument_signatures[0].0, "message");
+        assert_eq!(decoded.argument_signatures[0].1, sig);
+        assert_eq!(decoded.message_count, 2);
+        assert_eq!(decoded.acknowledged, [1, 2, 3]);
+        assert_eq!(decoded.checksum, 9);
+    }
+
+    #[test]
+    fn encodes_and_decodes_tab_complete_and_entity_status() {
+        let mut req = PacketWriter::new();
+        req.put_varint(7);
+        req.put_string("/tp Al", 256).unwrap();
+        let decoded = CommandSuggestionsRequest::decode(&req.into_inner()).unwrap();
+        assert_eq!(decoded.transaction_id, 7);
+        assert_eq!(decoded.text, "/tp Al");
+
+        let resp = encode_command_suggestions(
+            7,
+            4,
+            2,
+            &[
+                CommandSuggestion::plain("Alice"),
+                CommandSuggestion {
+                    text: "Alex".into(),
+                    tooltip_nbt: Some(vec![8, 0, 2, b'h', b'i']),
+                },
+            ],
+        )
+        .unwrap();
+        let mut r = PacketReader::new(&resp);
+        assert_eq!(r.read_varint().unwrap(), 7);
+        assert_eq!(r.read_varint().unwrap(), 4);
+        assert_eq!(r.read_varint().unwrap(), 2);
+        assert_eq!(r.read_varint().unwrap(), 2);
+        assert_eq!(r.read_string(32).unwrap(), "Alice");
+        assert!(!r.read_bool().unwrap());
+        assert_eq!(r.read_string(32).unwrap(), "Alex");
+        assert!(r.read_bool().unwrap());
+        assert_eq!(r.read_remaining(), &[8, 0, 2, b'h', b'i']);
+
+        let status = encode_entity_status(42, op_level_entity_status(4));
+        assert_eq!(status, vec![0, 0, 0, 42, 28]);
+        assert_eq!(op_level_entity_status(0), 24);
+        assert_eq!(op_level_entity_status(99), 28);
+    }
+
+    #[test]
+    fn encodes_brigadier_command_nodes_correctly() {
+        let nodes = vec![
+            CommandNode {
+                kind: CommandNodeKind::Root,
+                children: vec![1, 4],
+                executable: false,
+                redirect: None,
+            },
+            CommandNode {
+                kind: CommandNodeKind::Literal {
+                    name: "msg".into(),
+                },
+                children: vec![2],
+                executable: false,
+                redirect: None,
+            },
+            CommandNode {
+                kind: CommandNodeKind::Argument {
+                    name: "target".into(),
+                    parser: ArgumentParser::Entity {
+                        single: true,
+                        players_only: true,
+                    },
+                    suggestions: Some("minecraft:ask_server".into()),
+                },
+                children: vec![3],
+                executable: false,
+                redirect: None,
+            },
+            CommandNode {
+                kind: CommandNodeKind::Argument {
+                    name: "message".into(),
+                    parser: ArgumentParser::String(StringBehavior::GreedyPhrase),
+                    suggestions: None,
+                },
+                children: vec![],
+                executable: true,
+                redirect: None,
+            },
+            CommandNode {
+                kind: CommandNodeKind::Literal {
+                    name: "tell".into(),
+                },
+                children: vec![],
+                executable: false,
+                redirect: Some(1),
+            },
+        ];
+        let payload = encode_commands(&nodes, 0).unwrap();
+        let mut r = PacketReader::new(&payload);
+        assert_eq!(r.read_varint().unwrap(), 5);
+
+        // Node 0: Root
+        assert_eq!(r.read_u8().unwrap(), 0x00);
+        assert_eq!(r.read_varint().unwrap(), 2);
+        assert_eq!(r.read_varint().unwrap(), 1);
+        assert_eq!(r.read_varint().unwrap(), 4);
+
+        // Node 1: Literal "msg"
+        assert_eq!(r.read_u8().unwrap(), 0x01);
+        assert_eq!(r.read_varint().unwrap(), 1);
+        assert_eq!(r.read_varint().unwrap(), 2);
+        assert_eq!(r.read_string(32).unwrap(), "msg");
+
+        // Node 2: Argument "target" (entity single+players_only + custom suggestions)
+        assert_eq!(r.read_u8().unwrap(), 0x02 | 0x10);
+        assert_eq!(r.read_varint().unwrap(), 1);
+        assert_eq!(r.read_varint().unwrap(), 3);
+        assert_eq!(r.read_string(32).unwrap(), "target");
+        assert_eq!(r.read_varint().unwrap(), 6); // minecraft:entity
+        assert_eq!(r.read_u8().unwrap(), 0x03); // single | players_only
+        assert_eq!(r.read_string(64).unwrap(), "minecraft:ask_server");
+
+        // Node 3: Argument "message" (greedy string, executable)
+        assert_eq!(r.read_u8().unwrap(), 0x02 | 0x04);
+        assert_eq!(r.read_varint().unwrap(), 0);
+        assert_eq!(r.read_string(32).unwrap(), "message");
+        assert_eq!(r.read_varint().unwrap(), 5); // brigadier:string
+        assert_eq!(r.read_varint().unwrap(), 2); // GREEDY_PHRASE
+
+        // Node 4: Literal "tell" redirecting to node 1
+        assert_eq!(r.read_u8().unwrap(), 0x01 | 0x08);
+        assert_eq!(r.read_varint().unwrap(), 0);
+        assert_eq!(r.read_varint().unwrap(), 1); // redirect index
+        assert_eq!(r.read_string(32).unwrap(), "tell");
+
+        // Root index
+        assert_eq!(r.read_varint().unwrap(), 0);
+        r.finish().unwrap();
+    }
+
+    #[test]
+    fn encodes_integer_double_gamemode_vec3_item_parsers() {
+        let nodes = vec![
+            CommandNode {
+                kind: CommandNodeKind::Root,
+                children: vec![1, 2, 3, 4, 5],
+                executable: false,
+                redirect: None,
+            },
+            CommandNode {
+                kind: CommandNodeKind::Argument {
+                    name: "count".into(),
+                    parser: ArgumentParser::Integer {
+                        min: Some(1),
+                        max: Some(64),
+                    },
+                    suggestions: None,
+                },
+                children: vec![],
+                executable: true,
+                redirect: None,
+            },
+            CommandNode {
+                kind: CommandNodeKind::Argument {
+                    name: "val".into(),
+                    parser: ArgumentParser::Double {
+                        min: Some(0.0),
+                        max: None,
+                    },
+                    suggestions: None,
+                },
+                children: vec![],
+                executable: true,
+                redirect: None,
+            },
+            CommandNode {
+                kind: CommandNodeKind::Argument {
+                    name: "mode".into(),
+                    parser: ArgumentParser::GameMode,
+                    suggestions: None,
+                },
+                children: vec![],
+                executable: true,
+                redirect: None,
+            },
+            CommandNode {
+                kind: CommandNodeKind::Argument {
+                    name: "pos".into(),
+                    parser: ArgumentParser::Vec3,
+                    suggestions: None,
+                },
+                children: vec![],
+                executable: true,
+                redirect: None,
+            },
+            CommandNode {
+                kind: CommandNodeKind::Argument {
+                    name: "item".into(),
+                    parser: ArgumentParser::ItemStack,
+                    suggestions: None,
+                },
+                children: vec![],
+                executable: true,
+                redirect: None,
+            },
+        ];
+        let payload = encode_commands(&nodes, 0).unwrap();
+        let mut r = PacketReader::new(&payload);
+        assert_eq!(r.read_varint().unwrap(), 6);
+        // skip root
+        assert_eq!(r.read_u8().unwrap(), 0);
+        assert_eq!(r.read_varint().unwrap(), 5);
+        for _ in 0..5 {
+            r.read_varint().unwrap();
+        }
+        // integer(1..=64)
+        assert_eq!(r.read_u8().unwrap(), 0x06);
+        assert_eq!(r.read_varint().unwrap(), 0);
+        assert_eq!(r.read_string(32).unwrap(), "count");
+        assert_eq!(r.read_varint().unwrap(), 3);
+        assert_eq!(r.read_u8().unwrap(), 0x03);
+        assert_eq!(r.read_i32().unwrap(), 1);
+        assert_eq!(r.read_i32().unwrap(), 64);
+        // double(min=0.0)
+        assert_eq!(r.read_u8().unwrap(), 0x06);
+        assert_eq!(r.read_varint().unwrap(), 0);
+        assert_eq!(r.read_string(32).unwrap(), "val");
+        assert_eq!(r.read_varint().unwrap(), 2);
+        assert_eq!(r.read_u8().unwrap(), 0x01);
+        assert_eq!(r.read_f64().unwrap(), 0.0);
+        // gamemode (42)
+        assert_eq!(r.read_u8().unwrap(), 0x06);
+        assert_eq!(r.read_varint().unwrap(), 0);
+        assert_eq!(r.read_string(32).unwrap(), "mode");
+        assert_eq!(r.read_varint().unwrap(), 42);
+        // vec3 (10)
+        assert_eq!(r.read_u8().unwrap(), 0x06);
+        assert_eq!(r.read_varint().unwrap(), 0);
+        assert_eq!(r.read_string(32).unwrap(), "pos");
+        assert_eq!(r.read_varint().unwrap(), 10);
+        // item_stack (14)
+        assert_eq!(r.read_u8().unwrap(), 0x06);
+        assert_eq!(r.read_varint().unwrap(), 0);
+        assert_eq!(r.read_string(32).unwrap(), "item");
+        assert_eq!(r.read_varint().unwrap(), 14);
+        assert_eq!(r.read_varint().unwrap(), 0);
+        r.finish().unwrap();
     }
 }

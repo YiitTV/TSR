@@ -1,6 +1,8 @@
+mod admin;
 mod authentication;
 mod blocks;
 mod chat;
+mod commands;
 mod config;
 mod container;
 mod connection;

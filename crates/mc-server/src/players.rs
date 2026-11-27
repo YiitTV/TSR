@@ -12,6 +12,7 @@
 
 use std::{
     collections::BTreeMap,
+    net::IpAddr,
     sync::{
         Mutex, MutexGuard,
         atomic::{AtomicI32, Ordering},
@@ -19,8 +20,10 @@ use std::{
 };
 
 use mc_protocol::{login::ProfileProperty, play};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
+
+use crate::{game_state::GameMode, text::Text};
 
 /// An encoded play-state clientbound packet: id plus payload.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -36,6 +39,29 @@ impl Packet {
 }
 
 pub type PacketReceiver = mpsc::UnboundedReceiver<Packet>;
+pub type CommandReceiver = mpsc::UnboundedReceiver<PlayerCommand>;
+
+/// Per-player control action handled inside the target player's connection task.
+#[derive(Debug)]
+pub enum PlayerCommand {
+    SetGameMode(GameMode),
+    Teleport {
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: Option<f32>,
+        pitch: Option<f32>,
+    },
+    Give {
+        item_id: u32,
+        count: u32,
+    },
+    ClearInventory,
+    Kill,
+    Kick(Text),
+    UpdatePermissionLevel(u8),
+    Save(Option<oneshot::Sender<()>>),
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlayersError {
@@ -81,9 +107,11 @@ struct Entry {
     snapshot: PlayerSnapshot,
     properties: Vec<ProfileProperty>,
     latency_ms: i32,
+    ip: Option<IpAddr>,
     /// Position as the other clients currently believe it to be.
     sent: (f64, f64, f64),
     sender: mpsc::UnboundedSender<Packet>,
+    commands: mpsc::UnboundedSender<PlayerCommand>,
 }
 
 impl Entry {
@@ -146,6 +174,17 @@ impl PlayerRegistry {
     /// Registers a player. Queues the info + spawn of every online player on
     /// the new player's channel and announces the new player to everyone else.
     pub fn join(&self, info: JoinInfo) -> Result<PacketReceiver, PlayersError> {
+        let (packets, _commands) = self.join_with_commands(info, None)?;
+        Ok(packets)
+    }
+
+    /// Registers a player and returns both the outbound packet channel and the
+    /// per-player control command channel.
+    pub fn join_with_commands(
+        &self,
+        info: JoinInfo,
+        ip: Option<IpAddr>,
+    ) -> Result<(PacketReceiver, CommandReceiver), PlayersError> {
         let mut inner = self.lock();
         if inner
             .players
@@ -155,6 +194,7 @@ impl PlayerRegistry {
             return Err(PlayersError::AlreadyOnline(info.uuid));
         }
         let (sender, receiver) = mpsc::unbounded_channel();
+        let (commands, command_rx) = mpsc::unbounded_channel();
         let snapshot = PlayerSnapshot {
             entity_id: info.entity_id,
             uuid: info.uuid,
@@ -235,10 +275,12 @@ impl PlayerRegistry {
                 snapshot,
                 properties: info.properties,
                 latency_ms: 0,
+                ip,
                 sender,
+                commands,
             },
         );
-        Ok(receiver)
+        Ok((receiver, command_rx))
     }
 
     /// Unregisters a player and tells everyone else to forget them.
@@ -485,6 +527,91 @@ impl PlayerRegistry {
             .values()
             .find(|entry| entry.snapshot.username.eq_ignore_ascii_case(name))
             .map(|entry| entry.snapshot.clone())
+    }
+
+    pub fn find_by_uuid(&self, uuid: Uuid) -> Option<PlayerSnapshot> {
+        self.lock()
+            .players
+            .values()
+            .find(|entry| entry.snapshot.uuid == uuid)
+            .map(|entry| entry.snapshot.clone())
+    }
+
+    pub fn find_by_entity(&self, entity_id: i32) -> Option<PlayerSnapshot> {
+        self.lock()
+            .players
+            .get(&entity_id)
+            .map(|entry| entry.snapshot.clone())
+    }
+
+    pub fn ip_of(&self, entity_id: i32) -> Option<IpAddr> {
+        self.lock()
+            .players
+            .get(&entity_id)
+            .and_then(|entry| entry.ip)
+    }
+
+    pub fn find_by_ip(&self, ip: IpAddr) -> Vec<PlayerSnapshot> {
+        self.lock()
+            .players
+            .values()
+            .filter(|entry| entry.ip == Some(ip))
+            .map(|entry| entry.snapshot.clone())
+            .collect()
+    }
+
+    /// Updates a player's stored game mode and broadcasts a Player Info Update
+    /// (game mode action) to everyone online.
+    pub fn update_game_mode(&self, entity_id: i32, game_mode: u8) {
+        let mut inner = self.lock();
+        let Some(entry) = inner.players.get_mut(&entity_id) else {
+            return;
+        };
+        if entry.snapshot.game_mode == game_mode {
+            return;
+        }
+        entry.snapshot.game_mode = game_mode;
+        let uuid = entry.snapshot.uuid;
+        inner.broadcast_raw(
+            play::SERVER_PLAYER_INFO_ID,
+            play::encode_player_info_game_mode(uuid, i32::from(game_mode)),
+            None,
+        );
+    }
+
+    /// Sends a per-player control command to one player by entity id.
+    pub fn send_command(&self, entity_id: i32, command: PlayerCommand) -> bool {
+        match self.lock().players.get(&entity_id) {
+            Some(entry) => entry.commands.send(command).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Sends a per-player control command to one player by username (case-insensitive).
+    pub fn send_command_by_name(&self, name: &str, command: PlayerCommand) -> bool {
+        let inner = self.lock();
+        match inner
+            .players
+            .values()
+            .find(|entry| entry.snapshot.username.eq_ignore_ascii_case(name))
+        {
+            Some(entry) => entry.commands.send(command).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Triggers an immediate save on every online player and returns receivers
+    /// that resolve once each connection finishes saving.
+    pub fn request_save_all(&self) -> Vec<oneshot::Receiver<()>> {
+        let inner = self.lock();
+        let mut waiters = Vec::with_capacity(inner.players.len());
+        for entry in inner.players.values() {
+            let (tx, rx) = oneshot::channel();
+            if entry.commands.send(PlayerCommand::Save(Some(tx))).is_ok() {
+                waiters.push(rx);
+            }
+        }
+        waiters
     }
 
     pub fn len(&self) -> usize {
