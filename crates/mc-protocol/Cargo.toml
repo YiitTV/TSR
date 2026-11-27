@@ -1,0 +1,13 @@
+[package]
+name = "mc-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aes.workspace = true
+cfb8.workspace = true
+flate2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true

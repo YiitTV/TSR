@@ -1,0 +1,636 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::{self, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, RwLock},
+};
+
+use mc_protocol::{
+    chunk::{encode_chunk_data, encode_chunk_packet},
+    codec::{CodecError, PacketReader, PacketWriter},
+};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::{config::WorldConfig, inventory::Inventory, terrain};
+
+const PLAYER_VERSION: u8 = 3;
+const CHUNK_VERSION: u8 = 1;
+const COMMIT_MARKER: u32 = 0x524d_4331;
+const MAX_RECORD_SIZE: usize = 2 * 1024 * 1024;
+const MAX_LOG_SIZE: u64 = 64 * 1024 * 1024;
+
+type ChunkPos = (i32, i32);
+type BlockPos = (i32, i32, i32);
+type ChunkChanges = BTreeMap<BlockPos, u32>;
+type WorldChanges = HashMap<ChunkPos, ChunkChanges>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerState {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub health: f32,
+    pub food: i32,
+    pub saturation: f32,
+    pub exhaustion: f32,
+    pub food_tick_timer: u16,
+    pub game_mode: u8,
+    pub on_ground: bool,
+    pub inventory: Inventory,
+}
+
+impl PlayerState {
+    fn at_spawn(config: &WorldConfig) -> Self {
+        Self {
+            x: config.spawn_x,
+            y: config.spawn_y,
+            z: config.spawn_z,
+            yaw: 0.0,
+            pitch: 0.0,
+            health: 20.0,
+            food: 20,
+            saturation: 5.0,
+            exhaustion: 0.0,
+            food_tick_timer: 0,
+            game_mode: 0,
+            on_ground: true,
+            inventory: Inventory::default(),
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut writer = PacketWriter::new();
+        writer.put_u8(PLAYER_VERSION);
+        writer.put_f64(self.x);
+        writer.put_f64(self.y);
+        writer.put_f64(self.z);
+        writer.put_f32(self.yaw);
+        writer.put_f32(self.pitch);
+        writer.put_f32(self.health);
+        writer.put_varint(self.food);
+        writer.put_f32(self.saturation);
+        writer.put_u8(self.game_mode);
+        writer.put_bool(self.on_ground);
+        writer.put_f32(self.exhaustion);
+        writer.put_varint(i32::from(self.food_tick_timer));
+        for slot in self.inventory.hotbar {
+            writer.put_varint(slot.item_id as i32);
+            writer.put_varint(i32::from(slot.count));
+        }
+        writer.put_u8(self.inventory.selected);
+        writer.into_inner()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, WorldError> {
+        let mut reader = PacketReader::new(bytes);
+        let version = reader.read_u8()?;
+        if !(1..=PLAYER_VERSION).contains(&version) {
+            return Err(WorldError::InvalidData("unsupported player record version"));
+        }
+        let mut state = Self {
+            x: reader.read_f64()?,
+            y: reader.read_f64()?,
+            z: reader.read_f64()?,
+            yaw: reader.read_f32()?,
+            pitch: reader.read_f32()?,
+            health: reader.read_f32()?,
+            food: reader.read_varint()?,
+            saturation: reader.read_f32()?,
+            game_mode: reader.read_u8()?,
+            on_ground: reader.read_bool()?,
+            exhaustion: 0.0,
+            food_tick_timer: 0,
+            inventory: Inventory::default(),
+        };
+        if version >= 3 {
+            state.exhaustion = reader.read_f32()?;
+            state.food_tick_timer = reader
+                .read_varint()?
+                .try_into()
+                .map_err(|_| WorldError::InvalidData("invalid food tick timer"))?;
+        }
+        if version >= 2 {
+            for slot in &mut state.inventory.hotbar {
+                let item_id = reader.read_varint()?;
+                let count = reader.read_varint()?;
+                if item_id < 0 || !(0..=64).contains(&count) {
+                    return Err(WorldError::InvalidData("invalid inventory stack"));
+                }
+                slot.item_id = item_id as u32;
+                slot.count = count as u8;
+            }
+            state.inventory.selected = reader.read_u8()?;
+        }
+        reader.finish()?;
+        state.validate()?;
+        Ok(state)
+    }
+
+    pub fn validate(&self) -> Result<(), WorldError> {
+        if !valid_position(self.x, self.y, self.z)
+            || !self.yaw.is_finite()
+            || !self.pitch.is_finite()
+            || !self.health.is_finite()
+            || !(0.0..=20.0).contains(&self.health)
+            || !(0..=20).contains(&self.food)
+            || !self.saturation.is_finite()
+            || !(0.0..=20.0).contains(&self.saturation)
+            || !self.exhaustion.is_finite()
+            || !(0.0..=40.0).contains(&self.exhaustion)
+            || self.food_tick_timer >= 80
+            || self.game_mode > 3
+        {
+            return Err(WorldError::InvalidData("invalid player state"));
+        }
+        if self.inventory.selected > 8
+            || self.inventory.hotbar.iter().any(|slot| {
+                slot.count > 64
+                    || (slot.count == 0 && slot.item_id != 0)
+                    || (slot.count > 0 && slot.item_id == 0)
+            })
+        {
+            return Err(WorldError::InvalidData("invalid player inventory"));
+        }
+        Ok(())
+    }
+}
+
+pub fn valid_position(x: f64, y: f64, z: f64) -> bool {
+    x.is_finite()
+        && y.is_finite()
+        && z.is_finite()
+        && x.abs() <= 30_000_000.0
+        && z.abs() <= 30_000_000.0
+        && (-64.0..=320.0).contains(&y)
+}
+
+pub struct World {
+    root: PathBuf,
+    spawn: PlayerState,
+    changes: RwLock<WorldChanges>,
+    storage_lock: Mutex<()>,
+}
+
+impl World {
+    pub fn open(config: WorldConfig) -> Result<Self, WorldError> {
+        let spawn = PlayerState::at_spawn(&config);
+        spawn.validate()?;
+        fs::create_dir_all(config.path.join("players"))?;
+        fs::create_dir_all(config.path.join("chunks"))?;
+        let changes = load_all_changes(&config.path)?;
+        Ok(Self {
+            root: config.path,
+            spawn,
+            changes: RwLock::new(changes),
+            storage_lock: Mutex::new(()),
+        })
+    }
+
+    pub fn spawn_state(&self) -> PlayerState {
+        self.spawn.clone()
+    }
+
+    pub async fn load_player(self: &Arc<Self>, uuid: Uuid) -> Result<PlayerState, WorldError> {
+        let world = self.clone();
+        tokio::task::spawn_blocking(move || world.load_player_sync(uuid)).await?
+    }
+
+    pub async fn save_player(
+        self: &Arc<Self>,
+        uuid: Uuid,
+        state: PlayerState,
+    ) -> Result<(), WorldError> {
+        let world = self.clone();
+        tokio::task::spawn_blocking(move || world.save_player_sync(uuid, &state)).await?
+    }
+
+    pub async fn chunk_packet(self: &Arc<Self>, x: i32, z: i32) -> Result<Vec<u8>, WorldError> {
+        let world = self.clone();
+        tokio::task::spawn_blocking(move || world.chunk_packet_sync(x, z)).await?
+    }
+
+    pub async fn block_state(self: &Arc<Self>, x: i32, y: i32, z: i32) -> Result<u32, WorldError> {
+        let world = self.clone();
+        tokio::task::spawn_blocking(move || world.block_state_sync(x, y, z)).await?
+    }
+
+    pub async fn set_block(
+        self: &Arc<Self>,
+        x: i32,
+        y: i32,
+        z: i32,
+        state: u32,
+    ) -> Result<u32, WorldError> {
+        let world = self.clone();
+        tokio::task::spawn_blocking(move || world.set_block_sync(x, y, z, state)).await?
+    }
+
+    pub async fn player_collides(
+        self: &Arc<Self>,
+        x: f64,
+        y: f64,
+        z: f64,
+    ) -> Result<bool, WorldError> {
+        let world = self.clone();
+        tokio::task::spawn_blocking(move || world.player_collides_sync(x, y, z)).await?
+    }
+
+    pub async fn is_supported(
+        self: &Arc<Self>,
+        x: f64,
+        y: f64,
+        z: f64,
+    ) -> Result<bool, WorldError> {
+        let world = self.clone();
+        tokio::task::spawn_blocking(move || world.is_supported_sync(x, y, z)).await?
+    }
+
+    fn player_collides_sync(&self, x: f64, y: f64, z: f64) -> Result<bool, WorldError> {
+        for block_y in (y + 0.0001).floor() as i32..=(y + 1.7999).floor() as i32 {
+            for block_z in (z - 0.2999).floor() as i32..=(z + 0.2999).floor() as i32 {
+                for block_x in (x - 0.2999).floor() as i32..=(x + 0.2999).floor() as i32 {
+                    if (-64..320).contains(&block_y)
+                        && self.block_state_sync(block_x, block_y, block_z)? != terrain::AIR
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn is_supported_sync(&self, x: f64, y: f64, z: f64) -> Result<bool, WorldError> {
+        let block_y = (y - 0.001).floor() as i32;
+        if !(-64..320).contains(&block_y) {
+            return Ok(false);
+        }
+        for (offset_x, offset_z) in [(-0.29, -0.29), (-0.29, 0.29), (0.29, -0.29), (0.29, 0.29)] {
+            if self.block_state_sync(
+                (x + offset_x).floor() as i32,
+                block_y,
+                (z + offset_z).floor() as i32,
+            )? != terrain::AIR
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn chunk_packet_sync(&self, chunk_x: i32, chunk_z: i32) -> Result<Vec<u8>, WorldError> {
+        let mut sections = terrain::flat_sections();
+        let changes = self
+            .changes
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(chunk) = changes.get(&(chunk_x, chunk_z)) {
+            for (&(x, y, z), &state) in chunk {
+                let section = (y + 64) as usize >> 4;
+                sections[section].set_block(x as usize, (y + 64) as usize & 15, z as usize, state);
+            }
+        }
+        let data = encode_chunk_data(&sections);
+        Ok(encode_chunk_packet(chunk_x, chunk_z, &data))
+    }
+
+    fn block_state_sync(&self, x: i32, y: i32, z: i32) -> Result<u32, WorldError> {
+        validate_block_position(x, y, z)?;
+        let chunk = (x.div_euclid(16), z.div_euclid(16));
+        let local = (x.rem_euclid(16), y, z.rem_euclid(16));
+        let changes = self
+            .changes
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        Ok(changes
+            .get(&chunk)
+            .and_then(|blocks| blocks.get(&local))
+            .copied()
+            .unwrap_or_else(|| terrain::flat_block(y)))
+    }
+
+    fn set_block_sync(&self, x: i32, y: i32, z: i32, state: u32) -> Result<u32, WorldError> {
+        validate_block_position(x, y, z)?;
+        let chunk_key = (x.div_euclid(16), z.div_euclid(16));
+        let local = (x.rem_euclid(16), y, z.rem_euclid(16));
+        let _storage = self
+            .storage_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut changes = self
+            .changes
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous = changes
+            .get(&chunk_key)
+            .and_then(|blocks| blocks.get(&local))
+            .copied()
+            .unwrap_or_else(|| terrain::flat_block(y));
+        if previous == state {
+            return Ok(previous);
+        }
+        let mut updated = changes.get(&chunk_key).cloned().unwrap_or_default();
+        if state == terrain::flat_block(y) {
+            updated.remove(&local);
+        } else {
+            updated.insert(local, state);
+        }
+        append_record(&self.chunk_path(chunk_key), &encode_chunk_changes(&updated))?;
+        if updated.is_empty() {
+            changes.remove(&chunk_key);
+        } else {
+            changes.insert(chunk_key, updated);
+        }
+        Ok(previous)
+    }
+
+    fn chunk_path(&self, chunk: (i32, i32)) -> PathBuf {
+        self.root
+            .join("chunks")
+            .join(format!("{}.{}.rmc", chunk.0, chunk.1))
+    }
+
+    fn player_path(&self, uuid: Uuid) -> PathBuf {
+        self.root.join("players").join(format!("{uuid}.rmp"))
+    }
+
+    fn load_player_sync(&self, uuid: Uuid) -> Result<PlayerState, WorldError> {
+        let _guard = self
+            .storage_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some((record, _)) = read_last_record(&self.player_path(uuid))? else {
+            return Ok(self.spawn.clone());
+        };
+        PlayerState::decode(&record)
+    }
+
+    fn save_player_sync(&self, uuid: Uuid, state: &PlayerState) -> Result<(), WorldError> {
+        state.validate()?;
+        let _guard = self
+            .storage_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        append_record(&self.player_path(uuid), &state.encode())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+fn validate_block_position(x: i32, y: i32, z: i32) -> Result<(), WorldError> {
+    if x.abs() > 30_000_000 || z.abs() > 30_000_000 || !(-64..320).contains(&y) {
+        return Err(WorldError::InvalidData(
+            "block position is outside world bounds",
+        ));
+    }
+    Ok(())
+}
+
+fn load_all_changes(root: &Path) -> Result<WorldChanges, WorldError> {
+    let mut all_changes = HashMap::new();
+    for entry in fs::read_dir(root.join("chunks"))? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() || entry.path().extension().is_none_or(|ext| ext != "rmc")
+        {
+            continue;
+        }
+        let path = entry.path();
+        let stem = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .ok_or(WorldError::InvalidData("invalid chunk record filename"))?;
+        let (x, z) = stem
+            .split_once('.')
+            .ok_or(WorldError::InvalidData("invalid chunk record filename"))?;
+        let chunk = (
+            x.parse()
+                .map_err(|_| WorldError::InvalidData("invalid chunk coordinate"))?,
+            z.parse()
+                .map_err(|_| WorldError::InvalidData("invalid chunk coordinate"))?,
+        );
+        let Some((record, _)) = read_last_record(&path)? else {
+            continue;
+        };
+        let blocks = decode_chunk_changes(&record)?;
+        if !blocks.is_empty() {
+            all_changes.insert(chunk, blocks);
+        }
+    }
+    Ok(all_changes)
+}
+
+fn encode_chunk_changes(changes: &ChunkChanges) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_u8(CHUNK_VERSION);
+    writer.put_varint(changes.len() as i32);
+    for (&(x, y, z), &state) in changes {
+        writer.put_i32(x);
+        writer.put_i32(y);
+        writer.put_i32(z);
+        writer.put_varint(state as i32);
+    }
+    writer.into_inner()
+}
+
+fn decode_chunk_changes(bytes: &[u8]) -> Result<ChunkChanges, WorldError> {
+    let mut reader = PacketReader::new(bytes);
+    if reader.read_u8()? != CHUNK_VERSION {
+        return Err(WorldError::InvalidData("unsupported chunk record version"));
+    }
+    let count = reader.read_varint()?;
+    if !(0..=98_304).contains(&count) {
+        return Err(WorldError::InvalidData("invalid chunk change count"));
+    }
+    let mut changes = BTreeMap::new();
+    for _ in 0..count {
+        let x = reader.read_i32()?;
+        let y = reader.read_i32()?;
+        let z = reader.read_i32()?;
+        let state = reader.read_varint()?;
+        if state < 0 {
+            return Err(WorldError::InvalidData("negative block state"));
+        }
+        let state = state as u32;
+        if !(0..16).contains(&x) || !(0..16).contains(&z) || !(-64..320).contains(&y) {
+            return Err(WorldError::InvalidData("invalid local block position"));
+        }
+        if changes.insert((x, y, z), state).is_some() {
+            return Err(WorldError::InvalidData("duplicate block change"));
+        }
+    }
+    reader.finish()?;
+    Ok(changes)
+}
+
+fn read_last_record(path: &Path) -> Result<Option<(Vec<u8>, u64)>, WorldError> {
+    let mut file = match OpenOptions::new().read(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if file.metadata()?.len() > MAX_LOG_SIZE {
+        return Err(WorldError::InvalidData("record log exceeds size limit"));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let mut position = 0_usize;
+    let mut last = None;
+    while position < bytes.len() {
+        let record_start = position;
+        let Some(length) = read_u32(&bytes, &mut position) else {
+            break;
+        };
+        let length = length as usize;
+        if length == 0 || length > MAX_RECORD_SIZE || position + length + 8 > bytes.len() {
+            break;
+        }
+        let end = position + length;
+        let payload = &bytes[position..end];
+        position = end;
+        let checksum = read_u32(&bytes, &mut position).expect("checked record checksum");
+        let marker = read_u32(&bytes, &mut position).expect("checked record marker");
+        if marker != COMMIT_MARKER || crc32fast::hash(payload) != checksum {
+            break;
+        }
+        last = Some(payload.to_vec());
+        if position != record_start + length + 12 {
+            return Err(WorldError::InvalidData("invalid record boundary"));
+        }
+    }
+    Ok(last.map(|record| (record, position as u64)))
+}
+
+fn append_record(path: &Path, payload: &[u8]) -> Result<(), WorldError> {
+    if payload.is_empty() || payload.len() > MAX_RECORD_SIZE {
+        return Err(WorldError::InvalidData("invalid record length"));
+    }
+    let valid_length = read_last_record(path)?.map_or(0, |(_, length)| length);
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.set_len(valid_length)?;
+    file.seek(SeekFrom::Start(valid_length))?;
+    let mut record = Vec::with_capacity(payload.len() + 12);
+    record.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    record.extend_from_slice(payload);
+    record.extend_from_slice(&crc32fast::hash(payload).to_be_bytes());
+    record.extend_from_slice(&COMMIT_MARKER.to_be_bytes());
+    file.write_all(&record)?;
+    file.sync_data()?;
+    Ok(())
+}
+
+fn read_u32(bytes: &[u8], position: &mut usize) -> Option<u32> {
+    let end = position.checked_add(4)?;
+    let value = u32::from_be_bytes(bytes.get(*position..end)?.try_into().ok()?);
+    *position = end;
+    Some(value)
+}
+
+#[derive(Debug, Error)]
+pub enum WorldError {
+    #[error("world I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid world record: {0}")]
+    Codec(#[from] CodecError),
+    #[error("invalid world data: {0}")]
+    InvalidData(&'static str),
+    #[error("world storage task failed: {0}")]
+    Task(#[from] tokio::task::JoinError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_world() -> World {
+        let config = WorldConfig {
+            path: std::env::temp_dir().join(format!("rustmc-world-{}", rand::random::<u64>())),
+            ..WorldConfig::default()
+        };
+        World::open(config).unwrap()
+    }
+
+    #[test]
+    fn player_record_round_trip() {
+        let world = test_world();
+        let uuid = Uuid::from_bytes([7; 16]);
+        let mut state = world.load_player_sync(uuid).unwrap();
+        state.x = 12.5;
+        state.z = -8.25;
+        state.food = 17;
+        state.exhaustion = 2.5;
+        state.food_tick_timer = 79;
+        state.inventory.add(28, 3);
+        world.save_player_sync(uuid, &state).unwrap();
+        assert_eq!(world.load_player_sync(uuid).unwrap(), state);
+        fs::remove_dir_all(world.root()).unwrap();
+    }
+
+    #[test]
+    fn ignores_incomplete_tail_and_repairs_it_on_next_save() {
+        let world = test_world();
+        let uuid = Uuid::from_bytes([8; 16]);
+        let state = world.load_player_sync(uuid).unwrap();
+        let path = world.player_path(uuid);
+        world.save_player_sync(uuid, &state).unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&[0, 20, 1])
+            .unwrap();
+        assert_eq!(world.load_player_sync(uuid).unwrap(), state);
+        let mut moved = state.clone();
+        moved.x = 4.0;
+        world.save_player_sync(uuid, &moved).unwrap();
+        assert_eq!(world.load_player_sync(uuid).unwrap(), moved);
+        fs::remove_dir_all(world.root()).unwrap();
+    }
+
+    #[test]
+    fn block_changes_survive_reopening_the_world() {
+        let world = test_world();
+        let root = world.root().to_path_buf();
+        assert_eq!(world.set_block_sync(-1, 64, -1, 0).unwrap(), terrain::GRASS);
+        assert_eq!(world.set_block_sync(-1, 65, -1, terrain::STONE).unwrap(), 0);
+        drop(world);
+        let world = World::open(WorldConfig {
+            path: root.clone(),
+            ..WorldConfig::default()
+        })
+        .unwrap();
+        assert_eq!(world.block_state_sync(-1, 64, -1).unwrap(), 0);
+        assert_eq!(world.block_state_sync(-1, 65, -1).unwrap(), terrain::STONE);
+        let packet = world.chunk_packet_sync(-1, -1).unwrap();
+        assert!(packet.len() > 50_000);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn player_collision_and_support_use_world_blocks() {
+        let world = test_world();
+        assert!(!world.player_collides_sync(0.5, 65.0, 0.5).unwrap());
+        assert!(world.player_collides_sync(0.5, 64.0, 0.5).unwrap());
+        assert!(world.is_supported_sync(0.5, 65.0, 0.5).unwrap());
+        assert!(!world.is_supported_sync(0.5, 70.0, 0.5).unwrap());
+        fs::remove_dir_all(world.root()).unwrap();
+    }
+
+    #[test]
+    fn rejects_non_finite_positions() {
+        assert!(!valid_position(f64::NAN, 65.0, 0.0));
+        assert!(!valid_position(0.0, f64::INFINITY, 0.0));
+        assert!(valid_position(0.5, 65.0, 0.5));
+    }
+}

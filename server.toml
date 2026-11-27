@@ -1,0 +1,31 @@
+[network]
+bind = "127.0.0.1:25565"
+max_connections = 1024
+max_packet_size = 2097152
+status_timeout_seconds = 10
+
+[status]
+motd = "RustMC - Minecraft 1.21.11 - gelistirme surumu"
+max_players = 100
+
+[login]
+online_mode = true
+compression_threshold = 256
+prevent_proxy_connections = false
+max_attempts_per_minute = 12
+login_timeout_seconds = 30
+authentication_timeout_seconds = 10
+
+[play]
+view_distance = 8
+simulation_distance = 8
+keep_alive_interval_seconds = 10
+
+[world]
+path = "world"
+spawn_x = 0.5
+spawn_y = 65.0
+spawn_z = 0.5
+
+[logging]
+level = "info"
