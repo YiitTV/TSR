@@ -302,7 +302,7 @@ impl World {
         Ok(terrain::encode_chunk(chunk_x, chunk_z, &sections))
     }
 
-    fn block_state_sync(&self, x: i32, y: i32, z: i32) -> Result<u32, WorldError> {
+    pub(crate) fn block_state_sync(&self, x: i32, y: i32, z: i32) -> Result<u32, WorldError> {
         validate_block_position(x, y, z)?;
         let chunk = (x.div_euclid(16), z.div_euclid(16));
         let local = (x.rem_euclid(16), y, z.rem_euclid(16));

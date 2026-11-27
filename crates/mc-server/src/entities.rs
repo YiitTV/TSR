@@ -1,0 +1,998 @@
+#![allow(irrefutable_let_patterns, clippy::irrefutable_let_patterns)] // more kinds (mobs) will follow
+#![allow(dead_code)] // public API consumed by later modules (mobs, combat)
+
+//! Server-side entity system (currently dropped items).
+//!
+//! [`EntityManager`] is shared (`Arc`) between the tick task and every
+//! connection, exactly like `PlayerRegistry`. Entity ids come from the
+//! registry's allocator so they never collide with player ids.
+//!
+//! API for other modules (mobs, combat, ...):
+//! * [`EntityManager::spawn`] / [`EntityManager::spawn_item`] create entities;
+//!   [`EntityKind`] is the extension point (add `Mob { .. }` variants and teach
+//!   `spawn_packets`/`step` about them).
+//! * [`EntityManager::damage`] subtracts health and removes the entity at 0
+//!   (returns `true` when it died); [`EntityManager::remove`] removes it
+//!   unconditionally; [`EntityManager::nearby`] lists entities within a radius;
+//!   [`EntityManager::get`] returns one; [`EntityManager::set_velocity`] pushes it.
+//! * Throwing/dropping helpers: [`EntityManager::drop_block_item`],
+//!   [`EntityManager::throw_item`], [`EntityManager::scatter_inventory`].
+//! * [`EntityManager::pickup`] is called from a player's connection loop and
+//!   moves nearby items into that player's inventory.
+//!
+//! Clients only see entities within [`VIEW_RANGE`] blocks; spawn / destroy
+//! packets are sent as players come into and out of range, so players that
+//! join later receive existing entities on the next tick (20 TPS).
+//!
+//! Packets (protocol 774): Spawn Entity 0x01, Remove Entities 0x4b, Set Entity
+//! Metadata 0x61 (index 8 = item stack, serializer 7), Update Entity Position
+//! 0x33 (1/4096 deltas), Sync Entity Position 0x23, Set Entity Velocity 0x63,
+//! Take Item Entity 0x7a.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+
+use mc_protocol::{codec::PacketWriter, play};
+use tokio::{task::JoinHandle, time::MissedTickBehavior};
+use uuid::Uuid;
+
+use crate::{
+    inventory::{ItemStack, Inventory},
+    players::{Packet, PlayerRegistry},
+    world::World,
+};
+
+pub const SERVER_ENTITY_VELOCITY_ID: i32 = 0x63;
+pub const SERVER_TAKE_ITEM_ENTITY_ID: i32 = 0x7a;
+/// Registry id of `minecraft:item` in 1.21.11 (entities.json).
+pub const ITEM_ENTITY_TYPE: i32 = 71;
+/// Metadata index of the item stack of an item entity.
+const ITEM_METADATA_INDEX: u8 = 8;
+/// Metadata serializer id for an item stack.
+const METADATA_ITEM_STACK: i32 = 7;
+
+pub const GRAVITY: f64 = 0.04;
+pub const DRAG: f64 = 0.98;
+pub const GROUND_FRICTION: f64 = 0.6;
+pub const DESPAWN_AGE: u32 = 6000;
+pub const VIEW_RANGE: f64 = 64.0;
+pub const DEFAULT_ITEM_HEALTH: f32 = 5.0;
+const HALF_WIDTH: f64 = 0.125;
+const HEIGHT: f64 = 0.25;
+const SYNC_INTERVAL: u64 = 60;
+const VOID_Y: f64 = -128.0;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum EntityKind {
+    Item {
+        stack: ItemStack,
+        /// Ticks until the item may be picked up.
+        pickup_delay: u16,
+        /// Ticks lived; the item despawns at [`DESPAWN_AGE`].
+        age: u32,
+    },
+}
+
+impl EntityKind {
+    pub fn type_id(&self) -> i32 {
+        match self {
+            EntityKind::Item { .. } => ITEM_ENTITY_TYPE,
+        }
+    }
+}
+
+/// Copyable view of an entity for other modules.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EntitySnapshot {
+    pub id: i32,
+    pub uuid: Uuid,
+    pub kind: EntityKind,
+    pub pos: [f64; 3],
+    pub vel: [f64; 3],
+    pub on_ground: bool,
+    pub health: f32,
+}
+
+struct Entity {
+    id: i32,
+    uuid: Uuid,
+    kind: EntityKind,
+    pos: [f64; 3],
+    vel: [f64; 3],
+    on_ground: bool,
+    health: f32,
+    /// Players (entity ids) that currently have this entity spawned.
+    viewers: HashSet<i32>,
+    /// Position the clients believe, in 1/4096 block units.
+    sent_q: [i64; 3],
+    last_sync: u64,
+    spawned_tick: u64,
+}
+
+impl Entity {
+    fn snapshot(&self) -> EntitySnapshot {
+        EntitySnapshot {
+            id: self.id,
+            uuid: self.uuid,
+            kind: self.kind.clone(),
+            pos: self.pos,
+            vel: self.vel,
+            on_ground: self.on_ground,
+            health: self.health,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    entities: BTreeMap<i32, Entity>,
+    tick: u64,
+}
+
+pub struct EntityManager {
+    players: Arc<PlayerRegistry>,
+    world: Arc<World>,
+    inner: Mutex<Inner>,
+}
+
+// ---------------------------------------------------------------------------
+// Packet encoding
+// ---------------------------------------------------------------------------
+
+/// Low-precision Vec3 (1.21.9+ `lpVec3`).
+pub fn put_lp_vec3(writer: &mut PacketWriter, v: [f64; 3]) {
+    let v = v.map(|c| if c.is_finite() { c.clamp(-1.7179869183e10, 1.7179869183e10) } else { 0.0 });
+    let max = v[0].abs().max(v[1].abs()).max(v[2].abs());
+    if max < 3.051944088384301e-5 {
+        writer.put_u8(0);
+        return;
+    }
+    let scale = max.ceil() as u64;
+    let continuation = scale & 3 != scale;
+    let packed_scale = if continuation { (scale & 3) | 4 } else { scale };
+    let pack = |c: f64| ((c / scale as f64 * 0.5 + 0.5) * 32766.0).round() as u64;
+    let packed = packed_scale | (pack(v[0]) << 3) | (pack(v[1]) << 18) | (pack(v[2]) << 33);
+    writer.put_u8(packed as u8);
+    writer.put_u8((packed >> 8) as u8);
+    writer.put_i32((packed >> 16) as u32 as i32);
+    if continuation {
+        writer.put_varint((scale >> 2) as i32);
+    }
+}
+
+fn put_slot(writer: &mut PacketWriter, stack: ItemStack) {
+    if stack.is_empty() {
+        writer.put_varint(0);
+    } else {
+        writer.put_varint(i32::from(stack.count));
+        writer.put_varint(stack.item_id as i32);
+        writer.put_varint(0);
+        writer.put_varint(0);
+    }
+}
+
+/// Spawn Entity (0x01).
+pub fn encode_spawn_entity(id: i32, uuid: Uuid, type_id: i32, pos: [f64; 3], vel: [f64; 3]) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_varint(id);
+    writer.put_uuid(uuid);
+    writer.put_varint(type_id);
+    writer.put_f64(pos[0]);
+    writer.put_f64(pos[1]);
+    writer.put_f64(pos[2]);
+    put_lp_vec3(&mut writer, vel);
+    writer.put_i8(0); // pitch
+    writer.put_i8(0); // yaw
+    writer.put_i8(0); // head yaw
+    writer.put_varint(0); // object data
+    writer.into_inner()
+}
+
+/// Set Entity Metadata (0x61) carrying the item stack of an item entity.
+pub fn encode_item_metadata(id: i32, stack: ItemStack) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_varint(id);
+    writer.put_u8(ITEM_METADATA_INDEX);
+    writer.put_varint(METADATA_ITEM_STACK);
+    put_slot(&mut writer, stack);
+    writer.put_u8(0xff);
+    writer.into_inner()
+}
+
+/// Take Item Entity (0x7a).
+pub fn encode_take_item(collected: i32, collector: i32, count: u8) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_varint(collected);
+    writer.put_varint(collector);
+    writer.put_varint(i32::from(count));
+    writer.into_inner()
+}
+
+/// Set Entity Velocity (0x63).
+pub fn encode_velocity(id: i32, vel: [f64; 3]) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_varint(id);
+    put_lp_vec3(&mut writer, vel);
+    writer.into_inner()
+}
+
+/// Sync Entity Position (0x23): absolute position, velocity, rotation.
+pub fn encode_sync_position(id: i32, pos: [f64; 3], vel: [f64; 3], on_ground: bool) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_varint(id);
+    for c in pos {
+        writer.put_f64(c);
+    }
+    for c in vel {
+        writer.put_f64(c);
+    }
+    writer.put_f32(0.0);
+    writer.put_f32(0.0);
+    writer.put_bool(on_ground);
+    writer.into_inner()
+}
+
+fn quantize(pos: [f64; 3]) -> [i64; 3] {
+    pos.map(|c| (c * 4096.0).round() as i64)
+}
+
+// ---------------------------------------------------------------------------
+// Physics
+// ---------------------------------------------------------------------------
+
+/// Sweeps the item box along one axis, stopping at solid blocks. Returns true
+/// when the move was blocked.
+fn move_axis(
+    pos: &mut [f64; 3],
+    axis: usize,
+    delta: f64,
+    solid: &dyn Fn(i32, i32, i32) -> bool,
+) -> bool {
+    let (lo_off, hi_off) = if axis == 1 { (0.0, HEIGHT) } else { (-HALF_WIDTH, HALF_WIDTH) };
+    let old = pos[axis];
+    let new = old + delta;
+    let mut lo = [pos[0] - HALF_WIDTH, pos[1], pos[2] - HALF_WIDTH];
+    let mut hi = [pos[0] + HALF_WIDTH, pos[1] + HEIGHT, pos[2] + HALF_WIDTH];
+    lo[axis] = old.min(new) + lo_off;
+    hi[axis] = old.max(new) + hi_off;
+    let range = |a: usize| (lo[a].floor() as i32, (hi[a] - 1e-9).floor() as i32);
+    let (x0, x1) = range(0);
+    let (y0, y1) = range(1);
+    let (z0, z1) = range(2);
+    let mut result = new;
+    let mut blocked = false;
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                if !solid(x, y, z) {
+                    continue;
+                }
+                let block = [x, y, z][axis] as f64;
+                if delta > 0.0 {
+                    // only blocks ahead of the leading face
+                    if block >= old + hi_off - 1e-7 {
+                        result = result.min(block - hi_off);
+                        blocked = true;
+                    }
+                } else if block + 1.0 <= old + lo_off + 1e-7 {
+                    result = result.max(block + 1.0 - lo_off);
+                    blocked = true;
+                }
+            }
+        }
+    }
+    pos[axis] = result;
+    blocked
+}
+
+/// One physics tick of an item-like entity. `age_key` is `tick + id`, used for
+/// the periodic "is the floor still there" re-check of resting items.
+fn step_physics(
+    pos: &mut [f64; 3],
+    vel: &mut [f64; 3],
+    on_ground: &mut bool,
+    age_key: u64,
+    solid: &dyn Fn(i32, i32, i32) -> bool,
+) {
+    vel[1] -= GRAVITY;
+    let horizontal = vel[0] * vel[0] + vel[2] * vel[2];
+    if !*on_ground || horizontal > 1e-5 || age_key % 4 == 0 {
+        let mut grounded = false;
+        if vel[1] != 0.0 && move_axis(pos, 1, vel[1], solid) {
+            if vel[1] < 0.0 {
+                grounded = true;
+            }
+            vel[1] = 0.0;
+        }
+        for axis in [0, 2] {
+            if vel[axis] != 0.0 && move_axis(pos, axis, vel[axis], solid) {
+                vel[axis] = 0.0;
+            }
+        }
+        *on_ground = grounded;
+        let friction = if *on_ground { GROUND_FRICTION * DRAG } else { DRAG };
+        vel[0] *= friction;
+        vel[1] *= DRAG;
+        vel[2] *= friction;
+        if *on_ground && vel[1] < 0.0 {
+            vel[1] *= -0.5;
+        }
+    } else {
+        // resting: do not accumulate gravity while the move is skipped
+        vel[1] = 0.0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Manager
+// ---------------------------------------------------------------------------
+
+impl EntityManager {
+    pub fn new(players: Arc<PlayerRegistry>, world: Arc<World>) -> Arc<Self> {
+        Arc::new(Self {
+            players,
+            world,
+            inner: Mutex::new(Inner::default()),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock().entities.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Spawns an entity; clients get it on the next tick. Returns its id.
+    pub fn spawn(&self, kind: EntityKind, pos: [f64; 3], vel: [f64; 3]) -> i32 {
+        let id = self.players.allocate_entity_id();
+        let mut inner = self.lock();
+        let tick = inner.tick;
+        inner.entities.insert(
+            id,
+            Entity {
+                id,
+                uuid: Uuid::from_u128(rand::random::<u128>()),
+                kind,
+                pos,
+                vel,
+                on_ground: false,
+                health: DEFAULT_ITEM_HEALTH,
+                viewers: HashSet::new(),
+                sent_q: quantize(pos),
+                last_sync: tick,
+                spawned_tick: tick,
+            },
+        );
+        id
+    }
+
+    pub fn spawn_item(&self, stack: ItemStack, pos: [f64; 3], vel: [f64; 3], pickup_delay: u16) -> Option<i32> {
+        if stack.is_empty() {
+            return None;
+        }
+        Some(self.spawn(
+            EntityKind::Item {
+                stack,
+                pickup_delay,
+                age: 0,
+            },
+            pos,
+            vel,
+        ))
+    }
+
+    /// A broken block's drop: spawned at the block center with a small random
+    /// velocity and a 10 tick pickup delay.
+    pub fn drop_block_item(&self, x: i32, y: i32, z: i32, stack: ItemStack) -> Option<i32> {
+        let vel = [(rand::random::<f64>() - 0.5) * 0.2, 0.2, (rand::random::<f64>() - 0.5) * 0.2];
+        self.spawn_item(
+            stack,
+            [f64::from(x) + 0.5, f64::from(y) + 0.5 - HEIGHT / 2.0, f64::from(z) + 0.5],
+            vel,
+            10,
+        )
+    }
+
+    /// A player throwing an item (Q): from the eye position along the look
+    /// direction, 40 tick pickup delay.
+    pub fn throw_item(&self, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, stack: ItemStack) -> Option<i32> {
+        let (yaw, pitch) = (f64::from(yaw).to_radians(), f64::from(pitch).to_radians());
+        let jitter = || (rand::random::<f64>() - 0.5) * 0.04;
+        let vel = [
+            -yaw.sin() * pitch.cos() * 0.3 + jitter(),
+            -pitch.sin() * 0.3 + 0.1 + jitter(),
+            yaw.cos() * pitch.cos() * 0.3 + jitter(),
+        ];
+        self.spawn_item(stack, [x, y + 1.62 - 0.3, z], vel, 40)
+    }
+
+    /// Drops a stack in a random direction (death drops).
+    pub fn scatter_item(&self, x: f64, y: f64, z: f64, stack: ItemStack) -> Option<i32> {
+        let angle = rand::random::<f64>() * std::f64::consts::TAU;
+        let speed = rand::random::<f64>() * 0.5;
+        self.spawn_item(
+            stack,
+            [x, y + 1.62 - 0.3, z],
+            [-angle.sin() * speed, 0.2, angle.cos() * speed],
+            40,
+        )
+    }
+
+    /// Empties the inventory (armor, offhand, grid included, craft output
+    /// excluded) as scattered item entities. Returns how many were spawned.
+    pub fn scatter_inventory(&self, x: f64, y: f64, z: f64, inventory: &mut Inventory) -> usize {
+        let mut count = 0;
+        for (index, slot) in inventory.slots.iter_mut().enumerate() {
+            let stack = std::mem::take(slot);
+            if index == crate::inventory::CRAFT_OUTPUT || stack.is_empty() {
+                continue;
+            }
+            if self.scatter_item(x, y, z, stack).is_some() {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn get(&self, id: i32) -> Option<EntitySnapshot> {
+        self.lock().entities.get(&id).map(Entity::snapshot)
+    }
+
+    /// Entities within `radius` blocks of `pos`, nearest first.
+    pub fn nearby(&self, pos: [f64; 3], radius: f64) -> Vec<EntitySnapshot> {
+        let mut found: Vec<(f64, EntitySnapshot)> = self
+            .lock()
+            .entities
+            .values()
+            .filter_map(|entity| {
+                let distance = dist2(entity.pos, pos);
+                (distance <= radius * radius).then(|| (distance, entity.snapshot()))
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        found.into_iter().map(|(_, entity)| entity).collect()
+    }
+
+    /// Subtracts health; removes the entity at 0 and returns true if it died.
+    pub fn damage(&self, id: i32, amount: f32) -> bool {
+        let mut inner = self.lock();
+        let Some(entity) = inner.entities.get_mut(&id) else {
+            return false;
+        };
+        entity.health -= amount;
+        if entity.health > 0.0 {
+            return false;
+        }
+        self.remove_locked(&mut inner, id);
+        true
+    }
+
+    /// Removes an entity and tells its viewers. False if it did not exist.
+    pub fn remove(&self, id: i32) -> bool {
+        let mut inner = self.lock();
+        self.remove_locked(&mut inner, id)
+    }
+
+    fn remove_locked(&self, inner: &mut Inner, id: i32) -> bool {
+        let Some(entity) = inner.entities.remove(&id) else {
+            return false;
+        };
+        let payload = play::encode_remove_entities(&[id]);
+        for viewer in &entity.viewers {
+            self.players
+                .send_to_entity(*viewer, Packet::new(play::SERVER_ENTITY_DESTROY_ID, payload.clone()));
+        }
+        true
+    }
+
+    /// Sets the velocity and tells viewers (knockback and the like).
+    pub fn set_velocity(&self, id: i32, vel: [f64; 3]) {
+        let mut inner = self.lock();
+        let Some(entity) = inner.entities.get_mut(&id) else {
+            return;
+        };
+        entity.vel = vel;
+        entity.on_ground = false;
+        let payload = encode_velocity(id, vel);
+        for viewer in &entity.viewers {
+            self.players
+                .send_to_entity(*viewer, Packet::new(SERVER_ENTITY_VELOCITY_ID, payload.clone()));
+        }
+    }
+
+    fn send_viewers(&self, entity: &Entity, packet_id: i32, payload: &[u8]) {
+        for viewer in &entity.viewers {
+            self.players
+                .send_to_entity(*viewer, Packet::new(packet_id, payload.to_vec()));
+        }
+    }
+
+    /// Lets a player collect nearby items into `inventory`. Returns the window
+    /// slots that changed (the caller resyncs them to the client).
+    pub fn pickup(&self, collector: i32, pos: [f64; 3], inventory: &mut Inventory) -> Vec<usize> {
+        let mut changed_slots = Vec::new();
+        let mut inner = self.lock();
+        let candidates: Vec<i32> = inner
+            .entities
+            .values()
+            .filter(|entity| {
+                matches!(entity.kind, EntityKind::Item { pickup_delay: 0, .. })
+                    && in_pickup_range(pos, entity.pos)
+            })
+            .map(|entity| entity.id)
+            .collect();
+        for id in candidates {
+            let Some(entity) = inner.entities.get_mut(&id) else {
+                continue;
+            };
+            let EntityKind::Item { stack, .. } = &mut entity.kind else {
+                continue;
+            };
+            let before = stack.count;
+            let (rest, changed) = inventory.insert(*stack);
+            if changed.is_empty() {
+                continue;
+            }
+            for slot in changed {
+                if !changed_slots.contains(&slot) {
+                    changed_slots.push(slot);
+                }
+            }
+            let taken = before - rest.count;
+            let packet = Packet::new(SERVER_TAKE_ITEM_ENTITY_ID, encode_take_item(id, collector, taken));
+            self.players.send_to_entity(collector, packet.clone());
+            for viewer in entity.viewers.iter().filter(|viewer| **viewer != collector) {
+                self.players.send_to_entity(*viewer, packet.clone());
+            }
+            if rest.is_empty() {
+                self.remove_locked(&mut inner, id);
+            } else {
+                *stack = rest;
+                let payload = encode_item_metadata(id, rest);
+                self.send_viewers(entity, play::SERVER_ENTITY_METADATA_ID, &payload);
+            }
+        }
+        changed_slots
+    }
+
+    /// One 50 ms server tick: physics, merging, despawn, visibility and
+    /// movement broadcasts.
+    pub fn tick(&self) {
+        let players = self.players.list();
+        let mut inner = self.lock();
+        inner.tick += 1;
+        let now = inner.tick;
+        let world = &self.world;
+        let solid = |x: i32, y: i32, z: i32| {
+            world
+                .block_state_sync(x, y, z)
+                .is_ok_and(crate::blocks::is_solid)
+        };
+
+        // Physics, aging, despawn.
+        let mut removals = Vec::new();
+        for entity in inner.entities.values_mut() {
+            let EntityKind::Item { pickup_delay, age, .. } = &mut entity.kind else {
+                continue;
+            };
+            *pickup_delay = pickup_delay.saturating_sub(1);
+            *age += 1;
+            if *age >= DESPAWN_AGE || entity.pos[1] < VOID_Y {
+                removals.push(entity.id);
+                continue;
+            }
+            step_physics(
+                &mut entity.pos,
+                &mut entity.vel,
+                &mut entity.on_ground,
+                now.wrapping_add(entity.id as u64),
+                &solid,
+            );
+        }
+        for id in removals {
+            self.remove_locked(&mut inner, id);
+        }
+
+        // Merge identical nearby stacks.
+        if now % 2 == 0 {
+            self.merge_items(&mut inner);
+        }
+
+        // Visibility and movement.
+        for entity in inner.entities.values_mut() {
+            let in_range: HashSet<i32> = players
+                .iter()
+                .filter(|player| {
+                    let dx = player.x - entity.pos[0];
+                    let dz = player.z - entity.pos[2];
+                    dx * dx + dz * dz <= VIEW_RANGE * VIEW_RANGE
+                })
+                .map(|player| player.entity_id)
+                .collect();
+            let online: HashSet<i32> = players.iter().map(|player| player.entity_id).collect();
+            let destroy = play::encode_remove_entities(&[entity.id]);
+            for gone in entity.viewers.clone() {
+                if !in_range.contains(&gone) {
+                    entity.viewers.remove(&gone);
+                    if online.contains(&gone) {
+                        self.players
+                            .send_to_entity(gone, Packet::new(play::SERVER_ENTITY_DESTROY_ID, destroy.clone()));
+                    }
+                }
+            }
+
+            // Movement for existing viewers.
+            let q = quantize(entity.pos);
+            let delta = [q[0] - entity.sent_q[0], q[1] - entity.sent_q[1], q[2] - entity.sent_q[2]];
+            let periodic = now - entity.last_sync >= SYNC_INTERVAL;
+            if !entity.viewers.is_empty() && (delta != [0; 3] || periodic) {
+                let fits = delta.iter().all(|d| i16::try_from(*d).is_ok());
+                if fits && !periodic {
+                    let payload = play::encode_entity_position(
+                        entity.id,
+                        delta[0] as i16,
+                        delta[1] as i16,
+                        delta[2] as i16,
+                        entity.on_ground,
+                    );
+                    self.send_viewers(entity, play::SERVER_REL_ENTITY_MOVE_ID, &payload);
+                } else {
+                    let payload = encode_sync_position(entity.id, entity.pos, entity.vel, entity.on_ground);
+                    self.send_viewers(entity, play::SERVER_SYNC_ENTITY_POSITION_ID, &payload);
+                    entity.last_sync = now;
+                }
+            }
+            if delta != [0; 3] || periodic {
+                entity.sent_q = q;
+                if periodic {
+                    entity.last_sync = now;
+                }
+            }
+
+            // Spawn for new viewers.
+            for player in in_range {
+                if entity.viewers.insert(player) {
+                    for packet in spawn_packets(entity) {
+                        self.players.send_to_entity(player, packet);
+                    }
+                }
+            }
+        }
+    }
+
+    fn merge_items(&self, inner: &mut Inner) {
+        let ids: Vec<i32> = inner.entities.keys().copied().collect();
+        for (index, &a) in ids.iter().enumerate() {
+            for &b in &ids[index + 1..] {
+                let (Some(first), Some(second)) = (inner.entities.get(&a), inner.entities.get(&b)) else {
+                    continue;
+                };
+                let (EntityKind::Item { stack: sa, .. }, EntityKind::Item { stack: sb, .. }) =
+                    (&first.kind, &second.kind)
+                else {
+                    continue;
+                };
+                if !sa.same_item(*sb)
+                    || u16::from(sa.count) + u16::from(sb.count) > u16::from(sa.max())
+                    || (first.pos[0] - second.pos[0]).abs() > 0.5
+                    || (first.pos[2] - second.pos[2]).abs() > 0.5
+                    || (first.pos[1] - second.pos[1]).abs() > 0.5
+                {
+                    continue;
+                }
+                // The smaller stack merges into the bigger one.
+                let (target, source) = if sa.count >= sb.count { (a, b) } else { (b, a) };
+                let Some(Entity {
+                    kind: EntityKind::Item { stack, pickup_delay, age },
+                    viewers,
+                    ..
+                }) = inner.entities.remove(&source)
+                else {
+                    continue;
+                };
+                let payload = play::encode_remove_entities(&[source]);
+                for viewer in &viewers {
+                    self.players
+                        .send_to_entity(*viewer, Packet::new(play::SERVER_ENTITY_DESTROY_ID, payload.clone()));
+                }
+                let entity = inner.entities.get_mut(&target).expect("merge target exists");
+                if let EntityKind::Item {
+                    stack: merged,
+                    pickup_delay: delay,
+                    age: merged_age,
+                } = &mut entity.kind
+                {
+                    merged.count += stack.count;
+                    *delay = (*delay).min(pickup_delay);
+                    *merged_age = (*merged_age).min(age);
+                    let payload = encode_item_metadata(target, *merged);
+                    self.send_viewers(entity, play::SERVER_ENTITY_METADATA_ID, &payload);
+                }
+                if source == a {
+                    break; // `a` is gone
+                }
+            }
+        }
+    }
+
+    /// Runs [`EntityManager::tick`] at 20 TPS.
+    pub fn spawn_tick_task(self: &Arc<Self>) -> JoinHandle<()> {
+        let manager = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(50));
+            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let manager = manager.clone();
+                // Block lookups may generate terrain, keep them off the reactor.
+                let _ = tokio::task::spawn_blocking(move || manager.tick()).await;
+            }
+        })
+    }
+}
+
+fn spawn_packets(entity: &Entity) -> Vec<Packet> {
+    let mut packets = vec![Packet::new(
+        play::SERVER_SPAWN_ENTITY_ID,
+        encode_spawn_entity(entity.id, entity.uuid, entity.kind.type_id(), entity.pos, entity.vel),
+    )];
+    match &entity.kind {
+        EntityKind::Item { stack, .. } => packets.push(Packet::new(
+            play::SERVER_ENTITY_METADATA_ID,
+            encode_item_metadata(entity.id, *stack),
+        )),
+    }
+    packets
+}
+
+fn dist2(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
+}
+
+/// Vanilla grows the player box by (1, 0.5, 1) for item pickup.
+fn in_pickup_range(player: [f64; 3], item: [f64; 3]) -> bool {
+    (item[0] - player[0]).abs() <= 0.3 + 1.0 + HALF_WIDTH
+        && (item[2] - player[2]).abs() <= 0.3 + 1.0 + HALF_WIDTH
+        && item[1] + HEIGHT >= player[1] - 0.5
+        && item[1] <= player[1] + 1.8 + 0.5
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::WorldConfig, players::JoinInfo};
+
+    fn manager() -> (Arc<EntityManager>, Arc<PlayerRegistry>) {
+        let world = Arc::new(
+            World::open(WorldConfig {
+                path: std::env::temp_dir().join(format!("rustmc-entities-{}", rand::random::<u64>())),
+                ..WorldConfig::default()
+            })
+            .unwrap(),
+        );
+        let players = Arc::new(PlayerRegistry::new());
+        (EntityManager::new(players.clone(), world), players)
+    }
+
+    fn stone(count: u8) -> ItemStack {
+        ItemStack::new(1, count)
+    }
+
+    #[test]
+    fn item_falls_and_lands_on_ground() {
+        let (entities, _) = manager();
+        // The default world has its surface block at y=64, standing height 65.
+        let id = entities.spawn_item(stone(1), [0.5, 70.0, 0.5], [0.0; 3], 0).unwrap();
+        for _ in 0..40 {
+            entities.tick();
+        }
+        let item = entities.get(id).unwrap();
+        assert!(item.on_ground);
+        assert!((item.pos[1] - 65.0).abs() < 1e-6, "y = {}", item.pos[1]);
+    }
+
+    #[test]
+    fn pure_physics_gravity_and_drag() {
+        let mut pos = [0.5, 10.0, 0.5];
+        let mut vel = [0.0; 3];
+        let mut ground = false;
+        step_physics(&mut pos, &mut vel, &mut ground, 1, &|_, _, _| false);
+        assert!((vel[1] - (-GRAVITY * DRAG)).abs() < 1e-12);
+        assert!((pos[1] - (10.0 - GRAVITY)).abs() < 1e-12);
+        // a solid floor at y=0 stops it
+        let mut pos = [0.5, 1.01, 0.5];
+        let mut vel = [0.0, -0.5, 0.0];
+        step_physics(&mut pos, &mut vel, &mut ground, 1, &|_, y, _| y <= 0);
+        assert_eq!(pos[1], 1.0);
+        assert!(ground);
+    }
+
+    #[test]
+    fn merges_nearby_identical_stacks() {
+        let (entities, _) = manager();
+        let a = entities.spawn_item(stone(10), [0.5, 65.0, 0.5], [0.0; 3], 0).unwrap();
+        let b = entities.spawn_item(stone(5), [0.6, 65.0, 0.6], [0.0; 3], 0).unwrap();
+        let far = entities.spawn_item(stone(5), [5.5, 65.0, 0.5], [0.0; 3], 0).unwrap();
+        entities.tick();
+        entities.tick();
+        assert_eq!(entities.len(), 2);
+        assert!(entities.get(b).is_none());
+        match entities.get(a).unwrap().kind {
+            EntityKind::Item { stack, .. } => assert_eq!(stack.count, 15),
+        }
+        assert!(entities.get(far).is_some());
+    }
+
+    #[test]
+    fn does_not_merge_over_stack_limit() {
+        let (entities, _) = manager();
+        entities.spawn_item(stone(40), [0.5, 65.0, 0.5], [0.0; 3], 0).unwrap();
+        entities.spawn_item(stone(40), [0.5, 65.0, 0.5], [0.0; 3], 0).unwrap();
+        entities.tick();
+        entities.tick();
+        assert_eq!(entities.len(), 2);
+    }
+
+    #[test]
+    fn despawns_after_6000_ticks() {
+        let (entities, _) = manager();
+        let id = entities.spawn_item(stone(1), [0.5, 65.0, 0.5], [0.0; 3], 0).unwrap();
+        for _ in 0..DESPAWN_AGE - 1 {
+            entities.tick();
+        }
+        assert!(entities.get(id).is_some());
+        entities.tick();
+        assert!(entities.get(id).is_none());
+    }
+
+    #[test]
+    fn pickup_adds_to_inventory_and_keeps_remainder() {
+        let (entities, _) = manager();
+        let mut inventory = Inventory::default();
+        // fill everything with full stacks of dirt except one slot with 60 stone
+        for index in crate::inventory::HOTBAR.chain(crate::inventory::MAIN) {
+            inventory.slots[index] = ItemStack::new(28, 64);
+        }
+        inventory.slots[crate::inventory::HOTBAR.start] = stone(60);
+        let id = entities.spawn_item(stone(10), [0.5, 65.0, 0.5], [0.0; 3], 0).unwrap();
+        let changed = entities.pickup(1, [0.5, 65.0, 0.5], &mut inventory);
+        assert_eq!(changed, vec![crate::inventory::HOTBAR.start]);
+        assert_eq!(inventory.slots[crate::inventory::HOTBAR.start].count, 64);
+        match entities.get(id).unwrap().kind {
+            EntityKind::Item { stack, .. } => assert_eq!(stack.count, 6),
+        }
+        // full inventory: nothing happens
+        assert!(entities.pickup(1, [0.5, 65.0, 0.5], &mut inventory).is_empty());
+        // empty inventory takes the rest and the entity disappears
+        let mut empty = Inventory::default();
+        entities.pickup(1, [0.5, 65.0, 0.5], &mut empty);
+        assert!(entities.get(id).is_none());
+        assert_eq!(empty.slots[crate::inventory::HOTBAR.start], stone(6));
+    }
+
+    #[test]
+    fn pickup_respects_delay_and_range() {
+        let (entities, _) = manager();
+        let mut inventory = Inventory::default();
+        entities.spawn_item(stone(1), [0.5, 65.0, 0.5], [0.0; 3], 40).unwrap();
+        assert!(entities.pickup(1, [0.5, 65.0, 0.5], &mut inventory).is_empty());
+        entities.spawn_item(stone(1), [20.5, 65.0, 0.5], [0.0; 3], 0).unwrap();
+        assert!(entities.pickup(1, [0.5, 65.0, 0.5], &mut inventory).is_empty());
+        for _ in 0..40 {
+            entities.tick();
+        }
+        assert_eq!(entities.pickup(1, [0.5, 65.0, 0.5], &mut inventory).len(), 1);
+    }
+
+    #[test]
+    fn damage_remove_nearby_api() {
+        let (entities, _) = manager();
+        let id = entities.spawn_item(stone(1), [0.5, 65.0, 0.5], [0.0; 3], 0).unwrap();
+        entities.spawn_item(stone(1), [30.5, 65.0, 0.5], [0.0; 3], 0).unwrap();
+        assert_eq!(entities.nearby([0.0, 65.0, 0.0], 5.0).len(), 1);
+        assert!(!entities.damage(id, 2.0));
+        assert!(entities.damage(id, 10.0));
+        assert!(!entities.remove(id));
+    }
+
+    #[test]
+    fn viewers_receive_spawn_and_destroy() {
+        let (entities, players) = manager();
+        let mut rx = players
+            .join(JoinInfo {
+                entity_id: players.allocate_entity_id(),
+                uuid: Uuid::from_u128(1),
+                username: "a".into(),
+                properties: Vec::new(),
+                game_mode: 0,
+                x: 0.0,
+                y: 65.0,
+                z: 0.0,
+                yaw: 0.0,
+                pitch: 0.0,
+            })
+            .unwrap();
+        let id = entities.spawn_item(stone(3), [1.5, 65.0, 0.5], [0.0; 3], 0).unwrap();
+        entities.tick();
+        let spawn = rx.try_recv().unwrap();
+        assert_eq!(spawn.id, play::SERVER_SPAWN_ENTITY_ID);
+        let meta = rx.try_recv().unwrap();
+        assert_eq!(meta.id, play::SERVER_ENTITY_METADATA_ID);
+        assert_eq!(meta.payload, encode_item_metadata(id, stone(3)));
+        entities.remove(id);
+        assert_eq!(rx.try_recv().unwrap().id, play::SERVER_ENTITY_DESTROY_ID);
+    }
+
+    #[test]
+    fn spawn_and_metadata_packet_bytes() {
+        let uuid = Uuid::from_u128(0x0102030405060708090a0b0c0d0e0f10);
+        let bytes = encode_spawn_entity(5, uuid, ITEM_ENTITY_TYPE, [1.0, 2.0, 3.0], [0.0; 3]);
+        let mut expected = vec![5];
+        expected.extend_from_slice(&uuid.into_bytes());
+        expected.push(71);
+        expected.extend_from_slice(&1.0_f64.to_be_bytes());
+        expected.extend_from_slice(&2.0_f64.to_be_bytes());
+        expected.extend_from_slice(&3.0_f64.to_be_bytes());
+        expected.extend_from_slice(&[0, 0, 0, 0, 0]); // zero velocity, pitch, yaw, head, data
+        assert_eq!(bytes, expected);
+        assert_eq!(
+            encode_item_metadata(5, ItemStack::new(1, 3)),
+            vec![5, 8, 7, 3, 1, 0, 0, 0xff]
+        );
+        assert_eq!(encode_take_item(5, 2, 3), vec![5, 2, 3]);
+    }
+
+    #[test]
+    fn lp_vec3_encoding() {
+        let mut w = PacketWriter::new();
+        put_lp_vec3(&mut w, [0.0; 3]);
+        assert_eq!(w.into_inner(), vec![0]);
+        let mut w = PacketWriter::new();
+        put_lp_vec3(&mut w, [0.5, 0.0, -0.5]);
+        let bytes = w.into_inner();
+        assert_eq!(bytes.len(), 6);
+        // scale 1, no continuation; x=0.5 -> 24575, y=0 -> 16383, z=-0.5 -> 8191
+        let packed = u64::from(bytes[0])
+            | (u64::from(bytes[1]) << 8)
+            | (u64::from(u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]])) << 16);
+        assert_eq!(packed & 7, 1);
+        assert_eq!((packed >> 3) & 0x7fff, 24575);
+        assert_eq!((packed >> 18) & 0x7fff, 16383);
+        assert_eq!((packed >> 33) & 0x7fff, 8192);
+    }
+
+    #[test]
+    fn throw_item_goes_where_the_player_looks() {
+        let (entities, _) = manager();
+        // yaw 0 faces +z, yaw -90 faces +x
+        let id = entities.throw_item(0.0, 65.0, 0.0, -90.0, 0.0, stone(1)).unwrap();
+        let item = entities.get(id).unwrap();
+        assert!(item.vel[0] > 0.25 && item.vel[2].abs() < 0.05);
+        assert!((item.pos[1] - (65.0 + 1.32)).abs() < 1e-9);
+        match item.kind {
+            EntityKind::Item { pickup_delay, .. } => assert_eq!(pickup_delay, 40),
+        }
+    }
+
+    #[test]
+    fn scatter_inventory_empties_it() {
+        let (entities, _) = manager();
+        let mut inventory = Inventory::default();
+        inventory.slots[36] = stone(3);
+        inventory.slots[10] = ItemStack::new(28, 5);
+        assert_eq!(entities.scatter_inventory(0.0, 65.0, 0.0, &mut inventory), 2);
+        assert!(inventory.slots.iter().all(|slot| slot.is_empty()));
+        assert_eq!(entities.len(), 2);
+    }
+}
+
+

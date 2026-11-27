@@ -235,99 +235,10 @@ impl Inventory {
 // Recipes
 // ---------------------------------------------------------------------------
 
-const PLANKS: &[u32] = &[36, 37, 38, 39, 40, 42, 41, 44, 43, 46, 47, 45];
-const STONE_TOOL_MATERIAL: &[u32] = &[items::COBBLESTONE, items::COBBLED_DEEPSLATE, items::BLACKSTONE];
-const COALS: &[u32] = &[items::COAL, items::CHARCOAL];
-const STICK: &[u32] = &[items::STICK];
-
-/// (planks id, [log, stripped log, wood, stripped wood])
-const WOODS: &[(u32, [u32; 4])] = &[
-    (36, [134, 148, 171, 159]),
-    (37, [135, 149, 172, 160]),
-    (38, [136, 150, 173, 161]),
-    (39, [137, 151, 174, 162]),
-    (40, [138, 152, 175, 163]),
-    (42, [141, 154, 178, 165]),
-    (41, [139, 153, 176, 164]),
-    (44, [142, 156, 179, 167]),
-    (43, [140, 155, 177, 166]),
-    (46, [145, 157, 180, 168]),
-    (47, [146, 158, 181, 169]),
-];
-
-struct Shaped {
-    width: usize,
-    height: usize,
-    /// Row-major; an empty slice means "must be empty".
-    cells: &'static [&'static [u32]],
-    result: (u32, u8),
-}
-
-const E: &[u32] = &[];
-const COBBLE: &[u32] = STONE_TOOL_MATERIAL;
-
-const SHAPED: &[Shaped] = &[
-    Shaped { width: 1, height: 2, cells: &[PLANKS, PLANKS], result: (items::STICK, 4) },
-    Shaped { width: 2, height: 2, cells: &[PLANKS, PLANKS, PLANKS, PLANKS], result: (items::CRAFTING_TABLE, 1) },
-    Shaped { width: 3, height: 3, cells: &[PLANKS, PLANKS, PLANKS, PLANKS, E, PLANKS, PLANKS, PLANKS, PLANKS], result: (items::CHEST, 1) },
-    Shaped { width: 3, height: 3, cells: &[COBBLE, COBBLE, COBBLE, COBBLE, E, COBBLE, COBBLE, COBBLE, COBBLE], result: (items::FURNACE, 1) },
-    Shaped { width: 1, height: 2, cells: &[COALS, STICK], result: (items::TORCH, 4) },
-    Shaped { width: 3, height: 3, cells: &[PLANKS, PLANKS, PLANKS, E, STICK, E, E, STICK, E], result: (items::WOODEN_PICKAXE, 1) },
-    Shaped { width: 2, height: 3, cells: &[PLANKS, PLANKS, PLANKS, STICK, E, STICK], result: (items::WOODEN_AXE, 1) },
-    Shaped { width: 1, height: 3, cells: &[PLANKS, STICK, STICK], result: (items::WOODEN_SHOVEL, 1) },
-    Shaped { width: 1, height: 3, cells: &[PLANKS, PLANKS, STICK], result: (items::WOODEN_SWORD, 1) },
-    Shaped { width: 3, height: 3, cells: &[COBBLE, COBBLE, COBBLE, E, STICK, E, E, STICK, E], result: (items::STONE_PICKAXE, 1) },
-    Shaped { width: 2, height: 3, cells: &[COBBLE, COBBLE, COBBLE, STICK, E, STICK], result: (items::STONE_AXE, 1) },
-    Shaped { width: 1, height: 3, cells: &[COBBLE, STICK, STICK], result: (items::STONE_SHOVEL, 1) },
-    Shaped { width: 1, height: 3, cells: &[COBBLE, COBBLE, STICK], result: (items::STONE_SWORD, 1) },
-];
-
 /// Finds the result for a crafting grid (`width` x `height`, row-major).
+/// Delegates to the vanilla recipe set in `recipes`.
 pub fn craft(grid: &[ItemStack], width: usize, height: usize) -> ItemStack {
-    debug_assert_eq!(grid.len(), width * height);
-    let filled: Vec<usize> = (0..grid.len()).filter(|&i| !grid[i].is_empty()).collect();
-    if filled.is_empty() {
-        return ItemStack::EMPTY;
-    }
-    // Shapeless: a single log/wood item makes four planks.
-    if filled.len() == 1 {
-        let id = grid[filled[0]].item_id;
-        if let Some(&(planks, _)) = WOODS.iter().find(|(_, logs)| logs.contains(&id)) {
-            return ItemStack::new(planks, 4);
-        }
-    }
-    let (mut min_x, mut max_x, mut min_y, mut max_y) = (usize::MAX, 0, usize::MAX, 0);
-    for &index in &filled {
-        let (x, y) = (index % width, index / width);
-        min_x = min_x.min(x);
-        max_x = max_x.max(x);
-        min_y = min_y.min(y);
-        max_y = max_y.max(y);
-    }
-    let (box_w, box_h) = (max_x - min_x + 1, max_y - min_y + 1);
-    for recipe in SHAPED {
-        if recipe.width != box_w || recipe.height != box_h {
-            continue;
-        }
-        for mirrored in [false, true] {
-            let matches = (0..box_h).all(|y| {
-                (0..box_w).all(|x| {
-                    let rx = if mirrored { box_w - 1 - x } else { x };
-                    let wanted = recipe.cells[y * box_w + rx];
-                    let have = grid[(min_y + y) * width + min_x + x];
-                    if wanted.is_empty() {
-                        have.is_empty()
-                    } else {
-                        !have.is_empty() && wanted.contains(&have.item_id)
-                    }
-                })
-            });
-            if matches {
-                return ItemStack::new(recipe.result.0, recipe.result.1);
-            }
-        }
-    }
-    ItemStack::EMPTY
+    crate::recipes::craft(grid, width, height)
 }
 
 #[cfg(test)]

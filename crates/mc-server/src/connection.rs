@@ -59,6 +59,7 @@ pub async fn handle(
     login: Arc<LoginService>,
     world: Arc<World>,
     players: Arc<PlayerRegistry>,
+    entities: Arc<crate::entities::EntityManager>,
     game: Arc<GameState>,
     admin: Arc<AdminStore>,
     shutdown: watch::Sender<bool>,
@@ -112,6 +113,7 @@ pub async fn handle(
                 &profile,
                 world,
                 players,
+                entities,
                 game,
                 admin,
                 shutdown,
@@ -343,6 +345,7 @@ async fn handle_play(
     profile: &GameProfile,
     world: Arc<World>,
     players: Arc<PlayerRegistry>,
+    entities: Arc<crate::entities::EntityManager>,
     game: Arc<GameState>,
     admin: Arc<AdminStore>,
     shutdown: watch::Sender<bool>,
@@ -490,7 +493,10 @@ async fn handle_play(
     let mut sprinting = false;
     let mut sneaking = false;
     let mut containers = container::Session::new(container::ChestStore::shared(&config.world.path));
+    let furnace_store = crate::furnace::FurnaceStore::shared(&config.world.path);
+    furnace_store.ensure_ticker(world.clone(), players.clone());
     let mut active_dig = None;
+    let mut interaction = crate::interact::Interaction::default();
     let mut sent_pose = (false, false);
     let mut spam_limiter = chat::SpamLimiter::default();
     let (mut outbound, mut control_rx) = players.join_with_commands(
@@ -708,6 +714,28 @@ async fn handle_play(
                     next_keep_alive = next_keep_alive.wrapping_add(1);
                 }
                 _ = survival_timer.tick() => {
+                    containers.furnace_sync(transport).await?;
+                    if let Some(slot) = interaction.tick(&mut state) {
+                        transport
+                            .write_frame(
+                                play::SERVER_ENTITY_STATUS_ID,
+                                &play::encode_entity_status(entity_id, crate::interact::ENTITY_STATUS_USE_FINISHED),
+                            )
+                            .await?;
+                        transport
+                            .write_frame(
+                                play::SERVER_UPDATE_HEALTH_ID,
+                                &play::encode_health(state.health, state.food, state.saturation),
+                            )
+                            .await?;
+                        sync_inventory_slot(transport, &state, slot).await?;
+                    }
+                    if state.health > 0.0 && state.game_mode != 3 {
+                        let position = [state.x, state.y, state.z];
+                        for slot in entities.pickup(entity_id, position, &mut state.inventory) {
+                            sync_inventory_slot(transport, &state, slot).await?;
+                        }
+                    }
                     let update = survival::tick(&mut state, survival::SurvivalRules::from(&game.snapshot()));
                     if update.sync_health {
                         transport.write_frame(
@@ -867,6 +895,9 @@ async fn handle_play(
                         let action = reader.read_varint()?;
                         reader.finish()?;
                         if action == 0 && state.health <= 0.0 && pending_teleport.is_none() {
+                            if !game.snapshot().rules.keep_inventory() {
+                                entities.scatter_inventory(state.x, state.y, state.z, &mut state.inventory);
+                            }
                             handle_respawn(
                                 transport,
                                 &world,
@@ -910,8 +941,26 @@ async fn handle_play(
                             return Err(ConnectionError::ActionBeforeTeleport);
                         }
                         let dig = play::BlockDig::decode(&frame.payload)?;
-                        handle_block_dig(transport, &world, &mut state, &mut active_dig, dig).await?;
-                        broadcast_block(&players, &world, entity_id, dig.x, dig.y, dig.z).await;
+                        if dig.status == crate::interact::DIG_STATUS_RELEASE_USE_ITEM {
+                            interaction.cancel_eating();
+                            continue;
+                        }
+                        if matches!(dig.status, 3 | 4) {
+                            drop_held_item(&entities, &mut state, dig.status == 3);
+                        } else {
+                            let removed_state = if matches!(dig.status, 0 | 2) {
+                                world.block_state(dig.x, dig.y, dig.z).await.unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            handle_block_dig(transport, &world, &entities, &mut state, &mut active_dig, dig).await?;
+                            if crate::furnace::kind_of_state(removed_state).is_some()
+                                && world.block_state(dig.x, dig.y, dig.z).await.is_ok_and(|now| now == terrain::AIR)
+                            {
+                                crate::furnace::drop_contents(&furnace_store, &entities, (dig.x, dig.y, dig.z));
+                            }
+                            broadcast_block(&players, &world, entity_id, dig.x, dig.y, dig.z).await;
+                        }
                     } else if frame.id == play::CLIENT_BLOCK_PLACE_ID {
                         if pending_teleport.is_some() {
                             return Err(ConnectionError::ActionBeforeTeleport);
@@ -923,9 +972,42 @@ async fn handle_play(
                         {
                             continue;
                         }
-                        handle_block_place(transport, &world, &mut state, place).await?;
-                        let (target_x, target_y, target_z) = place_target(&place);
-                        broadcast_block(&players, &world, entity_id, target_x, target_y, target_z).await;
+                        if !sneaking && place.hand == 0 {
+                            let (changed, release) =
+                                crate::interact::use_block(&world, place.x, place.y, place.z).await?;
+                            if !changed.is_empty() {
+                                transport
+                                    .write_frame(
+                                        play::SERVER_ACKNOWLEDGE_DIGGING_ID,
+                                        &play::encode_sequence(place.sequence),
+                                    )
+                                    .await?;
+                                for (x, y, z, block_state) in changed {
+                                    transport
+                                        .write_frame(
+                                            play::SERVER_BLOCK_CHANGE_ID,
+                                            &play::encode_block_change(x, y, z, block_state),
+                                        )
+                                        .await?;
+                                    players.broadcast_block_change(x, y, z, block_state, Some(entity_id));
+                                    if let Some(ticks) = release {
+                                        crate::interact::schedule_button_release(
+                                            world.clone(),
+                                            players.clone(),
+                                            x,
+                                            y,
+                                            z,
+                                            ticks,
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        let changed = handle_block_place(transport, &world, &mut state, place).await?;
+                        for (x, y, z) in changed {
+                            broadcast_block(&players, &world, entity_id, x, y, z).await;
+                        }
                     } else if frame.id == play::CLIENT_HELD_ITEM_SLOT_ID {
                         let mut reader = PacketReader::new(&frame.payload);
                         let slot = reader.read_i16()?;
@@ -951,10 +1033,12 @@ async fn handle_play(
                         }
                     } else if frame.id == play::CLIENT_CONTAINER_CLICK_ID {
                         containers.handle_click(transport, &mut state, &frame.payload).await?;
+                        throw_container_drops(&entities, &state, &mut containers);
                     } else if frame.id == play::CLIENT_CONTAINER_CLOSE_ID {
                         containers.handle_close(transport, &mut state, &frame.payload).await?;
                     } else if frame.id == play::CLIENT_SET_CREATIVE_SLOT_ID {
                         containers.handle_creative(transport, &mut state, &frame.payload).await?;
+                        throw_container_drops(&entities, &state, &mut containers);
                     } else if frame.id == play::CLIENT_CHUNK_BATCH_RECEIVED_ID {
                         let mut reader = PacketReader::new(&frame.payload);
                         let chunks_per_tick = reader.read_f32()?;
@@ -1034,6 +1118,39 @@ async fn handle_play(
                                 &mut loaded_chunks,
                             )
                             .await?;
+                        }
+                    } else if frame.id == crate::interact::CLIENT_ABILITIES_ID {
+                        let flying = crate::interact::decode_abilities(&frame.payload)?;
+                        interaction.flying = flying && matches!(state.game_mode, 1 | 3);
+                    } else if frame.id == crate::interact::CLIENT_USE_ITEM_ID {
+                        let use_item = crate::interact::UseItem::decode(&frame.payload)?;
+                        if pending_teleport.is_some() {
+                            return Err(ConnectionError::ActionBeforeTeleport);
+                        }
+                        transport
+                            .write_frame(
+                                play::SERVER_ACKNOWLEDGE_DIGGING_ID,
+                                &play::encode_sequence(use_item.sequence),
+                            )
+                            .await?;
+                        if use_item.hand == 0 && !interaction.start_eating(&state) {
+                            if let Some(((x, y, z, new_state), slot)) = crate::interact::use_bucket(
+                                &world,
+                                &mut state,
+                                use_item.yaw,
+                                use_item.pitch,
+                            )
+                            .await?
+                            {
+                                transport
+                                    .write_frame(
+                                        play::SERVER_BLOCK_CHANGE_ID,
+                                        &play::encode_block_change(x, y, z, new_state),
+                                    )
+                                    .await?;
+                                players.broadcast_block_change(x, y, z, new_state, Some(entity_id));
+                                sync_inventory_slot(transport, &state, slot).await?;
+                            }
                         }
                     } else if frame.id == play::CLIENT_ARM_ANIMATION_ID {
                         let hand = play::decode_arm_animation(&frame.payload)?;
@@ -1167,9 +1284,31 @@ async fn handle_respawn(
     update_chunks(transport, center, world, view_distance, loaded_chunks).await
 }
 
+fn drop_held_item(entities: &crate::entities::EntityManager, player: &mut PlayerState, all: bool) {
+    let slot = player.inventory.selected_slot_mut();
+    if slot.is_empty() {
+        return;
+    }
+    let amount = if all { slot.count } else { 1 };
+    let thrown = ItemStack::new(slot.item_id, amount);
+    slot.shrink(amount);
+    entities.throw_item(player.x, player.y, player.z, player.yaw, player.pitch, thrown);
+}
+
+fn throw_container_drops(
+    entities: &crate::entities::EntityManager,
+    player: &PlayerState,
+    containers: &mut container::Session,
+) {
+    for stack in std::mem::take(&mut containers.menu.dropped) {
+        entities.throw_item(player.x, player.y, player.z, player.yaw, player.pitch, stack);
+    }
+}
+
 async fn handle_block_dig(
     transport: &mut ServerTransport,
     world: &Arc<World>,
+    entities: &crate::entities::EntityManager,
     player: &mut PlayerState,
     active: &mut Option<ActiveDig>,
     dig: play::BlockDig,
@@ -1181,7 +1320,7 @@ async fn handle_block_dig(
         return Err(CodecError::InvalidValue("block is outside interaction range").into());
     }
     let mut state = world.block_state(dig.x, dig.y, dig.z).await?;
-    let mut changed_slots = Vec::new();
+    let changed_slots: Vec<usize> = Vec::new();
     match dig.status {
         0 => {
             // Registered blocks use the vanilla dig formula for the held item
@@ -1221,8 +1360,7 @@ async fn handle_block_dig(
                 survival::add_exhaustion(player, 0.005);
                 state = terrain::AIR;
                 if let Some((item, count)) = drop.filter(|_| player.game_mode != 1) {
-                    let (_, changed) = player.inventory.add(item, count);
-                    changed_slots = changed;
+                    entities.drop_block_item(dig.x, dig.y, dig.z, ItemStack::new(item, count));
                 }
             }
             *active = None;
@@ -1247,24 +1385,20 @@ async fn handle_block_dig(
     Ok(())
 }
 
+/// Places the held block item; returns every position whose block may have changed.
 async fn handle_block_place(
     transport: &mut ServerTransport,
     world: &Arc<World>,
     player: &mut PlayerState,
     place: play::BlockPlace,
-) -> Result<(), ConnectionError> {
-    let (target_x, target_y, target_z) = if place.inside_block {
+) -> Result<Vec<(i32, i32, i32)>, ConnectionError> {
+    let clicked_state = world.block_state(place.x, place.y, place.z).await?;
+    // Clicking a replaceable block (grass, water, snow) places into it directly.
+    let (target_x, target_y, target_z) = if place.inside_block || crate::blocks::is_replaceable(clicked_state)
+    {
         (place.x, place.y, place.z)
     } else {
-        match place.direction {
-            0 => (place.x, place.y - 1, place.z),
-            1 => (place.x, place.y + 1, place.z),
-            2 => (place.x, place.y, place.z - 1),
-            3 => (place.x, place.y, place.z + 1),
-            4 => (place.x - 1, place.y, place.z),
-            5 => (place.x + 1, place.y, place.z),
-            _ => unreachable!("validated block direction"),
-        }
+        place_target(&place)
     };
     let reach = (f64::from(place.x) + 0.5 - player.x).powi(2)
         + (f64::from(place.y) + 0.5 - player.y).powi(2)
@@ -1273,18 +1407,47 @@ async fn handle_block_place(
         + (f64::from(target_y) + 0.5 - player.y).powi(2)
         + (f64::from(target_z) + 0.5 - player.z).powi(2);
     let stack = player.inventory.selected_slot();
-    let block_state = crate::blocks::by_item(stack.item_id)
-        .and_then(|block| crate::blocks::placement_state(block, place.direction as u8));
+    let item_block = crate::blocks::by_item(stack.item_id);
+    let ctx = crate::placement::PlaceCtx {
+        face: place.direction as u8,
+        cursor: (place.cursor_x, place.cursor_y, place.cursor_z),
+        yaw: player.yaw,
+        pitch: player.pitch,
+    };
+    // A half slab clicked on its open face becomes a double slab.
+    let merged = item_block
+        .and_then(|block| crate::placement::merge_slab(clicked_state, block, ctx.face))
+        .filter(|_| !place.inside_block);
+    let placed = match (merged, item_block) {
+        (Some(state), _) => Some(crate::placement::Placed { state, extra: None }),
+        (None, Some(block)) => crate::placement::place(block, &ctx),
+        _ => None,
+    };
+    let (target_x, target_y, target_z) = if merged.is_some() {
+        (place.x, place.y, place.z)
+    } else {
+        (target_x, target_y, target_z)
+    };
+    let block_state = placed.map(|placed| placed.state);
     // Torches need a solid block to be attached to.
     let is_torch = block_state.is_some_and(|state| {
         crate::blocks::by_state(state).is_some_and(|block| block.name.ends_with("torch"))
     });
     let supported = !is_torch
-        || (!place.inside_block
-            && crate::blocks::is_solid(world.block_state(place.x, place.y, place.z).await?));
+        || (!place.inside_block && crate::blocks::is_solid(clicked_state));
     let mut current = world.block_state(target_x, target_y, target_z).await?;
+    let extra = match placed.and_then(|placed| placed.extra) {
+        Some(((dx, dy, dz), state)) => {
+            let position = (target_x + dx, target_y + dy, target_z + dz);
+            let free = crate::blocks::is_replaceable(world.block_state(position.0, position.1, position.2).await?)
+                && (-64..320).contains(&position.1);
+            Some((position, state, free))
+        }
+        None => None,
+    };
     let intersects_player =
         block_intersects_player((target_x, target_y, target_z), player.x, player.y, player.z);
+    let replaceable_target = merged.is_some() || crate::blocks::is_replaceable(current);
     let allowed = place.hand == 0
         && !place.world_border_hit
         && reach <= 36.0
@@ -1292,13 +1455,21 @@ async fn handle_block_place(
         && stack.count > 0
         && block_state.is_some()
         && supported
-        && crate::blocks::is_replaceable(current)
+        && replaceable_target
+        && extra.is_none_or(|(_, _, free)| free)
         && !(block_state.is_some_and(crate::blocks::is_solid) && intersects_player);
+    let mut changed = vec![(target_x, target_y, target_z)];
+    let mut extra_state = None;
     if allowed {
         let new_state = block_state.expect("checked placement block");
         world
             .set_block(target_x, target_y, target_z, new_state)
             .await?;
+        if let Some((position, state, _)) = extra {
+            world.set_block(position.0, position.1, position.2, state).await?;
+            changed.push(position);
+            extra_state = Some((position, state));
+        }
         if player.game_mode != 1 {
             player.inventory.selected_slot_mut().shrink(1);
         }
@@ -1316,10 +1487,18 @@ async fn handle_block_place(
             &play::encode_block_change(target_x, target_y, target_z, current),
         )
         .await?;
+    if let Some((position, state)) = extra_state {
+        transport
+            .write_frame(
+                play::SERVER_BLOCK_CHANGE_ID,
+                &play::encode_block_change(position.0, position.1, position.2, state),
+            )
+            .await?;
+    }
     if allowed {
         sync_inventory_slot(transport, player, player.inventory.selected_index()).await?;
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn block_intersects_player(block: (i32, i32, i32), x: f64, y: f64, z: f64) -> bool {
@@ -1789,12 +1968,42 @@ mod tests {
         assert_eq!(reader.read_position().unwrap(), (20, 64, -9));
         assert_eq!(reader.read_varint().unwrap(), 0);
         reader.finish().unwrap();
-        let inventory = read_game_frame(&mut client).await;
-        assert_eq!(inventory.id, play::SERVER_SET_PLAYER_INVENTORY_ID);
+        // The drop is an item entity; once its pickup delay is over the
+        // player (standing next to the block) collects it.
+        // Step into the hole so the item (resting at y=64) is in pickup range.
+        let mut step = PacketWriter::new();
+        step.put_f64(20.5);
+        step.put_f64(64.0);
+        step.put_f64(-8.5);
+        step.put_u8(1);
+        client
+            .write_frame(play::CLIENT_POSITION_ID, &step.into_inner())
+            .await
+            .unwrap();
+        let mut saw_spawn = false;
+        let mut saw_metadata = false;
+        let mut saw_take = false;
+        let mut inventory = None;
+        let mut saw_destroy = false;
+        while inventory.is_none() || !saw_take || !saw_destroy {
+            let frame = read_game_frame(&mut client).await;
+            match frame.id {
+                play::SERVER_SPAWN_ENTITY_ID => saw_spawn = true,
+                play::SERVER_ENTITY_METADATA_ID => saw_metadata = true,
+                crate::entities::SERVER_TAKE_ITEM_ENTITY_ID => saw_take = true,
+                play::SERVER_ENTITY_DESTROY_ID => saw_destroy = true,
+                play::SERVER_SET_PLAYER_INVENTORY_ID => inventory = Some(frame),
+                _ => {} // keep-alive, time updates, ...
+
+            }
+        }
+        let inventory = inventory.unwrap();
+        assert!(saw_spawn && saw_metadata);
         let mut reader = PacketReader::new(&inventory.payload);
         assert_eq!(reader.read_varint().unwrap(), 0);
         assert_eq!(reader.read_varint().unwrap(), 1);
         assert_eq!(reader.read_varint().unwrap(), 28);
+
         assert_eq!(reader.read_varint().unwrap(), 0);
         assert_eq!(reader.read_varint().unwrap(), 0);
         reader.finish().unwrap();
@@ -1831,11 +2040,33 @@ mod tests {
         server.await.unwrap().unwrap();
         let saved = world.load_player(offline_uuid(username)).await.unwrap();
         assert_eq!(saved.x, 20.5);
-        assert_eq!(saved.z, -8.25);
+        assert_eq!(saved.z, -8.5);
         assert_eq!(saved.food, 20);
         assert_eq!(world.block_state(20, 64, -9).await.unwrap(), 0);
         assert_eq!(world.block_state(21, 65, -9).await.unwrap(), 10);
         assert!(saved.inventory.selected_slot().is_empty());
+        std::fs::remove_dir_all(world.root()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn drop_key_removes_from_the_held_slot_and_throws_an_entity() {
+        let world = Arc::new(
+            World::open(crate::config::WorldConfig {
+                path: std::env::temp_dir().join(format!("rustmc-drop-{}", rand::random::<u64>())),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let players = Arc::new(PlayerRegistry::new());
+        let entities = crate::entities::EntityManager::new(players, world.clone());
+        let mut state = world.spawn_state();
+        state.inventory.slots[36] = ItemStack::new(28, 5);
+        drop_held_item(&entities, &mut state, false);
+        assert_eq!(state.inventory.slots[36], ItemStack::new(28, 4));
+        drop_held_item(&entities, &mut state, true);
+        assert!(state.inventory.slots[36].is_empty());
+        drop_held_item(&entities, &mut state, true); // empty hand: nothing
+        assert_eq!(entities.len(), 2);
         std::fs::remove_dir_all(world.root()).unwrap();
     }
 
@@ -2464,12 +2695,16 @@ mod tests {
         let (shutdown, _shutdown_rx) = watch::channel(false);
         let server = tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.unwrap();
+            let players = Arc::new(PlayerRegistry::new());
+            let entities = crate::entities::EntityManager::new(players.clone(), task_world.clone());
+            let _tick = entities.spawn_tick_task();
             handle(
                 stream,
                 config,
                 login,
                 task_world,
-                Arc::new(PlayerRegistry::new()),
+                players,
+                entities,
                 // Hard so starvation can kill, as the starvation test expects.
                 crate::game_state::GameState::in_memory(crate::game_state::LevelState {
                     difficulty: crate::game_state::Difficulty::Hard,

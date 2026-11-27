@@ -5,9 +5,16 @@ mod chat;
 mod commands;
 mod config;
 mod container;
+mod entities;
+mod furnace;
 mod connection;
 mod game_state;
+mod interact;
 mod inventory;
+mod placement;
+mod recipes;
+#[rustfmt::skip]
+mod recipes_data;
 mod players;
 mod server;
 mod survival;

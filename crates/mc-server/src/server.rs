@@ -19,6 +19,7 @@ use crate::{
     commands::{self, CommandContext, CommandSender},
     connection,
     game_state::GameState,
+    entities::EntityManager,
     players::PlayerRegistry,
     world::{World, WorldError},
 };
@@ -40,6 +41,7 @@ pub struct Server {
     login: Arc<LoginService>,
     world: Arc<World>,
     players: Arc<PlayerRegistry>,
+    entities: Arc<EntityManager>,
     game: Arc<GameState>,
     admin: Arc<AdminStore>,
 }
@@ -53,6 +55,7 @@ impl Server {
         let login = Arc::new(LoginService::new(config.login.clone())?);
         let world = Arc::new(World::open(config.world.clone())?);
         let game = GameState::load(&config.world.path, &config.game)?;
+        let players = Arc::new(PlayerRegistry::new());
         let admin = AdminStore::load(
             &root,
             config.admin.whitelist,
@@ -61,8 +64,9 @@ impl Server {
         Ok(Self {
             config: Arc::new(config),
             login,
-            world,
-            players: Arc::new(PlayerRegistry::new()),
+            world: world.clone(),
+            entities: EntityManager::new(players.clone(), world.clone()),
+            players,
             game,
             admin,
         })
@@ -78,6 +82,7 @@ impl Server {
         }
 
         let _game_tick = self.game.spawn_tick_task();
+        let _entity_tick = self.entities.spawn_tick_task();
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (conn_done_tx, mut conn_done_rx) = mpsc::channel::<()>(1);
 
@@ -120,6 +125,7 @@ impl Server {
                             let login = self.login.clone();
                             let world = self.world.clone();
                             let players = self.players.clone();
+                            let entities = self.entities.clone();
                             let game = self.game.clone();
                             let admin = self.admin.clone();
                             let shutdown = shutdown_tx.clone();
@@ -133,6 +139,7 @@ impl Server {
                                     login,
                                     world,
                                     players,
+                                    entities,
                                     game,
                                     admin,
                                     shutdown,

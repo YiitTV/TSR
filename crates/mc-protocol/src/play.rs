@@ -864,6 +864,21 @@ pub const CLIENT_SET_CREATIVE_SLOT_ID: i32 = 0x37;
 /// Menu type registry ids (vanilla registration order).
 pub const MENU_GENERIC_9X3: i32 = 2;
 pub const MENU_CRAFTING: i32 = 12;
+pub const MENU_BLAST_FURNACE: i32 = 10;
+pub const MENU_FURNACE: i32 = 14;
+pub const MENU_SMOKER: i32 = 22;
+/// Set Container Property (`craft_progress_bar` in protocol.json).
+pub const SERVER_SET_CONTAINER_PROPERTY_ID: i32 = 0x13;
+
+/// Set Container Property: window id (varint), property (i16), value (i16).
+/// Furnaces: 0 lit time left, 1 lit duration, 2 cook progress, 3 cook total.
+pub fn encode_container_property(window_id: i32, property: i16, value: i16) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_varint(window_id);
+    writer.put_i16(property);
+    writer.put_i16(value);
+    writer.into_inner()
+}
 
 const MAX_CLICK_CHANGED_SLOTS: usize = 128;
 const MAX_HASHED_COMPONENTS: usize = 256;

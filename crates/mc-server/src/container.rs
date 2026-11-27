@@ -19,7 +19,9 @@ use tracing::{debug, warn};
 
 use crate::{
     connection::ConnectionError,
+    furnace::{self, FurnaceStore},
     inventory::{self, Inventory, ItemStack, armor_slot, craft},
+    recipes::CookKind,
     world::{PlayerState, World},
 };
 
@@ -176,6 +178,9 @@ pub enum Kind {
     Crafting,
     /// Single chest: slots 0-26 chest, 27-53 main, 54-62 hotbar.
     Chest,
+    /// Furnace / blast furnace / smoker: slots 0 input, 1 fuel, 2 output,
+    /// 3-29 main, 30-38 hotbar.
+    Furnace(CookKind),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -199,6 +204,9 @@ pub struct Menu {
     top: Vec<ItemStack>,
     pub chest_pos: Option<BlockPos>,
     drag: Option<Drag>,
+    /// Stacks thrown out of the window (click outside, drop key); the
+    /// connection turns them into item entities after each click.
+    pub dropped: Vec<ItemStack>,
 }
 
 impl Menu {
@@ -211,6 +219,7 @@ impl Menu {
             top: Vec::new(),
             chest_pos: None,
             drag: None,
+            dropped: Vec::new(),
         }
     }
 
@@ -218,6 +227,7 @@ impl Menu {
         match self.kind {
             Kind::Player | Kind::Crafting => inventory::SLOT_COUNT,
             Kind::Chest => CHEST_SIZE + 36,
+            Kind::Furnace(_) => 3 + 36,
         }
     }
 
@@ -233,6 +243,11 @@ impl Menu {
                 0..=26 => Loc::Top(slot),
                 27..=53 => Loc::Inv(slot - 27 + 9),
                 _ => Loc::Inv(slot - 54 + 36),
+            },
+            Kind::Furnace(_) => match slot {
+                0..=2 => Loc::Top(slot),
+                3..=29 => Loc::Inv(slot - 3 + 9),
+                _ => Loc::Inv(slot - 30 + 36),
             },
         }
     }
@@ -259,13 +274,16 @@ impl Menu {
     fn is_output(&self, loc: Loc) -> bool {
         matches!(
             (self.kind, loc),
-            (Kind::Player, Loc::Inv(0)) | (Kind::Crafting, Loc::Top(0))
+            (Kind::Player, Loc::Inv(0)) | (Kind::Crafting, Loc::Top(0)) | (Kind::Furnace(_), Loc::Top(2))
         )
     }
 
     fn may_place(&self, loc: Loc, stack: ItemStack) -> bool {
         if self.is_output(loc) {
             return false;
+        }
+        if let (Kind::Furnace(_), Loc::Top(1)) = (self.kind, loc) {
+            return furnace::is_fuel(stack.item_id);
         }
         if let (Kind::Player, Loc::Inv(index @ 5..=8)) = (self.kind, loc) {
             return armor_slot(stack.item_id) == Some((index - 5) as u8);
@@ -285,7 +303,7 @@ impl Menu {
         match self.kind {
             Kind::Player => Some(((1..5).map(Loc::Inv).collect(), 2)),
             Kind::Crafting => Some(((1..10).map(Loc::Top).collect(), 3)),
-            Kind::Chest => None,
+            Kind::Chest | Kind::Furnace(_) => None,
         }
     }
 
@@ -363,6 +381,9 @@ impl Menu {
             self.cursor.count += output.count;
         } else {
             return;
+        }
+        if matches!(self.kind, Kind::Furnace(_)) {
+            self.set(inv, loc, ItemStack::EMPTY);
         }
         self.consume_grid(inv);
         self.refresh_output(inv);
@@ -445,8 +466,21 @@ impl Menu {
             (Kind::Crafting, _) => (10..37, false),
             (Kind::Chest, 0..=26) => (27..CHEST_SIZE + 36, true),
             (Kind::Chest, _) => (0..CHEST_SIZE, false),
+            (Kind::Furnace(_), 2) => (3..3 + 36, true),
+            (Kind::Furnace(_), 0 | 1) => (3..3 + 36, false),
+            (Kind::Furnace(kind), _) => {
+                if furnace::is_smeltable(kind, stack.item_id) {
+                    (0..1, false)
+                } else if furnace::is_fuel(stack.item_id) {
+                    (1..2, false)
+                } else if slot < 30 {
+                    (30..39, false)
+                } else {
+                    (3..30, false)
+                }
+            }
         };
-        if self.is_output(loc) {
+        if self.is_output(loc) && !matches!(self.kind, Kind::Furnace(_)) {
             let saved_top = self.top.clone();
             let saved_inv = inv.clone();
             self.move_to(inv, &mut stack, range, reverse);
@@ -481,6 +515,9 @@ impl Menu {
         if self.is_output(loc) {
             if b.is_empty() && !a.is_empty() {
                 self.set(inv, hot, a);
+                if matches!(self.kind, Kind::Furnace(_)) {
+                    self.set(inv, loc, ItemStack::EMPTY);
+                }
                 self.consume_grid(inv);
                 self.refresh_output(inv);
             }
@@ -640,11 +677,10 @@ impl Menu {
                     return false;
                 }
                 if outside {
-                    // Dropping deletes the item (no item entities yet).
-                    if button == 0 {
-                        self.cursor = ItemStack::EMPTY;
-                    } else {
-                        self.cursor.shrink(1);
+                    if !self.cursor.is_empty() {
+                        let amount = if button == 0 { self.cursor.count } else { 1 };
+                        self.dropped.push(ItemStack::new(self.cursor.item_id, amount));
+                        self.cursor.shrink(amount);
                     }
                 } else if let Some(loc) = valid_slot {
                     self.click_normal(inv, loc, button == 1);
@@ -693,12 +729,15 @@ impl Menu {
                 }
                 if let Some(loc) = valid_slot {
                     if self.cursor.is_empty() {
-                        if self.is_output(loc) {
+                        if self.is_output(loc) && !matches!(self.kind, Kind::Furnace(_)) {
                             self.consume_grid(inv);
                             self.refresh_output(inv);
                         } else {
-                            // Dropping deletes the item (no item entities yet).
                             let mut stack = self.get(inv, loc);
+                            if !stack.is_empty() {
+                                let amount = if button == 0 { 1 } else { stack.count };
+                                self.dropped.push(ItemStack::new(stack.item_id, amount));
+                            }
                             stack.shrink(if button == 0 { 1 } else { stack.count });
                             self.set(inv, loc, stack);
                         }
@@ -743,6 +782,9 @@ pub struct ClickOutcome {
 pub struct Session {
     pub menu: Menu,
     store: Arc<ChestStore>,
+    furnaces: Arc<FurnaceStore>,
+    /// Last furnace slots/properties sent to the client (live updates).
+    furnace_sent: Option<([ItemStack; 3], [i16; 4])>,
     next_window_id: i32,
     player_state_id: i32,
 }
@@ -763,9 +805,12 @@ fn claim_matches(claim: Option<&HashedStack>, server: ItemStack) -> bool {
 
 impl Session {
     pub fn new(store: Arc<ChestStore>) -> Self {
+        let furnaces = FurnaceStore::shared(store.path.parent().unwrap_or(Path::new(".")));
         Self {
             menu: Menu::player(0),
             store,
+            furnaces,
+            furnace_sent: None,
             next_window_id: 1,
             player_state_id: 0,
         }
@@ -785,12 +830,19 @@ impl Session {
     }
 
     fn sync_chest_from_store(&mut self) {
+        if let (Kind::Furnace(kind), Some(pos)) = (self.menu.kind, self.menu.chest_pos) {
+            self.menu.top = self.furnaces.edit(pos, kind, |f| f.slots.to_vec());
+            return;
+        }
         if let Some(pos) = self.menu.chest_pos {
             self.menu.top = self.store.get(pos).to_vec();
         }
     }
 
     fn save_chest(&self) {
+        if matches!(self.menu.kind, Kind::Furnace(_)) {
+            return;
+        }
         if let Some(pos) = self.menu.chest_pos {
             let mut items = [ItemStack::EMPTY; CHEST_SIZE];
             items.copy_from_slice(&self.menu.top);
@@ -813,9 +865,19 @@ impl Session {
         self.sync_chest_from_store();
         let length = self.menu.len();
         let before: Vec<ItemStack> = (0..length).map(|slot| self.menu.slot(inv, slot)).collect();
-        let valid = self
-            .menu
-            .click(inv, creative, click.slot, click.button, click.mode);
+        let valid = if let (Kind::Furnace(kind), Some(pos)) = (self.menu.kind, self.menu.chest_pos) {
+            // Whole click under the furnace lock so the ticker cannot interleave.
+            let furnaces = self.furnaces.clone();
+            furnaces.edit(pos, kind, |f| {
+                self.menu.top = f.slots.to_vec();
+                let valid = self.menu.click(inv, creative, click.slot, click.button, click.mode);
+                f.slots.copy_from_slice(&self.menu.top);
+                valid
+            })
+        } else {
+            self.menu
+                .click(inv, creative, click.slot, click.button, click.mode)
+        };
         self.save_chest();
         let mut outcome = ClickOutcome::default();
         if !valid {
@@ -900,9 +962,11 @@ impl Session {
         self.next_window_id = self.next_window_id % 100 + 1;
         self.menu.state_id = 0;
         self.menu.chest_pos = chest_pos;
+        self.furnace_sent = None;
         match kind {
             Kind::Chest => self.sync_chest_from_store(),
             Kind::Crafting => self.menu.top = vec![ItemStack::EMPTY; 10],
+            Kind::Furnace(_) => self.sync_chest_from_store(),
             Kind::Player => {}
         }
     }
@@ -932,8 +996,10 @@ impl Session {
         let outcome = self.apply_click(&mut player.inventory, creative, &click);
         if outcome.resync {
             self.send_content(transport, &player.inventory).await?;
+            self.note_furnace_slots();
             return Ok(());
         }
+        self.note_furnace_slots();
         for slot in outcome.slot_updates {
             let state_id = self.bump_state();
             let stack = self.menu.slot(&player.inventory, slot);
@@ -980,7 +1046,13 @@ impl Session {
             debug!("creative item components were dropped");
         }
         if request.slot == -1 {
-            return Ok(()); // dropping from creative deletes
+            if let Some((item_id, count)) = request.item {
+                if item_id > 0 && item_id as u32 <= inventory::MAX_ITEM_ID && count > 0 {
+                    let stack = ItemStack::new(item_id as u32, count.min(64) as u8);
+                    self.menu.dropped.push(ItemStack::new(stack.item_id, stack.count.min(stack.max())));
+                }
+            }
+            return Ok(());
         }
         if !(1..inventory::SLOT_COUNT as i16).contains(&request.slot) {
             return self.send_content(transport, &player.inventory).await;
@@ -1004,7 +1076,61 @@ impl Session {
         Ok(())
     }
 
-    /// Right click on a block: opens the crafting table / chest screen.
+    /// While a furnace window is open: pushes server-side changes (output,
+    /// fuel, progress bars) to the client. Called every 50 ms by the
+    /// connection; sends nothing when nothing changed.
+    pub async fn furnace_sync(&mut self, transport: &mut ServerTransport) -> Result<(), ConnectionError> {
+        let (Kind::Furnace(kind), Some(pos)) = (self.menu.kind, self.menu.chest_pos) else {
+            return Ok(());
+        };
+        let (slots, props) = match self.furnaces.snapshot(pos) {
+            Some(f) => (f.slots, f.properties()),
+            None => ([ItemStack::EMPTY; 3], [0, 0, 0, furnace::default_cook_total(kind) as i16]),
+        };
+        let first = self.furnace_sent.is_none();
+        let (sent_slots, sent_props) = self.furnace_sent.unwrap_or((slots, [i16::MIN; 4]));
+        for index in 0..3 {
+            if !first && slots[index] != sent_slots[index] {
+                self.menu.top[index] = slots[index];
+                let state_id = self.bump_state();
+                transport
+                    .write_frame(
+                        play::SERVER_SET_CONTAINER_SLOT_ID,
+                        &play::encode_container_slot(
+                            self.menu.window_id,
+                            state_id,
+                            index as i16,
+                            (slots[index].item_id, slots[index].count),
+                        ),
+                    )
+                    .await?;
+            }
+        }
+        for (index, value) in props.into_iter().enumerate() {
+            if value != sent_props[index] {
+                transport
+                    .write_frame(
+                        play::SERVER_SET_CONTAINER_PROPERTY_ID,
+                        &play::encode_container_property(self.menu.window_id, index as i16, value),
+                    )
+                    .await?;
+            }
+        }
+        self.furnace_sent = Some((slots, props));
+        Ok(())
+    }
+
+    /// After a click the client knows the window top slots as the menu holds
+    /// them; later server-side changes are diffed against that.
+    fn note_furnace_slots(&mut self) {
+        if let (Kind::Furnace(_), Some((sent, _))) = (self.menu.kind, self.furnace_sent.as_mut()) {
+            for index in 0..3 {
+                sent[index] = self.menu.top[index];
+            }
+        }
+    }
+
+    /// Right click on a block: opens the crafting table / chest / furnace screen.
     /// Returns true when the click was consumed.
     pub async fn try_open_block(
         &mut self,
@@ -1024,7 +1150,14 @@ impl Session {
             return Ok(false);
         }
         let state = world.block_state(place.x, place.y, place.z).await?;
-        let (kind, menu_type, title) = if is_crafting_table(state) {
+        let furnace_kind = furnace::kind_of_state(state);
+        let (kind, menu_type, title) = if let Some(cook) = furnace_kind {
+            match cook {
+                CookKind::Blasting => (Kind::Furnace(cook), play::MENU_BLAST_FURNACE, "Blast Furnace"),
+                CookKind::Smoking => (Kind::Furnace(cook), play::MENU_SMOKER, "Smoker"),
+                _ => (Kind::Furnace(cook), play::MENU_FURNACE, "Furnace"),
+            }
+        } else if is_crafting_table(state) {
             (Kind::Crafting, play::MENU_CRAFTING, "Crafting")
         } else if is_chest(state) {
             (Kind::Chest, play::MENU_GENERIC_9X3, "Chest")
@@ -1032,7 +1165,11 @@ impl Session {
             return Ok(false);
         };
         let pos = (place.x, place.y, place.z);
-        self.open(&mut player.inventory, kind, (kind == Kind::Chest).then_some(pos));
+        self.open(
+            &mut player.inventory,
+            kind,
+            (kind == Kind::Chest || furnace_kind.is_some()).then_some(pos),
+        );
         transport
             .write_frame(
                 play::SERVER_ACKNOWLEDGE_DIGGING_ID,
@@ -1046,6 +1183,7 @@ impl Session {
             )
             .await?;
         self.send_content(transport, &player.inventory).await?;
+        self.furnace_sync(transport).await?;
         Ok(true)
     }
 }
@@ -1410,5 +1548,96 @@ mod tests {
         assert!(is_crafting_table(5109));
         assert!(is_chest(3786) && is_chest(3809));
         assert!(!is_chest(3810) && !is_crafting_table(1));
+    }
+
+    fn furnace_menu(kind: CookKind) -> Menu {
+        let mut menu = Menu::player(0);
+        menu.kind = Kind::Furnace(kind);
+        menu.window_id = 1;
+        menu.top = vec![ItemStack::EMPTY; 3];
+        menu
+    }
+
+    #[test]
+    fn furnace_shift_click_routing() {
+        let mut menu = furnace_menu(CookKind::Smelting);
+        // window slots: 3.. = main (inv 9..), 30.. = hotbar (inv 36..)
+        let sword = inventory::items::STONE_SWORD;
+        let mut inv = inv_with(&[(9, 903, 5), (10, 896, 8), (11, sword, 1), (36, 1110, 2)]);
+        assert!(menu.click(&mut inv, false, 3, 0, 1)); // raw iron -> input
+        assert_eq!(menu.top[0], ItemStack::new(903, 5));
+        assert!(menu.click(&mut inv, false, 4, 0, 1)); // coal -> fuel
+        assert_eq!(menu.top[1], ItemStack::new(896, 8));
+        assert!(menu.click(&mut inv, false, 5, 0, 1)); // stone (neither) main -> hotbar
+        assert_eq!(inv.slots[37], ItemStack::new(sword, 1));
+        // beef is smeltable but the input is occupied by another item: stays put
+        menu.click(&mut inv, false, 30, 0, 1);
+        assert_eq!(menu.top[0], ItemStack::new(903, 5));
+        assert_eq!(inv.slots[36], ItemStack::new(1110, 2));
+        // fuel slot refuses non-fuel; output slot refuses placing.
+        let mut inv = inv_with(&[(9, 1, 3)]);
+        let mut menu = furnace_menu(CookKind::Smelting);
+        menu.cursor = ItemStack::new(1, 3);
+        menu.click(&mut inv, false, 1, 0, 0);
+        assert!(menu.top[1].is_empty());
+        menu.click(&mut inv, false, 2, 0, 0);
+        assert!(menu.top[2].is_empty());
+        assert_eq!(menu.cursor, ItemStack::new(1, 3));
+    }
+
+    #[test]
+    fn furnace_output_is_take_only_and_shift_clickable() {
+        let mut menu = furnace_menu(CookKind::Smelting);
+        menu.top[2] = ItemStack::new(904, 3);
+        let mut inv = Inventory::default();
+        menu.click(&mut inv, false, 2, 0, 0);
+        assert_eq!(menu.cursor, ItemStack::new(904, 3));
+        assert!(menu.top[2].is_empty());
+        menu.cursor = ItemStack::EMPTY;
+        menu.top[2] = ItemStack::new(904, 3);
+        menu.click(&mut inv, false, 2, 0, 1);
+        assert!(menu.top[2].is_empty());
+        assert_eq!(inv.slots[inventory::HOTBAR.end - 1], ItemStack::new(904, 3));
+        // number key must not duplicate
+        menu.top[2] = ItemStack::new(904, 2);
+        menu.click(&mut inv, false, 2, 0, 2);
+        assert!(menu.top[2].is_empty());
+        assert_eq!(inv.slots[inventory::HOTBAR.start], ItemStack::new(904, 2));
+    }
+
+    #[test]
+    fn furnace_window_end_to_end_through_session() {
+        let dir = std::env::temp_dir().join(format!("rustmc-furnace-win-{}", rand::random::<u64>()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut session = Session::new(Arc::new(ChestStore::open(&dir)));
+        let mut inv = inv_with(&[(9, 903, 1), (10, 896, 1)]);
+        session.open(&mut inv, Kind::Furnace(CookKind::Blasting), Some((5, 60, 5)));
+        let window = session.menu.window_id;
+        let click = |session: &mut Session, inv: &mut Inventory, slot: i16| {
+            let state_id = session.menu.state_id;
+            let click = ContainerClick {
+                window_id: window,
+                state_id,
+                slot,
+                button: 0,
+                mode: 1,
+                changed: Vec::new(),
+                cursor: None,
+            };
+            session.apply_click(inv, false, &click)
+        };
+        click(&mut session, &mut inv, 3);
+        click(&mut session, &mut inv, 4);
+        let f = session.furnaces.snapshot((5, 60, 5)).unwrap();
+        assert_eq!(f.slots[0], ItemStack::new(903, 1));
+        assert_eq!(f.slots[1], ItemStack::new(896, 1));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn container_property_packet_layout() {
+        assert_eq!(play::encode_container_property(3, 2, 150), vec![3, 0, 2, 0, 150]);
+        assert_eq!(play::encode_container_property(1, 0, -1), vec![1, 0, 0, 0xff, 0xff]);
+        assert_eq!(play::SERVER_SET_CONTAINER_PROPERTY_ID, 0x13);
     }
 }

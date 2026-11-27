@@ -45,6 +45,8 @@ pub struct BlockDef {
     pub min_level: u8,
     pub drop_item: u32,
     pub drop_count: u8,
+    /// Upper bound of the drop count (ore count ranges); equal to `drop_count` for fixed drops.
+    pub drop_count_max: u8,
     pub solid: bool,
     /// Lets sight / light through (glass, leaves, plants, water).
     pub transparent: bool,
@@ -53,6 +55,14 @@ pub struct BlockDef {
     /// Can be placed over without breaking it first.
     pub replaceable: bool,
     pub placement: Placement,
+    /// Block state properties in vanilla order (first = most significant).
+    pub props: &'static [Prop],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Prop {
+    pub name: &'static str,
+    pub values: &'static [&'static str],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -63,70 +73,7 @@ pub struct ToolItem {
     pub level: u8,
 }
 
-pub static BLOCKS: &[BlockDef] = &[
-    BlockDef { name: "air", min_state: 0, default_state: 0, max_state: 0, item: 0, hardness: -1.0, tool: Tool::None, requires_tool: false, min_level: 0, drop_item: 0, drop_count: 1, solid: false, transparent: true, filter_light: 0, replaceable: true, placement: Placement::Never },
-    BlockDef { name: "stone", min_state: 1, default_state: 1, max_state: 1, item: 1, hardness: 1.5, tool: Tool::Pickaxe, requires_tool: true, min_level: 0, drop_item: 35, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "granite", min_state: 2, default_state: 2, max_state: 2, item: 2, hardness: 1.5, tool: Tool::Pickaxe, requires_tool: true, min_level: 0, drop_item: 2, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "diorite", min_state: 4, default_state: 4, max_state: 4, item: 4, hardness: 1.5, tool: Tool::Pickaxe, requires_tool: true, min_level: 0, drop_item: 4, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "andesite", min_state: 6, default_state: 6, max_state: 6, item: 6, hardness: 1.5, tool: Tool::Pickaxe, requires_tool: true, min_level: 0, drop_item: 6, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "deepslate", min_state: 27721, default_state: 27722, max_state: 27723, item: 8, hardness: 3.0, tool: Tool::Pickaxe, requires_tool: true, min_level: 0, drop_item: 9, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Axis },
-    BlockDef { name: "cobbled_deepslate", min_state: 27724, default_state: 27724, max_state: 27724, item: 9, hardness: 3.5, tool: Tool::Pickaxe, requires_tool: true, min_level: 0, drop_item: 9, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "grass_block", min_state: 8, default_state: 9, max_state: 9, item: 27, hardness: 0.6, tool: Tool::Shovel, requires_tool: false, min_level: 0, drop_item: 28, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "dirt", min_state: 10, default_state: 10, max_state: 10, item: 28, hardness: 0.5, tool: Tool::Shovel, requires_tool: false, min_level: 0, drop_item: 28, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "coarse_dirt", min_state: 11, default_state: 11, max_state: 11, item: 29, hardness: 0.5, tool: Tool::Shovel, requires_tool: false, min_level: 0, drop_item: 29, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "cobblestone", min_state: 14, default_state: 14, max_state: 14, item: 35, hardness: 2.0, tool: Tool::Pickaxe, requires_tool: true, min_level: 0, drop_item: 35, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "oak_planks", min_state: 15, default_state: 15, max_state: 15, item: 36, hardness: 2.0, tool: Tool::Axe, requires_tool: false, min_level: 0, drop_item: 36, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "birch_planks", min_state: 17, default_state: 17, max_state: 17, item: 38, hardness: 2.0, tool: Tool::Axe, requires_tool: false, min_level: 0, drop_item: 38, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "spruce_planks", min_state: 16, default_state: 16, max_state: 16, item: 37, hardness: 2.0, tool: Tool::Axe, requires_tool: false, min_level: 0, drop_item: 37, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "oak_log", min_state: 136, default_state: 137, max_state: 138, item: 134, hardness: 2.0, tool: Tool::Axe, requires_tool: false, min_level: 0, drop_item: 134, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Axis },
-    BlockDef { name: "birch_log", min_state: 142, default_state: 143, max_state: 144, item: 136, hardness: 2.0, tool: Tool::Axe, requires_tool: false, min_level: 0, drop_item: 136, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Axis },
-    BlockDef { name: "spruce_log", min_state: 139, default_state: 140, max_state: 141, item: 135, hardness: 2.0, tool: Tool::Axe, requires_tool: false, min_level: 0, drop_item: 135, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Axis },
-    BlockDef { name: "oak_leaves", min_state: 252, default_state: 279, max_state: 279, item: 182, hardness: 0.2, tool: Tool::Hoe, requires_tool: false, min_level: 0, drop_item: 0, drop_count: 1, solid: true, transparent: true, filter_light: 1, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "birch_leaves", min_state: 308, default_state: 335, max_state: 335, item: 184, hardness: 0.2, tool: Tool::Hoe, requires_tool: false, min_level: 0, drop_item: 0, drop_count: 1, solid: true, transparent: true, filter_light: 1, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "spruce_leaves", min_state: 280, default_state: 307, max_state: 307, item: 183, hardness: 0.2, tool: Tool::Hoe, requires_tool: false, min_level: 0, drop_item: 0, drop_count: 1, solid: true, transparent: true, filter_light: 1, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "sand", min_state: 118, default_state: 118, max_state: 118, item: 59, hardness: 0.5, tool: Tool::Shovel, requires_tool: false, min_level: 0, drop_item: 59, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "gravel", min_state: 124, default_state: 124, max_state: 124, item: 63, hardness: 0.6, tool: Tool::Shovel, requires_tool: false, min_level: 0, drop_item: 63, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "sandstone", min_state: 578, default_state: 578, max_state: 578, item: 198, hardness: 0.8, tool: Tool::Pickaxe, requires_tool: true, min_level: 0, drop_item: 198, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "water", min_state: 86, default_state: 86, max_state: 101, item: 0, hardness: -1.0, tool: Tool::None, requires_tool: false, min_level: 0, drop_item: 0, drop_count: 1, solid: false, transparent: true, filter_light: 1, replaceable: true, placement: Placement::Never },
-    BlockDef { name: "lava", min_state: 102, default_state: 102, max_state: 117, item: 0, hardness: -1.0, tool: Tool::None, requires_tool: false, min_level: 0, drop_item: 0, drop_count: 1, solid: false, transparent: true, filter_light: 1, replaceable: true, placement: Placement::Never },
-    BlockDef { name: "bedrock", min_state: 85, default_state: 85, max_state: 85, item: 58, hardness: -1.0, tool: Tool::None, requires_tool: false, min_level: 0, drop_item: 0, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "coal_ore", min_state: 133, default_state: 133, max_state: 133, item: 64, hardness: 3.0, tool: Tool::Pickaxe, requires_tool: true, min_level: 0, drop_item: 896, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "iron_ore", min_state: 131, default_state: 131, max_state: 131, item: 66, hardness: 3.0, tool: Tool::Pickaxe, requires_tool: true, min_level: 1, drop_item: 903, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "copper_ore", min_state: 25111, default_state: 25111, max_state: 25111, item: 68, hardness: 3.0, tool: Tool::Pickaxe, requires_tool: true, min_level: 1, drop_item: 905, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "gold_ore", min_state: 129, default_state: 129, max_state: 129, item: 70, hardness: 3.0, tool: Tool::Pickaxe, requires_tool: true, min_level: 2, drop_item: 907, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "redstone_ore", min_state: 6680, default_state: 6681, max_state: 6681, item: 72, hardness: 3.0, tool: Tool::Pickaxe, requires_tool: true, min_level: 2, drop_item: 717, drop_count: 4, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "diamond_ore", min_state: 5106, default_state: 5106, max_state: 5106, item: 78, hardness: 3.0, tool: Tool::Pickaxe, requires_tool: true, min_level: 2, drop_item: 898, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "lapis_ore", min_state: 563, default_state: 563, max_state: 563, item: 76, hardness: 3.0, tool: Tool::Pickaxe, requires_tool: true, min_level: 1, drop_item: 900, drop_count: 6, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "deepslate_coal_ore", min_state: 134, default_state: 134, max_state: 134, item: 65, hardness: 4.5, tool: Tool::Pickaxe, requires_tool: true, min_level: 0, drop_item: 896, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "deepslate_iron_ore", min_state: 132, default_state: 132, max_state: 132, item: 67, hardness: 4.5, tool: Tool::Pickaxe, requires_tool: true, min_level: 1, drop_item: 903, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "deepslate_copper_ore", min_state: 25112, default_state: 25112, max_state: 25112, item: 69, hardness: 4.5, tool: Tool::Pickaxe, requires_tool: true, min_level: 1, drop_item: 905, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "deepslate_gold_ore", min_state: 130, default_state: 130, max_state: 130, item: 71, hardness: 4.5, tool: Tool::Pickaxe, requires_tool: true, min_level: 2, drop_item: 907, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "deepslate_redstone_ore", min_state: 6682, default_state: 6683, max_state: 6683, item: 73, hardness: 4.5, tool: Tool::Pickaxe, requires_tool: true, min_level: 2, drop_item: 717, drop_count: 4, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "deepslate_diamond_ore", min_state: 5107, default_state: 5107, max_state: 5107, item: 79, hardness: 4.5, tool: Tool::Pickaxe, requires_tool: true, min_level: 2, drop_item: 898, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "deepslate_lapis_ore", min_state: 564, default_state: 564, max_state: 564, item: 77, hardness: 4.5, tool: Tool::Pickaxe, requires_tool: true, min_level: 1, drop_item: 900, drop_count: 6, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "glass", min_state: 562, default_state: 562, max_state: 562, item: 195, hardness: 0.3, tool: Tool::None, requires_tool: false, min_level: 0, drop_item: 0, drop_count: 1, solid: true, transparent: true, filter_light: 0, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "bricks", min_state: 2139, default_state: 2139, max_state: 2139, item: 304, hardness: 2.0, tool: Tool::Pickaxe, requires_tool: true, min_level: 0, drop_item: 304, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "stone_bricks", min_state: 7553, default_state: 7553, max_state: 7553, item: 375, hardness: 1.5, tool: Tool::Pickaxe, requires_tool: true, min_level: 0, drop_item: 375, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "crafting_table", min_state: 5109, default_state: 5109, max_state: 5109, item: 332, hardness: 2.5, tool: Tool::Axe, requires_tool: false, min_level: 0, drop_item: 332, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "furnace", min_state: 5126, default_state: 5127, max_state: 5133, item: 334, hardness: 3.5, tool: Tool::Pickaxe, requires_tool: true, min_level: 0, drop_item: 334, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "chest", min_state: 3786, default_state: 3787, max_state: 3809, item: 331, hardness: 2.5, tool: Tool::Axe, requires_tool: false, min_level: 0, drop_item: 331, drop_count: 1, solid: true, transparent: false, filter_light: 0, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "torch", min_state: 3169, default_state: 3169, max_state: 3169, item: 322, hardness: 0.0, tool: Tool::None, requires_tool: false, min_level: 0, drop_item: 322, drop_count: 1, solid: false, transparent: true, filter_light: 0, replaceable: false, placement: Placement::Torch },
-    BlockDef { name: "wall_torch", min_state: 3170, default_state: 3170, max_state: 3173, item: 0, hardness: 0.0, tool: Tool::None, requires_tool: false, min_level: 0, drop_item: 322, drop_count: 1, solid: false, transparent: true, filter_light: 0, replaceable: false, placement: Placement::Never },
-    BlockDef { name: "short_grass", min_state: 2048, default_state: 2048, max_state: 2048, item: 202, hardness: 0.0, tool: Tool::None, requires_tool: false, min_level: 0, drop_item: 0, drop_count: 1, solid: false, transparent: true, filter_light: 0, replaceable: true, placement: Placement::Normal },
-    BlockDef { name: "dandelion", min_state: 2121, default_state: 2121, max_state: 2121, item: 229, hardness: 0.0, tool: Tool::None, requires_tool: false, min_level: 0, drop_item: 229, drop_count: 1, solid: false, transparent: true, filter_light: 0, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "poppy", min_state: 2123, default_state: 2123, max_state: 2123, item: 232, hardness: 0.0, tool: Tool::None, requires_tool: false, min_level: 0, drop_item: 232, drop_count: 1, solid: false, transparent: true, filter_light: 0, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "snow", min_state: 6718, default_state: 6718, max_state: 6725, item: 337, hardness: 0.1, tool: Tool::Shovel, requires_tool: true, min_level: 0, drop_item: 0, drop_count: 1, solid: false, transparent: false, filter_light: 0, replaceable: true, placement: Placement::Normal },
-    BlockDef { name: "snow_block", min_state: 6727, default_state: 6727, max_state: 6727, item: 339, hardness: 0.2, tool: Tool::Shovel, requires_tool: true, min_level: 0, drop_item: 1016, drop_count: 4, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "ice", min_state: 6726, default_state: 6726, max_state: 6726, item: 338, hardness: 0.5, tool: Tool::Pickaxe, requires_tool: false, min_level: 0, drop_item: 0, drop_count: 1, solid: true, transparent: true, filter_light: 1, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "clay", min_state: 6745, default_state: 6745, max_state: 6745, item: 342, hardness: 0.6, tool: Tool::Shovel, requires_tool: false, min_level: 0, drop_item: 1026, drop_count: 4, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "obsidian", min_state: 3168, default_state: 3168, max_state: 3168, item: 321, hardness: 50.0, tool: Tool::Pickaxe, requires_tool: true, min_level: 3, drop_item: 321, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "white_wool", min_state: 2093, default_state: 2093, max_state: 2093, item: 213, hardness: 0.8, tool: Tool::None, requires_tool: false, min_level: 0, drop_item: 213, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "red_wool", min_state: 2107, default_state: 2107, max_state: 2107, item: 227, hardness: 0.8, tool: Tool::None, requires_tool: false, min_level: 0, drop_item: 227, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "blue_wool", min_state: 2104, default_state: 2104, max_state: 2104, item: 224, hardness: 0.8, tool: Tool::None, requires_tool: false, min_level: 0, drop_item: 224, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "green_wool", min_state: 2106, default_state: 2106, max_state: 2106, item: 226, hardness: 0.8, tool: Tool::None, requires_tool: false, min_level: 0, drop_item: 226, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "yellow_wool", min_state: 2097, default_state: 2097, max_state: 2097, item: 217, hardness: 0.8, tool: Tool::None, requires_tool: false, min_level: 0, drop_item: 217, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-    BlockDef { name: "black_wool", min_state: 2108, default_state: 2108, max_state: 2108, item: 228, hardness: 0.8, tool: Tool::None, requires_tool: false, min_level: 0, drop_item: 228, drop_count: 1, solid: true, transparent: false, filter_light: 15, replaceable: false, placement: Placement::Normal },
-];
+include!("blocks_gen.rs");
 
 pub static TOOLS: &[ToolItem] = &[
     ToolItem { item: 912, kind: Tool::Shovel, speed: 2.0, level: 0 },
@@ -222,16 +169,16 @@ pub const GREEN_WOOL: u32 = 2106;
 pub const YELLOW_WOOL: u32 = 2097;
 pub const BLACK_WOOL: u32 = 2108;
 
-const NO_BLOCK: u8 = u8::MAX;
+const NO_BLOCK: u16 = u16::MAX;
 
-fn lookup() -> &'static [u8] {
-    static LOOKUP: OnceLock<Vec<u8>> = OnceLock::new();
+fn lookup() -> &'static [u16] {
+    static LOOKUP: OnceLock<Vec<u16>> = OnceLock::new();
     LOOKUP.get_or_init(|| {
         let max = BLOCKS.iter().map(|b| b.max_state).max().unwrap_or(0) as usize;
         let mut table = vec![NO_BLOCK; max + 1];
         for (index, block) in BLOCKS.iter().enumerate() {
             for state in block.min_state..=block.max_state {
-                table[state as usize] = index as u8;
+                table[state as usize] = index as u16;
             }
         }
         table
@@ -337,13 +284,111 @@ pub fn can_harvest(block: &BlockDef, held_item: u32) -> bool {
 
 /// `(item_id, count)` dropped when breaking `block` with `held_item`.
 pub fn drop_for(block: &BlockDef, held_item: u32) -> Option<(u32, u8)> {
-    (block.drop_item != 0 && can_harvest(block, held_item))
-        .then_some((block.drop_item, block.drop_count))
+    if block.drop_item == 0 || !can_harvest(block, held_item) {
+        return None;
+    }
+    let count = if block.drop_count_max > block.drop_count {
+        let span = u32::from(block.drop_count_max - block.drop_count) + 1;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        block.drop_count + ((nanos / 1000) % span) as u8
+    } else {
+        block.drop_count
+    };
+    Some((block.drop_item, count))
+}
+
+impl BlockDef {
+    /// Index of a property, if the block has it.
+    pub fn prop_index(&self, name: &str) -> Option<usize> {
+        self.props.iter().position(|p| p.name == name)
+    }
+
+    /// Offset within the block's state range for `(property, value index)` pairs;
+    /// properties not listed keep their default value.
+    pub fn state_with(&self, values: &[(&str, &str)]) -> u32 {
+        let mut offsets: Vec<u32> = self.default_values();
+        for (name, value) in values {
+            if let Some(i) = self.prop_index(name) {
+                if let Some(v) = self.props[i].values.iter().position(|x| x == value) {
+                    offsets[i] = v as u32;
+                }
+            }
+        }
+        self.min_state + self.encode(&offsets)
+    }
+
+    fn encode(&self, offsets: &[u32]) -> u32 {
+        let mut id = 0;
+        for (prop, off) in self.props.iter().zip(offsets) {
+            id = id * prop.values.len() as u32 + off;
+        }
+        id
+    }
+
+    fn decode(&self, state: u32) -> Vec<u32> {
+        let mut rest = state - self.min_state;
+        let mut out = vec![0; self.props.len()];
+        for (i, prop) in self.props.iter().enumerate().rev() {
+            let n = prop.values.len() as u32;
+            out[i] = rest % n;
+            rest /= n;
+        }
+        out
+    }
+
+    fn default_values(&self) -> Vec<u32> {
+        self.decode(self.default_state)
+    }
+
+    /// Value of a property in `state` (which must belong to this block).
+    pub fn prop_value(&self, state: u32, name: &str) -> Option<&'static str> {
+        let i = self.prop_index(name)?;
+        Some(self.props[i].values[self.decode(state)[i] as usize])
+    }
+
+    /// `state` with one property changed.
+    pub fn with_prop(&self, state: u32, name: &str, value: &str) -> u32 {
+        let Some(i) = self.prop_index(name) else { return state };
+        let Some(v) = self.props[i].values.iter().position(|x| *x == value) else { return state };
+        let mut offsets = self.decode(state);
+        offsets[i] = v as u32;
+        self.min_state + self.encode(&offsets)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_table_and_properties() {
+        assert!(BLOCKS.len() > 1000);
+        let door = by_name("oak_door").unwrap();
+        assert_eq!(door.prop_value(door.default_state, "half"), Some("lower"));
+        let open = door.with_prop(door.default_state, "open", "true");
+        assert_eq!(door.prop_value(open, "open"), Some("true"));
+        assert_eq!(door.with_prop(open, "open", "false"), door.default_state);
+        let stairs = by_name("oak_stairs").unwrap();
+        let s = stairs.state_with(&[("facing", "east"), ("half", "top")]);
+        assert_eq!(stairs.prop_value(s, "facing"), Some("east"));
+        assert_eq!(stairs.prop_value(s, "half"), Some("top"));
+        assert_eq!(stairs.prop_value(s, "shape"), Some("straight"));
+    }
+
+    #[test]
+    fn loot_tables_resolve() {
+        assert_eq!(drop_for(by_name("stone").unwrap(), 913), Some((35, 1)));
+        assert_eq!(drop_for(by_name("cobblestone").unwrap(), 913), Some((35, 1)));
+        let diamond_item = by_name("diamond_ore").unwrap().drop_item;
+        assert_ne!(diamond_item, by_name("diamond_ore").unwrap().item);
+        assert_eq!(drop_for(by_name("diamond_ore").unwrap(), 933).map(|d| d.0), Some(diamond_item));
+        assert_eq!(drop_for(by_name("grass_block").unwrap(), 0), Some((28, 1)));
+        assert_eq!(drop_for(by_name("iron_ore").unwrap(), 0), None);
+        let lapis = by_name("lapis_ore").unwrap();
+        assert_eq!((lapis.drop_count, lapis.drop_count_max), (4, 9));
+    }
 
     #[test]
     fn registry_is_consistent() {
@@ -368,7 +413,8 @@ mod tests {
         assert_eq!(by_state(100).unwrap().name, "water");
         assert_eq!(by_state(27723).unwrap().name, "deepslate");
         assert!(by_state(2).is_some_and(|b| b.name == "granite"));
-        assert!(by_state(3).is_none());
+        assert_eq!(by_state(3).unwrap().name, "polished_granite");
+        assert!(by_state(1_000_000).is_none());
         assert_eq!(by_item(28).unwrap().name, "dirt");
         assert_eq!(by_item(35).unwrap().name, "cobblestone");
         assert_eq!(by_item(134).unwrap().name, "oak_log");
