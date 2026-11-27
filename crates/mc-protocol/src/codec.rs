@@ -271,6 +271,20 @@ impl PacketWriter {
         }
     }
 
+    pub fn put_varlong(&mut self, mut value: u64) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            self.bytes.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
     pub fn put_string(&mut self, value: &str, max_chars: usize) -> Result<(), CodecError> {
         let char_count = value.chars().count();
         if char_count > max_chars || value.len() > max_chars.saturating_mul(4) {

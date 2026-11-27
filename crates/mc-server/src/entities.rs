@@ -52,6 +52,8 @@ pub const SERVER_ENTITY_VELOCITY_ID: i32 = 0x63;
 pub const SERVER_TAKE_ITEM_ENTITY_ID: i32 = 0x7a;
 /// Registry id of `minecraft:item` in 1.21.11 (entities.json).
 pub const ITEM_ENTITY_TYPE: i32 = 71;
+/// Registry id of `minecraft:falling_block` in 1.21.11 (entities.json).
+pub const FALLING_BLOCK_ENTITY_TYPE: i32 = 51;
 /// Metadata index of the item stack of an item entity.
 const ITEM_METADATA_INDEX: u8 = 8;
 /// Metadata serializer id for an item stack.
@@ -65,6 +67,9 @@ pub const VIEW_RANGE: f64 = 64.0;
 pub const DEFAULT_ITEM_HEALTH: f32 = 5.0;
 const HALF_WIDTH: f64 = 0.125;
 const HEIGHT: f64 = 0.25;
+const FALLING_BLOCK_HALF_WIDTH: f64 = 0.49;
+const FALLING_BLOCK_HEIGHT: f64 = 0.98;
+const FALLING_BLOCK_MAX_AGE: u32 = 600;
 const SYNC_INTERVAL: u64 = 60;
 const VOID_Y: f64 = -128.0;
 
@@ -78,6 +83,12 @@ pub enum EntityKind {
         age: u32,
     },
     Mob(MobState),
+    FallingBlock {
+        /// Vanilla block state id carried in Spawn Entity `objectData`.
+        block_state: u32,
+        /// Ticks lived; drops as an item after [`FALLING_BLOCK_MAX_AGE`].
+        age: u32,
+    },
 }
 
 impl EntityKind {
@@ -85,6 +96,14 @@ impl EntityKind {
         match self {
             EntityKind::Item { .. } => ITEM_ENTITY_TYPE,
             EntityKind::Mob(mob) => mob.kind.type_id(),
+            EntityKind::FallingBlock { .. } => FALLING_BLOCK_ENTITY_TYPE,
+        }
+    }
+
+    pub fn object_data(&self) -> i32 {
+        match self {
+            EntityKind::FallingBlock { block_state, .. } => *block_state as i32,
+            _ => 0,
         }
     }
 
@@ -92,6 +111,7 @@ impl EntityKind {
         match self {
             EntityKind::Item { .. } => HALF_WIDTH,
             EntityKind::Mob(mob) => mob.kind.half_width(),
+            EntityKind::FallingBlock { .. } => FALLING_BLOCK_HALF_WIDTH,
         }
     }
 
@@ -99,6 +119,7 @@ impl EntityKind {
         match self {
             EntityKind::Item { .. } => HEIGHT,
             EntityKind::Mob(mob) => mob.kind.height(),
+            EntityKind::FallingBlock { .. } => FALLING_BLOCK_HEIGHT,
         }
     }
 
@@ -106,6 +127,7 @@ impl EntityKind {
         match self {
             EntityKind::Item { .. } => DEFAULT_ITEM_HEALTH,
             EntityKind::Mob(mob) => mob.kind.max_health(),
+            EntityKind::FallingBlock { .. } => 1.0,
         }
     }
 }
@@ -210,8 +232,9 @@ fn put_slot(writer: &mut PacketWriter, stack: ItemStack) {
     }
 }
 
-/// Spawn Entity (0x01) with explicit yaw/pitch/head_yaw.
-pub fn encode_spawn_entity_rotated(
+/// Spawn Entity (0x01) with explicit yaw/pitch/head_yaw and `objectData`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_spawn_entity_with_data(
     id: i32,
     uuid: Uuid,
     type_id: i32,
@@ -219,6 +242,7 @@ pub fn encode_spawn_entity_rotated(
     vel: [f64; 3],
     yaw: f32,
     pitch: f32,
+    object_data: i32,
 ) -> Vec<u8> {
     let mut writer = PacketWriter::new();
     writer.put_varint(id);
@@ -231,8 +255,21 @@ pub fn encode_spawn_entity_rotated(
     writer.put_i8(play::angle_byte(pitch)); // pitch
     writer.put_i8(play::angle_byte(yaw)); // yaw
     writer.put_i8(play::angle_byte(yaw)); // head yaw
-    writer.put_varint(0); // object data
+    writer.put_varint(object_data); // object data
     writer.into_inner()
+}
+
+/// Spawn Entity (0x01) with explicit yaw/pitch/head_yaw.
+pub fn encode_spawn_entity_rotated(
+    id: i32,
+    uuid: Uuid,
+    type_id: i32,
+    pos: [f64; 3],
+    vel: [f64; 3],
+    yaw: f32,
+    pitch: f32,
+) -> Vec<u8> {
+    encode_spawn_entity_with_data(id, uuid, type_id, pos, vel, yaw, pitch, 0)
 }
 
 /// Spawn Entity (0x01).
@@ -572,6 +609,15 @@ impl EntityManager {
         self.spawn(EntityKind::Mob(MobState::new(kind, persistent)), pos, [0.0; 3])
     }
 
+    /// Spawns a falling block entity centered on `(x, y, z)`.
+    pub fn spawn_falling_block(&self, x: i32, y: i32, z: i32, block_state: u32) -> i32 {
+        self.spawn(
+            EntityKind::FallingBlock { block_state, age: 0 },
+            [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5],
+            [0.0; 3],
+        )
+    }
+
     pub fn is_dying(&self, id: i32) -> bool {
         self.lock()
             .entities
@@ -711,6 +757,7 @@ impl EntityManager {
                     }
                     result
                 }
+                EntityKind::FallingBlock { .. } => return false,
             }
         };
         if let Some((pos, drops)) = loot_spawn {
@@ -830,6 +877,7 @@ impl EntityManager {
 
         let mut melee_hits: Vec<mobs::MeleeHit> = Vec::new();
         let mut explosions: Vec<(i32, [f64; 3])> = Vec::new();
+        let mut landed_blocks: Vec<([f64; 3], u32, bool)> = Vec::new();
         let mut passive_count = 0_usize;
         let mut hostile_count = 0_usize;
         let now: u64;
@@ -941,6 +989,31 @@ impl EntityManager {
                             h,
                             &solid,
                         );
+                    }
+                    EntityKind::FallingBlock { block_state, age } => {
+                        *age += 1;
+                        entity.vel[1] -= GRAVITY;
+                        let blocked = move_axis_box(
+                            &mut entity.pos,
+                            1,
+                            entity.vel[1],
+                            FALLING_BLOCK_HALF_WIDTH,
+                            FALLING_BLOCK_HEIGHT,
+                            &solid,
+                        );
+                        let landed = blocked && entity.vel[1] < 0.0;
+                        if landed {
+                            entity.vel[1] = 0.0;
+                            entity.on_ground = true;
+                        } else {
+                            entity.vel[1] *= DRAG;
+                        }
+                        if entity.pos[1] < -64.0 {
+                            removals.push(entity.id);
+                        } else if landed || *age > FALLING_BLOCK_MAX_AGE {
+                            landed_blocks.push((entity.pos, *block_state, !landed));
+                            removals.push(entity.id);
+                        }
                     }
                 }
             }
@@ -1065,6 +1138,37 @@ impl EntityManager {
             }
         }
 
+        // Place or drop landed falling blocks outside the entity lock.
+        if !landed_blocks.is_empty() {
+            let mut placed = Vec::new();
+            for (pos, block_state, timed_out) in landed_blocks {
+                let bx = pos[0].floor() as i32;
+                let by = (pos[1] + 0.01).floor() as i32;
+                let bz = pos[2].floor() as i32;
+                let can_place = !timed_out
+                    && (-64..320).contains(&by)
+                    && self
+                        .world
+                        .block_state_sync(bx, by, bz)
+                        .is_ok_and(crate::block_ticks::can_falling_block_land_in)
+                    && (by == -64
+                        || self
+                            .world
+                            .block_state_sync(bx, by - 1, bz)
+                            .is_ok_and(crate::block_ticks::is_full_supporting_block));
+                if can_place {
+                    if self.world.set_block_sync(bx, by, bz, block_state).is_ok() {
+                        placed.push((bx, by, bz, block_state));
+                    }
+                } else if let Some(item_id) = crate::block_ticks::falling_block_drop_item(block_state) {
+                    self.drop_block_item(bx, by, bz, ItemStack::new(item_id, 1));
+                }
+            }
+            if !placed.is_empty() {
+                self.players.broadcast_block_changes(&placed, None);
+            }
+        }
+
         // Dispatch deferred combat hits, creeper explosions, and natural spawning outside lock.
         for hit in melee_hits {
             self.players.send_command(
@@ -1178,7 +1282,7 @@ impl EntityManager {
 fn spawn_packets(entity: &Entity) -> Vec<Packet> {
     let mut packets = vec![Packet::new(
         play::SERVER_SPAWN_ENTITY_ID,
-        encode_spawn_entity_rotated(
+        encode_spawn_entity_with_data(
             entity.id,
             entity.uuid,
             entity.kind.type_id(),
@@ -1186,6 +1290,7 @@ fn spawn_packets(entity: &Entity) -> Vec<Packet> {
             entity.vel,
             entity.yaw,
             entity.pitch,
+            entity.kind.object_data(),
         ),
     )];
     match &entity.kind {
@@ -1203,6 +1308,7 @@ fn spawn_packets(entity: &Entity) -> Vec<Packet> {
                 mobs::encode_mob_spawn_metadata(entity.id, mob, entity.health),
             ));
         }
+        EntityKind::FallingBlock { .. } => {}
     }
     packets
 }
@@ -1559,6 +1665,48 @@ mod tests {
         );
         let z = entities.get(zombie).unwrap();
         assert!(z.pos[0] > 0.5, "zombie should move toward +X player: pos={:?}", z.pos);
+    }
+
+    #[test]
+    fn falling_block_spawn_packet_carries_type_51_and_block_state_data() {
+        let (entities, players) = manager();
+        let pid = players.allocate_entity_id();
+        let mut rx = players
+            .join(JoinInfo {
+                entity_id: pid,
+                uuid: Uuid::from_u128(77),
+                username: "Watcher".into(),
+                properties: Vec::new(),
+                game_mode: 0,
+                x: 0.5,
+                y: 65.0,
+                z: 0.5,
+                yaw: 0.0,
+                pitch: 0.0,
+            })
+            .unwrap();
+        let id = entities.spawn_falling_block(2, 70, 3, crate::blocks::SAND);
+        entities.tick();
+        let spawn = rx.try_recv().unwrap();
+        assert_eq!(spawn.id, play::SERVER_SPAWN_ENTITY_ID);
+        // No extra metadata packet is sent for falling_block.
+        assert!(rx.try_recv().is_err());
+        let mut reader = mc_protocol::codec::PacketReader::new(&spawn.payload);
+        assert_eq!(reader.read_varint().unwrap(), id);
+        let _uuid = reader.read_uuid().unwrap();
+        assert_eq!(reader.read_varint().unwrap(), FALLING_BLOCK_ENTITY_TYPE);
+        assert_eq!(reader.read_f64().unwrap(), 2.5);
+        assert!((reader.read_f64().unwrap() - (70.0 - GRAVITY)).abs() < 1e-9);
+        assert_eq!(reader.read_f64().unwrap(), 3.5);
+        // lpVec3 non-zero velocity (6 bytes for scale 1), then pitch, yaw, head_yaw.
+        let _vel_b0 = reader.read_u8().unwrap();
+        let _vel_b1 = reader.read_u8().unwrap();
+        let _vel_i32 = reader.read_i32().unwrap();
+        assert_eq!(reader.read_i8().unwrap(), 0);
+        assert_eq!(reader.read_i8().unwrap(), 0);
+        assert_eq!(reader.read_i8().unwrap(), 0);
+        assert_eq!(reader.read_varint().unwrap(), crate::blocks::SAND as i32);
+        reader.finish().unwrap();
     }
 }
 

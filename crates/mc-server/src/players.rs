@@ -461,6 +461,49 @@ impl PlayerRegistry {
         );
     }
 
+    /// Broadcasts a batch of block changes, grouping multiple edits within the
+    /// same 16x16x16 section into a single `multi_block_change` (`0x52`) packet
+    /// and sending `block_change` (`0x08`) for single-block sections.
+    pub fn broadcast_block_changes(&self, changes: &[(i32, i32, i32, u32)], except: Option<i32>) {
+        if changes.is_empty() {
+            return;
+        }
+        let mut dedup: BTreeMap<(i32, i32, i32), u32> = BTreeMap::new();
+        for &(x, y, z, state) in changes {
+            dedup.insert((x, y, z), state);
+        }
+        let mut by_section: BTreeMap<(i32, i32, i32), Vec<(i32, i32, i32, u32)>> = BTreeMap::new();
+        for ((x, y, z), state) in dedup {
+            let section = (x.div_euclid(16), y.div_euclid(16), z.div_euclid(16));
+            by_section.entry(section).or_default().push((x, y, z, state));
+        }
+        for ((sx, sy, sz), entries) in by_section {
+            if entries.len() == 1 {
+                let (x, y, z, state) = entries[0];
+                self.broadcast_block_change(x, y, z, state, except);
+            } else {
+                let local: Vec<(u8, u8, u8, u32)> = entries
+                    .into_iter()
+                    .map(|(x, y, z, state)| {
+                        (
+                            x.rem_euclid(16) as u8,
+                            y.rem_euclid(16) as u8,
+                            z.rem_euclid(16) as u8,
+                            state,
+                        )
+                    })
+                    .collect();
+                self.broadcast(
+                    Packet::new(
+                        play::SERVER_MULTI_BLOCK_CHANGE_ID,
+                        play::encode_multi_block_change(sx, sy, sz, &local),
+                    ),
+                    except,
+                );
+            }
+        }
+    }
+
     /// Updates a player's measured ping and broadcasts a Player Info Update
     /// (latency action) to everyone online when the value changes.
     pub fn update_latency(&self, entity_id: i32, latency_ms: i32) {
@@ -840,5 +883,33 @@ mod tests {
             })
             .expect("Carol receives Alice's player info");
         assert_eq!(*alice_info.payload.last().unwrap(), 37);
+    }
+
+    #[test]
+    fn broadcast_block_changes_batches_per_section_and_deduplicates() {
+        let registry = PlayerRegistry::new();
+        let (_a, mut rx_a) = join(&registry, "Alice", 1);
+        drain(&mut rx_a);
+
+        // Two distinct edits in section (0, 4, 0) (with a duplicate position overwritten)
+        // plus one edit in section (1, 4, 0).
+        registry.broadcast_block_changes(
+            &[
+                (1, 65, 2, 87),
+                (1, 65, 2, 88),
+                (2, 65, 2, 89),
+                (20, 65, 2, 14),
+            ],
+            None,
+        );
+        let packets = drain(&mut rx_a);
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].id, play::SERVER_MULTI_BLOCK_CHANGE_ID);
+        assert_eq!(
+            packets[0].payload,
+            play::encode_multi_block_change(0, 4, 0, &[(1, 1, 2, 88), (2, 1, 2, 89)])
+        );
+        assert_eq!(packets[1].id, play::SERVER_BLOCK_CHANGE_ID);
+        assert_eq!(packets[1].payload, play::encode_block_change(20, 65, 2, 14));
     }
 }

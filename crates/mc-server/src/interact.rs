@@ -354,8 +354,8 @@ fn is_source(state: u32) -> bool {
 }
 
 /// Right-click with a bucket in the air or on a fluid: picks up a source block
-/// or places one (no flow is simulated). Returns the changed block and the
-/// inventory slot that changed.
+/// or places one (scheduling fluid flow via the world block-change hook).
+/// Returns the changed block and the inventory slot that changed.
 pub async fn use_bucket(
     world: &Arc<World>,
     player: &mut PlayerState,
@@ -398,6 +398,10 @@ pub async fn use_bucket(
             }
             let fluid = if held.item_id == WATER_BUCKET { blocks::WATER } else { blocks::LAVA };
             world.set_block(target.0, target.1, target.2, fluid).await?;
+            if current == fluid {
+                // Ensure flow ticks are still scheduled when placing onto an identical source.
+                world.notify_block_change(target.0, target.1, target.2, current, fluid);
+            }
             if !creative {
                 player.inventory.slots[slot] = ItemStack::new(BUCKET, 1);
             }

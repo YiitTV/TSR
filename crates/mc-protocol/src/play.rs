@@ -26,6 +26,7 @@ pub const CLIENT_ENTITY_ACTION_ID: i32 = 0x29;
 pub const CLIENT_PLAYER_INPUT_ID: i32 = 0x2a;
 pub const SERVER_ACKNOWLEDGE_DIGGING_ID: i32 = 0x04;
 pub const SERVER_BLOCK_CHANGE_ID: i32 = 0x08;
+pub const SERVER_MULTI_BLOCK_CHANGE_ID: i32 = 0x52;
 pub const SERVER_SET_PLAYER_INVENTORY_ID: i32 = 0x6a;
 pub const SERVER_HELD_ITEM_SLOT_ID: i32 = 0x67;
 pub const CLIENT_HELD_ITEM_SLOT_ID: i32 = 0x34;
@@ -304,6 +305,27 @@ mod tests {
         assert_eq!(decode_player_input(&[0x60]).unwrap(), 0x60);
         assert!(decode_player_input(&[0x80]).is_err());
     }
+
+    #[test]
+    fn encodes_multi_block_change_layout() {
+        let bytes = encode_multi_block_change(-1, 4, -2, &[(3, 5, 7, 86), (1, 2, 3, 14)]);
+        let mut reader = PacketReader::new(&bytes);
+        let section = reader.read_i64().unwrap();
+        assert_eq!((section >> 42) as i32, -1);
+        assert_eq!(((section << 22) >> 42) as i32, -2);
+        assert_eq!(((section << 44) >> 44) as i32, 4);
+        assert_eq!(reader.read_varint().unwrap(), 2);
+        // (state << 12) | (lx << 8) | (lz << 4) | ly
+        assert_eq!(
+            reader.read_varint().unwrap(),
+            ((86 << 12) | (3 << 8) | (7 << 4) | 5) as i32
+        );
+        assert_eq!(
+            reader.read_varint().unwrap(),
+            ((14 << 12) | (1 << 8) | (3 << 4) | 2) as i32
+        );
+        reader.finish().unwrap();
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -340,6 +362,29 @@ pub fn encode_block_change(x: i32, y: i32, z: i32, state: u32) -> Vec<u8> {
     let mut writer = PacketWriter::new();
     writer.put_position(x, y, z);
     writer.put_varint(state as i32);
+    writer.into_inner()
+}
+
+/// Update Section Blocks (`0x52`, `multi_block_change` in protocol.json 1.21.11).
+/// Each entry is `(local_x, local_y, local_z, block_state)` with locals in `0..16`.
+pub fn encode_multi_block_change(
+    section_x: i32,
+    section_y: i32,
+    section_z: i32,
+    changes: &[(u8, u8, u8, u32)],
+) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    let packed_section = ((i64::from(section_x) & 0x3f_ffff) << 42)
+        | ((i64::from(section_z) & 0x3f_ffff) << 20)
+        | (i64::from(section_y) & 0xf_ffff);
+    writer.put_i64(packed_section);
+    writer.put_varint(changes.len() as i32);
+    for &(lx, ly, lz, state) in changes {
+        let local_pos = (u64::from(lx & 0xf) << 8)
+            | (u64::from(lz & 0xf) << 4)
+            | u64::from(ly & 0xf);
+        writer.put_varlong((u64::from(state) << 12) | local_pos);
+    }
     writer.into_inner()
 }
 

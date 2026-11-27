@@ -394,7 +394,9 @@ pub struct EntityHit {
 /// entity does not exist, is an item, or the hit was absorbed.
 pub fn hurt_entity(entities: &EntityManager, id: i32, amount: f32, now: u64) -> Option<EntityHit> {
     let snapshot = entities.get(id)?;
-    if matches!(snapshot.kind, EntityKind::Item { .. }) || entities.is_dying(id) {
+    if matches!(snapshot.kind, EntityKind::Item { .. } | EntityKind::FallingBlock { .. })
+        || entities.is_dying(id)
+    {
         return None;
     }
     let applied = {
@@ -475,7 +477,7 @@ pub fn handle_attack(
             }
         }
     } else if let Some(entity) = entities.get(target) {
-        if matches!(entity.kind, EntityKind::Item { .. })
+        if matches!(entity.kind, EntityKind::Item { .. } | EntityKind::FallingBlock { .. })
             || entities.is_dying(target)
             || !within_reach_box(
                 eye,

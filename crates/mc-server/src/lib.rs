@@ -1,5 +1,6 @@
 mod admin;
 mod authentication;
+mod block_ticks;
 mod blocks;
 mod chat;
 mod combat;

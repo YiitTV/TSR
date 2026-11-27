@@ -24,6 +24,7 @@ type ChunkPos = (i32, i32);
 type BlockPos = (i32, i32, i32);
 type ChunkChanges = BTreeMap<BlockPos, u32>;
 type WorldChanges = HashMap<ChunkPos, ChunkChanges>;
+pub type BlockChangeHook = Arc<dyn Fn(i32, i32, i32, u32, u32) + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayerState {
@@ -179,6 +180,7 @@ pub struct World {
     spawn: PlayerState,
     changes: RwLock<WorldChanges>,
     storage_lock: Mutex<()>,
+    on_block_change: RwLock<Option<BlockChangeHook>>,
 }
 
 impl World {
@@ -193,7 +195,26 @@ impl World {
             spawn,
             changes: RwLock::new(changes),
             storage_lock: Mutex::new(()),
+            on_block_change: RwLock::new(None),
         })
+    }
+
+    pub fn set_block_change_hook(&self, hook: BlockChangeHook) {
+        *self
+            .on_block_change
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(hook);
+    }
+
+    pub fn notify_block_change(&self, x: i32, y: i32, z: i32, old_state: u32, new_state: u32) {
+        let hook = self
+            .on_block_change
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(x, y, z, old_state, new_state);
+        }
     }
 
     pub fn spawn_state(&self) -> PlayerState {
@@ -319,36 +340,40 @@ impl World {
 
     pub(crate) fn set_block_sync(&self, x: i32, y: i32, z: i32, state: u32) -> Result<u32, WorldError> {
         validate_block_position(x, y, z)?;
-        let chunk_key = (x.div_euclid(16), z.div_euclid(16));
-        let local = (x.rem_euclid(16), y, z.rem_euclid(16));
-        let _storage = self
-            .storage_lock
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let mut changes = self
-            .changes
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        let previous = changes
-            .get(&chunk_key)
-            .and_then(|blocks| blocks.get(&local))
-            .copied()
-            .unwrap_or_else(|| terrain::block_at(x, y, z));
-        if previous == state {
-            return Ok(previous);
-        }
-        let mut updated = changes.get(&chunk_key).cloned().unwrap_or_default();
-        if state == terrain::block_at(x, y, z) {
-            updated.remove(&local);
-        } else {
-            updated.insert(local, state);
-        }
-        append_record(&self.chunk_path(chunk_key), &encode_chunk_changes(&updated))?;
-        if updated.is_empty() {
-            changes.remove(&chunk_key);
-        } else {
-            changes.insert(chunk_key, updated);
-        }
+        let previous = {
+            let chunk_key = (x.div_euclid(16), z.div_euclid(16));
+            let local = (x.rem_euclid(16), y, z.rem_euclid(16));
+            let _storage = self
+                .storage_lock
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let mut changes = self
+                .changes
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            let previous = changes
+                .get(&chunk_key)
+                .and_then(|blocks| blocks.get(&local))
+                .copied()
+                .unwrap_or_else(|| terrain::block_at(x, y, z));
+            if previous == state {
+                return Ok(previous);
+            }
+            let mut updated = changes.get(&chunk_key).cloned().unwrap_or_default();
+            if state == terrain::block_at(x, y, z) {
+                updated.remove(&local);
+            } else {
+                updated.insert(local, state);
+            }
+            append_record(&self.chunk_path(chunk_key), &encode_chunk_changes(&updated))?;
+            if updated.is_empty() {
+                changes.remove(&chunk_key);
+            } else {
+                changes.insert(chunk_key, updated);
+            }
+            previous
+        };
+        self.notify_block_change(x, y, z, previous, state);
         Ok(previous)
     }
 

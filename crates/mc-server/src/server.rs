@@ -16,6 +16,7 @@ use crate::{
     Config,
     admin::{AdminError, AdminStore},
     authentication::LoginService,
+    block_ticks::BlockTickManager,
     commands::{self, CommandContext, CommandSender},
     connection,
     game_state::GameState,
@@ -42,6 +43,7 @@ pub struct Server {
     world: Arc<World>,
     players: Arc<PlayerRegistry>,
     entities: Arc<EntityManager>,
+    block_ticks: Arc<BlockTickManager>,
     game: Arc<GameState>,
     admin: Arc<AdminStore>,
 }
@@ -61,11 +63,14 @@ impl Server {
             config.admin.whitelist,
             config.admin.op_permission_level,
         )?;
+        let entities = EntityManager::with_game(players.clone(), world.clone(), game.clone());
+        let block_ticks = BlockTickManager::new(world.clone(), players.clone(), entities.clone());
         Ok(Self {
             config: Arc::new(config),
             login,
-            world: world.clone(),
-            entities: EntityManager::with_game(players.clone(), world.clone(), game.clone()),
+            world,
+            entities,
+            block_ticks,
             players,
             game,
             admin,
@@ -83,6 +88,7 @@ impl Server {
 
         let _game_tick = self.game.spawn_tick_task();
         let _entity_tick = self.entities.spawn_tick_task();
+        let _block_tick = self.block_ticks.spawn_tick_task();
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (conn_done_tx, mut conn_done_rx) = mpsc::channel::<()>(1);
 
