@@ -394,6 +394,43 @@ pub fn cmd_clear(
     ))])
 }
 
+pub fn cmd_summon(
+    ctx: &CommandContext,
+    sender: &CommandSender,
+    args: &[parser::Token],
+) -> CommandOutput {
+    if args.len() != 1 && args.len() != 4 {
+        return Err("Usage: /summon <entity> [x y z]".into());
+    }
+    let Some(mob_kind) = crate::mobs::MobKind::parse(&args[0].value) else {
+        return Err(format!("Unable to summon entity '{}'", args[0].value));
+    };
+    let origin = sender
+        .entity_id()
+        .and_then(|id| ctx.players.find_by_entity(id));
+    let (x, y, z) = if args.len() == 4 {
+        let x = parser::parse_coord(&args[1].value, origin.as_ref().map(|p| p.x))
+            .map_err(|e| e.to_string())?;
+        let y = parser::parse_coord(&args[2].value, origin.as_ref().map(|p| p.y))
+            .map_err(|e| e.to_string())?;
+        let z = parser::parse_coord(&args[3].value, origin.as_ref().map(|p| p.z))
+            .map_err(|e| e.to_string())?;
+        (x, y, z)
+    } else if let Some(player) = origin {
+        (player.x, player.y, player.z)
+    } else {
+        return Err("Console must specify coordinates: /summon <entity> <x> <y> <z>".into());
+    };
+    if !valid_position(x, y, z) {
+        return Err("Position is outside the supported world bounds".into());
+    }
+    ctx.entities.spawn_mob(mob_kind, [x, y, z], true);
+    Ok(vec![Feedback::ok(format!(
+        "Summoned new {}",
+        mob_kind.display_name()
+    ))])
+}
+
 fn title_case(s: &str) -> String {
     let mut chars = s.chars();
     match chars.next() {

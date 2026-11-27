@@ -40,8 +40,11 @@ use tokio::{task::JoinHandle, time::MissedTickBehavior};
 use uuid::Uuid;
 
 use crate::{
-    inventory::{ItemStack, Inventory},
-    players::{Packet, PlayerRegistry},
+    combat::DamageSource,
+    game_state::{GameState, LevelState},
+    inventory::{Inventory, ItemStack},
+    mobs::{self, MobKind, MobState},
+    players::{Packet, PlayerCommand, PlayerRegistry},
     world::World,
 };
 
@@ -74,12 +77,35 @@ pub enum EntityKind {
         /// Ticks lived; the item despawns at [`DESPAWN_AGE`].
         age: u32,
     },
+    Mob(MobState),
 }
 
 impl EntityKind {
     pub fn type_id(&self) -> i32 {
         match self {
             EntityKind::Item { .. } => ITEM_ENTITY_TYPE,
+            EntityKind::Mob(mob) => mob.kind.type_id(),
+        }
+    }
+
+    pub fn half_width(&self) -> f64 {
+        match self {
+            EntityKind::Item { .. } => HALF_WIDTH,
+            EntityKind::Mob(mob) => mob.kind.half_width(),
+        }
+    }
+
+    pub fn height(&self) -> f64 {
+        match self {
+            EntityKind::Item { .. } => HEIGHT,
+            EntityKind::Mob(mob) => mob.kind.height(),
+        }
+    }
+
+    pub fn max_health(&self) -> f32 {
+        match self {
+            EntityKind::Item { .. } => DEFAULT_ITEM_HEALTH,
+            EntityKind::Mob(mob) => mob.kind.max_health(),
         }
     }
 }
@@ -102,12 +128,19 @@ struct Entity {
     kind: EntityKind,
     pos: [f64; 3],
     vel: [f64; 3],
+    yaw: f32,
+    pitch: f32,
     on_ground: bool,
     health: f32,
+    /// When `Some(n)`, a mob has died and is playing its death animation for `n` more ticks.
+    dying_ticks: Option<u8>,
+    blocked_horizontally: bool,
     /// Players (entity ids) that currently have this entity spawned.
     viewers: HashSet<i32>,
     /// Position the clients believe, in 1/4096 block units.
     sent_q: [i64; 3],
+    sent_yaw: i8,
+    sent_pitch: i8,
     last_sync: u64,
     spawned_tick: u64,
 }
@@ -135,6 +168,7 @@ struct Inner {
 pub struct EntityManager {
     players: Arc<PlayerRegistry>,
     world: Arc<World>,
+    game: Arc<GameState>,
     inner: Mutex<Inner>,
     /// Per-entity hurt timers used by melee combat (see `combat.rs`).
     pub(crate) hurt: Mutex<std::collections::HashMap<i32, crate::combat::Invulnerability>>,
@@ -176,8 +210,16 @@ fn put_slot(writer: &mut PacketWriter, stack: ItemStack) {
     }
 }
 
-/// Spawn Entity (0x01).
-pub fn encode_spawn_entity(id: i32, uuid: Uuid, type_id: i32, pos: [f64; 3], vel: [f64; 3]) -> Vec<u8> {
+/// Spawn Entity (0x01) with explicit yaw/pitch/head_yaw.
+pub fn encode_spawn_entity_rotated(
+    id: i32,
+    uuid: Uuid,
+    type_id: i32,
+    pos: [f64; 3],
+    vel: [f64; 3],
+    yaw: f32,
+    pitch: f32,
+) -> Vec<u8> {
     let mut writer = PacketWriter::new();
     writer.put_varint(id);
     writer.put_uuid(uuid);
@@ -186,11 +228,16 @@ pub fn encode_spawn_entity(id: i32, uuid: Uuid, type_id: i32, pos: [f64; 3], vel
     writer.put_f64(pos[1]);
     writer.put_f64(pos[2]);
     put_lp_vec3(&mut writer, vel);
-    writer.put_i8(0); // pitch
-    writer.put_i8(0); // yaw
-    writer.put_i8(0); // head yaw
+    writer.put_i8(play::angle_byte(pitch)); // pitch
+    writer.put_i8(play::angle_byte(yaw)); // yaw
+    writer.put_i8(play::angle_byte(yaw)); // head yaw
     writer.put_varint(0); // object data
     writer.into_inner()
+}
+
+/// Spawn Entity (0x01).
+pub fn encode_spawn_entity(id: i32, uuid: Uuid, type_id: i32, pos: [f64; 3], vel: [f64; 3]) -> Vec<u8> {
+    encode_spawn_entity_rotated(id, uuid, type_id, pos, vel, 0.0, 0.0)
 }
 
 /// Set Entity Metadata (0x61) carrying the item stack of an item entity.
@@ -222,7 +269,14 @@ pub fn encode_velocity(id: i32, vel: [f64; 3]) -> Vec<u8> {
 }
 
 /// Sync Entity Position (0x23): absolute position, velocity, rotation.
-pub fn encode_sync_position(id: i32, pos: [f64; 3], vel: [f64; 3], on_ground: bool) -> Vec<u8> {
+pub fn encode_sync_position_rotated(
+    id: i32,
+    pos: [f64; 3],
+    vel: [f64; 3],
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+) -> Vec<u8> {
     let mut writer = PacketWriter::new();
     writer.put_varint(id);
     for c in pos {
@@ -231,10 +285,15 @@ pub fn encode_sync_position(id: i32, pos: [f64; 3], vel: [f64; 3], on_ground: bo
     for c in vel {
         writer.put_f64(c);
     }
-    writer.put_f32(0.0);
-    writer.put_f32(0.0);
+    writer.put_f32(yaw);
+    writer.put_f32(pitch);
     writer.put_bool(on_ground);
     writer.into_inner()
+}
+
+/// Sync Entity Position (0x23): absolute position, velocity, rotation.
+pub fn encode_sync_position(id: i32, pos: [f64; 3], vel: [f64; 3], on_ground: bool) -> Vec<u8> {
+    encode_sync_position_rotated(id, pos, vel, 0.0, 0.0, on_ground)
 }
 
 fn quantize(pos: [f64; 3]) -> [i64; 3] {
@@ -245,19 +304,21 @@ fn quantize(pos: [f64; 3]) -> [i64; 3] {
 // Physics
 // ---------------------------------------------------------------------------
 
-/// Sweeps the item box along one axis, stopping at solid blocks. Returns true
-/// when the move was blocked.
-fn move_axis(
+/// Sweeps an axis-aligned box `(2*half_width, height)` along one axis,
+/// stopping at solid blocks. Returns true when the move was blocked.
+fn move_axis_box(
     pos: &mut [f64; 3],
     axis: usize,
     delta: f64,
+    half_width: f64,
+    height: f64,
     solid: &dyn Fn(i32, i32, i32) -> bool,
 ) -> bool {
-    let (lo_off, hi_off) = if axis == 1 { (0.0, HEIGHT) } else { (-HALF_WIDTH, HALF_WIDTH) };
+    let (lo_off, hi_off) = if axis == 1 { (0.0, height) } else { (-half_width, half_width) };
     let old = pos[axis];
     let new = old + delta;
-    let mut lo = [pos[0] - HALF_WIDTH, pos[1], pos[2] - HALF_WIDTH];
-    let mut hi = [pos[0] + HALF_WIDTH, pos[1] + HEIGHT, pos[2] + HALF_WIDTH];
+    let mut lo = [pos[0] - half_width, pos[1], pos[2] - half_width];
+    let mut hi = [pos[0] + half_width, pos[1] + height, pos[2] + half_width];
     lo[axis] = old.min(new) + lo_off;
     hi[axis] = old.max(new) + hi_off;
     let range = |a: usize| (lo[a].floor() as i32, (hi[a] - 1e-9).floor() as i32);
@@ -287,6 +348,109 @@ fn move_axis(
         }
     }
     pos[axis] = result;
+    blocked
+}
+
+fn move_axis(
+    pos: &mut [f64; 3],
+    axis: usize,
+    delta: f64,
+    solid: &dyn Fn(i32, i32, i32) -> bool,
+) -> bool {
+    move_axis_box(pos, axis, delta, HALF_WIDTH, HEIGHT, solid)
+}
+
+fn box_collides(
+    pos: [f64; 3],
+    half_width: f64,
+    height: f64,
+    solid: &dyn Fn(i32, i32, i32) -> bool,
+) -> bool {
+    let x0 = (pos[0] - half_width + 1e-6).floor() as i32;
+    let x1 = (pos[0] + half_width - 1e-6).floor() as i32;
+    let y0 = (pos[1] + 1e-6).floor() as i32;
+    let y1 = (pos[1] + height - 1e-6).floor() as i32;
+    let z0 = (pos[2] - half_width + 1e-6).floor() as i32;
+    let z1 = (pos[2] + half_width - 1e-6).floor() as i32;
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                if solid(x, y, z) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// One physics tick for a mob: gravity, collision with its own hitbox, and
+/// 1-block step-up when walking into a ledge. Returns whether horizontal
+/// movement remained blocked.
+fn step_mob_physics(
+    pos: &mut [f64; 3],
+    vel: &mut [f64; 3],
+    on_ground: &mut bool,
+    desired_move: [f64; 2],
+    half_width: f64,
+    height: f64,
+    solid: &dyn Fn(i32, i32, i32) -> bool,
+) -> bool {
+    vel[1] -= mobs::MOB_GRAVITY;
+    let mut grounded = false;
+    if vel[1] != 0.0 && move_axis_box(pos, 1, vel[1], half_width, height, solid) {
+        if vel[1] < 0.0 {
+            grounded = true;
+        }
+        vel[1] = 0.0;
+    }
+
+    let step_x = vel[0] + desired_move[0];
+    let step_z = vel[2] + desired_move[1];
+    let before = *pos;
+    let mut blocked_x = false;
+    let mut blocked_z = false;
+    if step_x != 0.0 && move_axis_box(pos, 0, step_x, half_width, height, solid) {
+        vel[0] = 0.0;
+        blocked_x = true;
+    }
+    if step_z != 0.0 && move_axis_box(pos, 2, step_z, half_width, height, solid) {
+        vel[2] = 0.0;
+        blocked_z = true;
+    }
+
+    let mut blocked = blocked_x || blocked_z;
+    // 1-block step-up when grounded and walking against a ledge.
+    if blocked && grounded && (desired_move[0] != 0.0 || desired_move[1] != 0.0) {
+        let lifted = [before[0], before[1] + 1.0, before[2]];
+        if !box_collides(lifted, half_width, height, solid) {
+            let mut stepped = lifted;
+            let bx = step_x != 0.0 && move_axis_box(&mut stepped, 0, step_x, half_width, height, solid);
+            let bz = step_z != 0.0 && move_axis_box(&mut stepped, 2, step_z, half_width, height, solid);
+            let old_progress = (pos[0] - before[0]).powi(2) + (pos[2] - before[2]).powi(2);
+            let new_progress = (stepped[0] - before[0]).powi(2) + (stepped[2] - before[2]).powi(2);
+            if new_progress > old_progress + 1e-6 {
+                *pos = stepped;
+                blocked = bx || bz;
+            }
+        }
+    }
+
+    *on_ground = grounded;
+    let friction = if *on_ground {
+        mobs::MOB_GROUND_FRICTION * mobs::MOB_DRAG
+    } else {
+        mobs::MOB_DRAG
+    };
+    vel[0] *= friction;
+    vel[1] *= mobs::MOB_DRAG;
+    vel[2] *= friction;
+    if vel[0].abs() < 1e-4 {
+        vel[0] = 0.0;
+    }
+    if vel[2].abs() < 1e-4 {
+        vel[2] = 0.0;
+    }
     blocked
 }
 
@@ -334,9 +498,18 @@ fn step_physics(
 
 impl EntityManager {
     pub fn new(players: Arc<PlayerRegistry>, world: Arc<World>) -> Arc<Self> {
+        Self::with_game(players, world, GameState::in_memory(LevelState::default()))
+    }
+
+    pub fn with_game(
+        players: Arc<PlayerRegistry>,
+        world: Arc<World>,
+        game: Arc<GameState>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             players,
             world,
+            game,
             inner: Mutex::new(Inner::default()),
             hurt: Mutex::new(std::collections::HashMap::new()),
         })
@@ -366,6 +539,7 @@ impl EntityManager {
     /// Spawns an entity; clients get it on the next tick. Returns its id.
     pub fn spawn(&self, kind: EntityKind, pos: [f64; 3], vel: [f64; 3]) -> i32 {
         let id = self.players.allocate_entity_id();
+        let health = kind.max_health();
         let mut inner = self.lock();
         let tick = inner.tick;
         inner.entities.insert(
@@ -376,15 +550,33 @@ impl EntityManager {
                 kind,
                 pos,
                 vel,
+                yaw: 0.0,
+                pitch: 0.0,
                 on_ground: false,
-                health: DEFAULT_ITEM_HEALTH,
+                health,
+                dying_ticks: None,
+                blocked_horizontally: false,
                 viewers: HashSet::new(),
                 sent_q: quantize(pos),
+                sent_yaw: 0,
+                sent_pitch: 0,
                 last_sync: tick,
                 spawned_tick: tick,
             },
         );
         id
+    }
+
+    /// Spawns a mob with full vanilla max health. Returns its entity id.
+    pub fn spawn_mob(&self, kind: MobKind, pos: [f64; 3], persistent: bool) -> i32 {
+        self.spawn(EntityKind::Mob(MobState::new(kind, persistent)), pos, [0.0; 3])
+    }
+
+    pub fn is_dying(&self, id: i32) -> bool {
+        self.lock()
+            .entities
+            .get(&id)
+            .is_some_and(|e| e.dying_ticks.is_some())
     }
 
     pub fn spawn_item(&self, stack: ItemStack, pos: [f64; 3], vel: [f64; 3], pickup_delay: u16) -> Option<i32> {
@@ -474,17 +666,63 @@ impl EntityManager {
         found.into_iter().map(|(_, entity)| entity).collect()
     }
 
-    /// Subtracts health; removes the entity at 0 and returns true if it died.
+    /// Subtracts health; returns true if the entity died.
+    /// Items are removed immediately; mobs enter a ~20-tick death animation and
+    /// drop their loot as item entities.
     pub fn damage(&self, id: i32, amount: f32) -> bool {
-        let mut inner = self.lock();
-        let Some(entity) = inner.entities.get_mut(&id) else {
-            return false;
+        let loot_spawn: Option<([f64; 3], Vec<ItemStack>)> = {
+            let mut inner = self.lock();
+            let Some(entity) = inner.entities.get_mut(&id) else {
+                return false;
+            };
+            if entity.dying_ticks.is_some() {
+                return false;
+            }
+            entity.health -= amount;
+            match &mut entity.kind {
+                EntityKind::Item { .. } => {
+                    if entity.health > 0.0 {
+                        return false;
+                    }
+                    self.remove_locked(&mut inner, id);
+                    return true;
+                }
+                EntityKind::Mob(mob) => {
+                    entity.health = entity.health.max(0.0);
+                    let meta = mobs::encode_health_metadata(id, entity.health);
+                    let viewers: Vec<i32> = entity.viewers.iter().copied().collect();
+                    let died = entity.health <= 0.0;
+                    let result = if died {
+                        entity.dying_ticks = Some(mobs::DEATH_REMOVE_TICKS);
+                        let drops = mobs::roll_loot(mob.kind, &mut rand::thread_rng());
+                        Some((entity.pos, drops))
+                    } else {
+                        mob.on_hurt(&mut rand::thread_rng());
+                        None
+                    };
+                    for viewer in viewers {
+                        self.players.send_to_entity(
+                            viewer,
+                            Packet::new(play::SERVER_ENTITY_METADATA_ID, meta.clone()),
+                        );
+                    }
+                    if !died {
+                        return false;
+                    }
+                    result
+                }
+            }
         };
-        entity.health -= amount;
-        if entity.health > 0.0 {
-            return false;
+        if let Some((pos, drops)) = loot_spawn {
+            for stack in drops {
+                let vel = [
+                    (rand::random::<f64>() - 0.5) * 0.2,
+                    0.2,
+                    (rand::random::<f64>() - 0.5) * 0.2,
+                ];
+                self.spawn_item(stack, [pos[0], pos[1] + 0.3, pos[2]], vel, 10);
+            }
         }
-        self.remove_locked(&mut inner, id);
         true
     }
 
@@ -576,13 +814,13 @@ impl EntityManager {
         changed_slots
     }
 
-    /// One 50 ms server tick: physics, merging, despawn, visibility and
-    /// movement broadcasts.
+    /// One 50 ms server tick: physics, mob AI, merging, despawn, visibility,
+    /// movement broadcasts, and natural spawning.
     pub fn tick(&self) {
         let players = self.players.list();
-        let mut inner = self.lock();
-        inner.tick += 1;
-        let now = inner.tick;
+        let level = self.game.snapshot();
+        let day_time = level.day_time();
+        let difficulty = level.difficulty;
         let world = &self.world;
         let solid = |x: i32, y: i32, z: i32| {
             world
@@ -590,94 +828,279 @@ impl EntityManager {
                 .is_ok_and(crate::blocks::is_solid)
         };
 
-        // Physics, aging, despawn.
-        let mut removals = Vec::new();
-        for entity in inner.entities.values_mut() {
-            let EntityKind::Item { pickup_delay, age, .. } = &mut entity.kind else {
-                continue;
-            };
-            *pickup_delay = pickup_delay.saturating_sub(1);
-            *age += 1;
-            if *age >= DESPAWN_AGE || entity.pos[1] < VOID_Y {
-                removals.push(entity.id);
-                continue;
+        let mut melee_hits: Vec<mobs::MeleeHit> = Vec::new();
+        let mut explosions: Vec<(i32, [f64; 3])> = Vec::new();
+        let mut passive_count = 0_usize;
+        let mut hostile_count = 0_usize;
+        let now: u64;
+
+        {
+            let mut inner = self.lock();
+            inner.tick += 1;
+            now = inner.tick;
+            let mut rng = rand::thread_rng();
+
+            // Physics, AI, aging, despawn.
+            let mut removals = Vec::new();
+            for entity in inner.entities.values_mut() {
+                if let Some(left) = entity.dying_ticks.as_mut() {
+                    if *left <= 1 {
+                        removals.push(entity.id);
+                    } else {
+                        *left -= 1;
+                    }
+                    continue;
+                }
+                match &mut entity.kind {
+                    EntityKind::Item { pickup_delay, age, .. } => {
+                        *pickup_delay = pickup_delay.saturating_sub(1);
+                        *age += 1;
+                        if *age >= DESPAWN_AGE || entity.pos[1] < VOID_Y {
+                            removals.push(entity.id);
+                            continue;
+                        }
+                        step_physics(
+                            &mut entity.pos,
+                            &mut entity.vel,
+                            &mut entity.on_ground,
+                            now.wrapping_add(entity.id as u64),
+                            &solid,
+                        );
+                    }
+                    EntityKind::Mob(mob) => {
+                        if entity.pos[1] < VOID_Y {
+                            removals.push(entity.id);
+                            continue;
+                        }
+                        let nearest_player_d2 = players
+                            .iter()
+                            .map(|p| dist2(entity.pos, [p.x, p.y, p.z]))
+                            .min_by(|a, b| a.total_cmp(b));
+                        if mobs::should_despawn_hostile(
+                            mob.kind,
+                            mob.persistent,
+                            difficulty,
+                            day_time,
+                            nearest_player_d2,
+                        ) {
+                            removals.push(entity.id);
+                            continue;
+                        }
+                        if mob.kind.is_passive() {
+                            passive_count += 1;
+                        } else {
+                            hostile_count += 1;
+                        }
+
+                        let outcome = mobs::step_mob_ai(
+                            mob,
+                            entity.id,
+                            entity.pos,
+                            entity.yaw,
+                            &players,
+                            difficulty,
+                            entity.blocked_horizontally,
+                            &mut rng,
+                        );
+                        entity.yaw = outcome.yaw;
+                        entity.pitch = outcome.pitch;
+                        if let Some(swelling) = outcome.swell_changed {
+                            let meta = mobs::encode_creeper_swell_metadata(entity.id, swelling);
+                            for viewer in &entity.viewers {
+                                self.players.send_to_entity(
+                                    *viewer,
+                                    Packet::new(play::SERVER_ENTITY_METADATA_ID, meta.clone()),
+                                );
+                            }
+                        }
+                        if outcome.explode {
+                            explosions.push((entity.id, entity.pos));
+                            removals.push(entity.id);
+                            continue;
+                        }
+                        if let Some(hit) = outcome.melee_attack {
+                            if matches!(mob.kind, MobKind::Zombie | MobKind::Skeleton) {
+                                let swing = play::encode_entity_animation(entity.id, 0);
+                                for viewer in &entity.viewers {
+                                    self.players.send_to_entity(
+                                        *viewer,
+                                        Packet::new(play::SERVER_ANIMATION_ID, swing.clone()),
+                                    );
+                                }
+                            }
+                            melee_hits.push(hit);
+                        }
+                        let hw = mob.kind.half_width();
+                        let h = mob.kind.height();
+                        entity.blocked_horizontally = step_mob_physics(
+                            &mut entity.pos,
+                            &mut entity.vel,
+                            &mut entity.on_ground,
+                            outcome.desired_move,
+                            hw,
+                            h,
+                            &solid,
+                        );
+                    }
+                }
             }
-            step_physics(
-                &mut entity.pos,
-                &mut entity.vel,
-                &mut entity.on_ground,
-                now.wrapping_add(entity.id as u64),
-                &solid,
+            for id in removals {
+                self.remove_locked(&mut inner, id);
+                self.hurt.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            }
+
+            // Merge identical nearby stacks.
+            if now % 2 == 0 {
+                self.merge_items(&mut inner);
+            }
+
+            // Visibility and movement.
+            let online: HashSet<i32> = players.iter().map(|player| player.entity_id).collect();
+            for entity in inner.entities.values_mut() {
+                let in_range: HashSet<i32> = players
+                    .iter()
+                    .filter(|player| {
+                        let dx = player.x - entity.pos[0];
+                        let dz = player.z - entity.pos[2];
+                        dx * dx + dz * dz <= VIEW_RANGE * VIEW_RANGE
+                    })
+                    .map(|player| player.entity_id)
+                    .collect();
+                let destroy = play::encode_remove_entities(&[entity.id]);
+                for gone in entity.viewers.clone() {
+                    if !in_range.contains(&gone) {
+                        entity.viewers.remove(&gone);
+                        if online.contains(&gone) {
+                            self.players.send_to_entity(
+                                gone,
+                                Packet::new(play::SERVER_ENTITY_DESTROY_ID, destroy.clone()),
+                            );
+                        }
+                    }
+                }
+
+                // Movement and rotation for existing viewers.
+                let q = quantize(entity.pos);
+                let delta = [
+                    q[0] - entity.sent_q[0],
+                    q[1] - entity.sent_q[1],
+                    q[2] - entity.sent_q[2],
+                ];
+                let moved = delta != [0; 3];
+                let yaw_b = play::angle_byte(entity.yaw);
+                let pitch_b = play::angle_byte(entity.pitch);
+                let is_mob = matches!(entity.kind, EntityKind::Mob(_));
+                let turned = is_mob && (yaw_b != entity.sent_yaw || pitch_b != entity.sent_pitch);
+                let periodic = now - entity.last_sync >= SYNC_INTERVAL;
+                if !entity.viewers.is_empty() && (moved || turned || periodic) {
+                    let fits = delta.iter().all(|d| i16::try_from(*d).is_ok());
+                    if !fits || periodic {
+                        let payload = encode_sync_position_rotated(
+                            entity.id,
+                            entity.pos,
+                            entity.vel,
+                            entity.yaw,
+                            entity.pitch,
+                            entity.on_ground,
+                        );
+                        self.send_viewers(entity, play::SERVER_SYNC_ENTITY_POSITION_ID, &payload);
+                        if is_mob {
+                            let head = play::encode_head_rotation(entity.id, entity.yaw);
+                            self.send_viewers(entity, play::SERVER_ENTITY_HEAD_ROTATION_ID, &head);
+                        }
+                        entity.last_sync = now;
+                    } else if moved && turned {
+                        let payload = play::encode_entity_position_rotation(
+                            entity.id,
+                            delta[0] as i16,
+                            delta[1] as i16,
+                            delta[2] as i16,
+                            entity.yaw,
+                            entity.pitch,
+                            entity.on_ground,
+                        );
+                        self.send_viewers(entity, play::SERVER_ENTITY_MOVE_LOOK_ID, &payload);
+                        let head = play::encode_head_rotation(entity.id, entity.yaw);
+                        self.send_viewers(entity, play::SERVER_ENTITY_HEAD_ROTATION_ID, &head);
+                    } else if moved {
+                        let payload = play::encode_entity_position(
+                            entity.id,
+                            delta[0] as i16,
+                            delta[1] as i16,
+                            delta[2] as i16,
+                            entity.on_ground,
+                        );
+                        self.send_viewers(entity, play::SERVER_REL_ENTITY_MOVE_ID, &payload);
+                    } else if turned {
+                        let payload = play::encode_entity_rotation(
+                            entity.id,
+                            entity.yaw,
+                            entity.pitch,
+                            entity.on_ground,
+                        );
+                        self.send_viewers(entity, play::SERVER_ENTITY_LOOK_ID, &payload);
+                        let head = play::encode_head_rotation(entity.id, entity.yaw);
+                        self.send_viewers(entity, play::SERVER_ENTITY_HEAD_ROTATION_ID, &head);
+                    }
+                }
+                if moved || periodic {
+                    entity.sent_q = q;
+                    if periodic {
+                        entity.last_sync = now;
+                    }
+                }
+                if turned || periodic {
+                    entity.sent_yaw = yaw_b;
+                    entity.sent_pitch = pitch_b;
+                }
+
+                // Spawn for new viewers.
+                for player in in_range {
+                    if entity.viewers.insert(player) {
+                        for packet in spawn_packets(entity) {
+                            self.players.send_to_entity(player, packet);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Dispatch deferred combat hits, creeper explosions, and natural spawning outside lock.
+        for hit in melee_hits {
+            self.players.send_command(
+                hit.target_entity_id,
+                PlayerCommand::Damage {
+                    amount: hit.amount,
+                    source: DamageSource::MobAttack,
+                    attacker: Some(hit.attacker),
+                    knockback: hit.knockback,
+                },
             );
         }
-        for id in removals {
-            self.remove_locked(&mut inner, id);
+        let mob_griefing = level.rules.mob_griefing();
+        for (creeper_id, pos) in explosions {
+            mobs::explode_creeper(
+                pos,
+                creeper_id,
+                &self.world,
+                &self.players,
+                difficulty,
+                mob_griefing,
+            );
         }
-
-        // Merge identical nearby stacks.
-        if now % 2 == 0 {
-            self.merge_items(&mut inner);
-        }
-
-        // Visibility and movement.
-        for entity in inner.entities.values_mut() {
-            let in_range: HashSet<i32> = players
-                .iter()
-                .filter(|player| {
-                    let dx = player.x - entity.pos[0];
-                    let dz = player.z - entity.pos[2];
-                    dx * dx + dz * dz <= VIEW_RANGE * VIEW_RANGE
-                })
-                .map(|player| player.entity_id)
-                .collect();
-            let online: HashSet<i32> = players.iter().map(|player| player.entity_id).collect();
-            let destroy = play::encode_remove_entities(&[entity.id]);
-            for gone in entity.viewers.clone() {
-                if !in_range.contains(&gone) {
-                    entity.viewers.remove(&gone);
-                    if online.contains(&gone) {
-                        self.players
-                            .send_to_entity(gone, Packet::new(play::SERVER_ENTITY_DESTROY_ID, destroy.clone()));
-                    }
-                }
-            }
-
-            // Movement for existing viewers.
-            let q = quantize(entity.pos);
-            let delta = [q[0] - entity.sent_q[0], q[1] - entity.sent_q[1], q[2] - entity.sent_q[2]];
-            let periodic = now - entity.last_sync >= SYNC_INTERVAL;
-            if !entity.viewers.is_empty() && (delta != [0; 3] || periodic) {
-                let fits = delta.iter().all(|d| i16::try_from(*d).is_ok());
-                if fits && !periodic {
-                    let payload = play::encode_entity_position(
-                        entity.id,
-                        delta[0] as i16,
-                        delta[1] as i16,
-                        delta[2] as i16,
-                        entity.on_ground,
-                    );
-                    self.send_viewers(entity, play::SERVER_REL_ENTITY_MOVE_ID, &payload);
-                } else {
-                    let payload = encode_sync_position(entity.id, entity.pos, entity.vel, entity.on_ground);
-                    self.send_viewers(entity, play::SERVER_SYNC_ENTITY_POSITION_ID, &payload);
-                    entity.last_sync = now;
-                }
-            }
-            if delta != [0; 3] || periodic {
-                entity.sent_q = q;
-                if periodic {
-                    entity.last_sync = now;
-                }
-            }
-
-            // Spawn for new viewers.
-            for player in in_range {
-                if entity.viewers.insert(player) {
-                    for packet in spawn_packets(entity) {
-                        self.players.send_to_entity(player, packet);
-                    }
-                }
-            }
+        let spawns = mobs::plan_natural_spawns(
+            now,
+            &players,
+            &self.world,
+            difficulty,
+            day_time,
+            level.rules.do_mob_spawning(),
+            passive_count,
+            hostile_count,
+            &mut rand::thread_rng(),
+        );
+        for (kind, pos) in spawns {
+            self.spawn_mob(kind, pos, false);
         }
     }
 
@@ -755,13 +1178,31 @@ impl EntityManager {
 fn spawn_packets(entity: &Entity) -> Vec<Packet> {
     let mut packets = vec![Packet::new(
         play::SERVER_SPAWN_ENTITY_ID,
-        encode_spawn_entity(entity.id, entity.uuid, entity.kind.type_id(), entity.pos, entity.vel),
+        encode_spawn_entity_rotated(
+            entity.id,
+            entity.uuid,
+            entity.kind.type_id(),
+            entity.pos,
+            entity.vel,
+            entity.yaw,
+            entity.pitch,
+        ),
     )];
     match &entity.kind {
         EntityKind::Item { stack, .. } => packets.push(Packet::new(
             play::SERVER_ENTITY_METADATA_ID,
             encode_item_metadata(entity.id, *stack),
         )),
+        EntityKind::Mob(mob) => {
+            packets.push(Packet::new(
+                play::SERVER_ENTITY_HEAD_ROTATION_ID,
+                play::encode_head_rotation(entity.id, entity.yaw),
+            ));
+            packets.push(Packet::new(
+                play::SERVER_ENTITY_METADATA_ID,
+                mobs::encode_mob_spawn_metadata(entity.id, mob, entity.health),
+            ));
+        }
     }
     packets
 }
@@ -840,6 +1281,7 @@ mod tests {
         assert!(entities.get(b).is_none());
         match entities.get(a).unwrap().kind {
             EntityKind::Item { stack, .. } => assert_eq!(stack.count, 15),
+            other => panic!("expected item, got {other:?}"),
         }
         assert!(entities.get(far).is_some());
     }
@@ -881,6 +1323,7 @@ mod tests {
         assert_eq!(inventory.slots[crate::inventory::HOTBAR.start].count, 64);
         match entities.get(id).unwrap().kind {
             EntityKind::Item { stack, .. } => assert_eq!(stack.count, 6),
+            other => panic!("expected item, got {other:?}"),
         }
         // full inventory: nothing happens
         assert!(entities.pickup(1, [0.5, 65.0, 0.5], &mut inventory).is_empty());
@@ -992,6 +1435,7 @@ mod tests {
         assert!((item.pos[1] - (65.0 + 1.32)).abs() < 1e-9);
         match item.kind {
             EntityKind::Item { pickup_delay, .. } => assert_eq!(pickup_delay, 40),
+            other => panic!("expected item, got {other:?}"),
         }
     }
 
@@ -1004,6 +1448,117 @@ mod tests {
         assert_eq!(entities.scatter_inventory(0.0, 65.0, 0.0, &mut inventory), 2);
         assert!(inventory.slots.iter().all(|slot| slot.is_empty()));
         assert_eq!(entities.len(), 2);
+    }
+
+    #[test]
+    fn mob_death_drops_loot_and_removes_after_20_ticks() {
+        let (entities, _) = manager();
+        let id = entities.spawn_mob(MobKind::Sheep, [0.5, 65.0, 0.5], true);
+        assert_eq!(entities.get(id).unwrap().health, 8.0);
+        // Non-lethal hit leaves sheep alive and panicking.
+        assert!(!entities.damage(id, 3.0));
+        assert_eq!(entities.get(id).unwrap().health, 5.0);
+        assert!(!entities.is_dying(id));
+        // Lethal hit drops wool + mutton, enters 20-tick death delay, ignores further hits.
+        assert!(entities.damage(id, 10.0));
+        assert!(entities.is_dying(id));
+        assert!(!entities.damage(id, 10.0));
+        // At least 2 item drops (wool + mutton) were spawned.
+        let drops: Vec<_> = entities
+            .nearby([0.5, 65.0, 0.5], 5.0)
+            .into_iter()
+            .filter(|e| matches!(e.kind, EntityKind::Item { .. }))
+            .collect();
+        assert_eq!(drops.len(), 2);
+        // Still present for 19 ticks, removed on tick 20.
+        for _ in 0..19 {
+            entities.tick();
+            assert!(entities.get(id).is_some());
+        }
+        entities.tick();
+        assert!(entities.get(id).is_none());
+    }
+
+    #[test]
+    fn mob_physics_steps_up_one_block_ledge() {
+        let mut pos = [0.5, 1.0, 0.5];
+        let mut vel = [0.0; 3];
+        let mut on_ground = true;
+        // Solid floor at y<=0, plus a 1-block step at x>=1, y==1.
+        let solid = |x: i32, y: i32, _z: i32| y <= 0 || (x >= 1 && y == 1);
+        for _ in 0..15 {
+            step_mob_physics(&mut pos, &mut vel, &mut on_ground, [0.1, 0.0], 0.3, 1.95, &solid);
+        }
+        assert!(pos[0] > 1.0, "mob should have stepped onto ledge: pos={pos:?}");
+        assert!((pos[1] - 2.0).abs() < 1e-6, "y={}", pos[1]);
+    }
+
+    #[test]
+    fn peaceful_difficulty_despawns_hostiles_on_tick() {
+        let world = Arc::new(
+            World::open(WorldConfig {
+                path: std::env::temp_dir().join(format!("rustmc-peaceful-{}", rand::random::<u64>())),
+                ..WorldConfig::default()
+            })
+            .unwrap(),
+        );
+        let players = Arc::new(PlayerRegistry::new());
+        let game = GameState::in_memory(LevelState {
+            difficulty: crate::game_state::Difficulty::Peaceful,
+            ..LevelState::default()
+        });
+        let entities = EntityManager::with_game(players, world.clone(), game);
+        let zombie = entities.spawn_mob(MobKind::Zombie, [0.5, 65.0, 0.5], true);
+        let cow = entities.spawn_mob(MobKind::Cow, [2.5, 65.0, 0.5], true);
+        entities.tick();
+        assert!(entities.get(zombie).is_none());
+        assert!(entities.get(cow).is_some());
+        let _ = std::fs::remove_dir_all(world.root());
+    }
+
+    #[test]
+    fn mob_spawn_and_rotation_packets_sent_to_viewers() {
+        let (entities, players) = manager();
+        let pid = players.allocate_entity_id();
+        let mut rx = players
+            .join(JoinInfo {
+                entity_id: pid,
+                uuid: Uuid::from_u128(55),
+                username: "Watcher".into(),
+                properties: Vec::new(),
+                game_mode: 0,
+                x: 10.0,
+                y: 65.0,
+                z: 0.5,
+                yaw: 0.0,
+                pitch: 0.0,
+            })
+            .unwrap();
+        let zombie = entities.spawn_mob(MobKind::Zombie, [0.5, 65.0, 0.5], true);
+        entities.tick();
+        // Viewer should receive Spawn Entity, Head Rotation, and Metadata on first tick.
+        let mut ids = Vec::new();
+        while let Ok(pkt) = rx.try_recv() {
+            ids.push(pkt.id);
+        }
+        assert!(ids.contains(&play::SERVER_SPAWN_ENTITY_ID));
+        assert!(ids.contains(&play::SERVER_ENTITY_HEAD_ROTATION_ID));
+        assert!(ids.contains(&play::SERVER_ENTITY_METADATA_ID));
+
+        // On subsequent ticks as zombie chases player along +X, viewer receives move/look + head rotation.
+        entities.tick();
+        let mut move_ids = Vec::new();
+        while let Ok(pkt) = rx.try_recv() {
+            move_ids.push(pkt.id);
+        }
+        assert!(
+            move_ids.contains(&play::SERVER_ENTITY_MOVE_LOOK_ID)
+                || move_ids.contains(&play::SERVER_REL_ENTITY_MOVE_ID)
+                || move_ids.contains(&play::SERVER_ENTITY_LOOK_ID),
+            "expected movement/rotation packet, got {move_ids:?}"
+        );
+        let z = entities.get(zombie).unwrap();
+        assert!(z.pos[0] > 0.5, "zombie should move toward +X player: pos={:?}", z.pos);
     }
 }
 

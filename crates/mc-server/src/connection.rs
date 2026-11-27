@@ -520,6 +520,7 @@ async fn handle_play(
     let cmd_ctx = commands::CommandContext {
         config: config.clone(),
         players: players.clone(),
+        entities: entities.clone(),
         game: game.clone(),
         admin: admin.clone(),
         shutdown,
@@ -711,6 +712,17 @@ async fn handle_play(
                                                 "death.attack.player",
                                                 vec![Text::plain(profile.username.clone()), Text::plain(attacker.name.clone())],
                                             ),
+                                            (Some(attacker), crate::combat::DamageSource::MobAttack) => Text::translate(
+                                                "death.attack.mob",
+                                                vec![Text::plain(profile.username.clone()), Text::plain(attacker.name.clone())],
+                                            ),
+                                            (Some(attacker), crate::combat::DamageSource::Explosion) => Text::translate(
+                                                "death.attack.explosion.player",
+                                                vec![Text::plain(profile.username.clone()), Text::plain(attacker.name.clone())],
+                                            ),
+                                            (None, crate::combat::DamageSource::Explosion) => {
+                                                chat::death_component(&profile.username, "death.attack.explosion")
+                                            }
                                             _ => chat::death_component(&profile.username, "death.attack.generic"),
                                         };
                                         let death_nbt = death_text.to_nbt();

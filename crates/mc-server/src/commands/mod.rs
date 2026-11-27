@@ -18,6 +18,7 @@ use crate::{
     Config,
     admin::AdminStore,
     chat,
+    entities::EntityManager,
     game_state::GameState,
     players::{PlayerRegistry, PlayerSnapshot},
     text::{Color, Text},
@@ -30,6 +31,7 @@ pub use tree::{commands_packet, suggest};
 pub struct CommandContext {
     pub config: Arc<Config>,
     pub players: Arc<PlayerRegistry>,
+    pub entities: Arc<EntityManager>,
     pub game: Arc<GameState>,
     pub admin: Arc<AdminStore>,
     pub shutdown: watch::Sender<bool>,
@@ -228,6 +230,13 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         usage: "clear [player]",
         summary: "Clear a player's inventory",
     },
+    CommandSpec {
+        name: "summon",
+        aliases: &[],
+        min_level: 2,
+        usage: "summon <entity> [x y z]",
+        summary: "Summon an entity",
+    },
     // Level 3 (admin)
     CommandSpec {
         name: "kick",
@@ -397,6 +406,7 @@ pub async fn dispatch(
         "gamerule" => gameplay::cmd_gamerule(ctx, args),
         "say" => gameplay::cmd_say(ctx, sender, stripped, &tokens),
         "clear" => gameplay::cmd_clear(ctx, sender, args),
+        "summon" => gameplay::cmd_summon(ctx, sender, args),
         "kick" => admin::cmd_kick(ctx, stripped, &tokens),
         "ban" => admin::cmd_ban(ctx, sender, stripped, &tokens),
         "ban-ip" => admin::cmd_ban_ip(ctx, sender, stripped, &tokens),
@@ -460,10 +470,21 @@ mod tests {
 
     fn test_ctx() -> (CommandContext, watch::Receiver<bool>) {
         let (shutdown, shutdown_rx) = watch::channel(false);
+        let players = Arc::new(PlayerRegistry::new());
+        let game = GameState::in_memory(LevelState::default());
+        let world = Arc::new(
+            crate::world::World::open(crate::config::WorldConfig {
+                path: std::env::temp_dir().join(format!("rustmc-cmd-{}", rand::random::<u64>())),
+                ..crate::config::WorldConfig::default()
+            })
+            .unwrap(),
+        );
+        let entities = EntityManager::with_game(players.clone(), world, game.clone());
         let ctx = CommandContext {
             config: Arc::new(Config::default()),
-            players: Arc::new(PlayerRegistry::new()),
-            game: GameState::in_memory(LevelState::default()),
+            players,
+            entities,
+            game,
             admin: AdminStore::in_memory(false, 4),
             shutdown,
         };
@@ -701,5 +722,61 @@ mod tests {
         let (_, _, gm_matches) = suggest(&ctx, &CommandSender::Console, "/gamemode c");
         assert_eq!(gm_matches.len(), 1);
         assert_eq!(gm_matches[0].text, "creative");
+
+        let (_, _, mob_matches) = suggest(&ctx, &CommandSender::Console, "/summon c");
+        let mob_names: Vec<&str> = mob_matches.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(mob_names, vec!["chicken", "cow", "creeper"]);
+    }
+
+    #[tokio::test]
+    async fn summon_command_parses_entities_coords_and_permissions() {
+        let (ctx, _) = test_ctx();
+        let (alice_id, alice_uuid, _, _) = join_player(&ctx, "Alice", 1, "127.0.0.1");
+        let player_lvl0 = CommandSender::Player {
+            entity_id: alice_id,
+            uuid: alice_uuid,
+            username: "Alice".into(),
+            permission_level: 0,
+        };
+        let player_lvl2 = CommandSender::Player {
+            entity_id: alice_id,
+            uuid: alice_uuid,
+            username: "Alice".into(),
+            permission_level: 2,
+        };
+
+        // Level 0 denied; tree hides summon at level 0 and exposes it at level 2.
+        assert!(dispatch(&ctx, &player_lvl0, "summon cow").await[0].is_error);
+        let tree0 = build_command_tree(0);
+        let tree2 = build_command_tree(2);
+        let has_summon = |nodes: &[mc_protocol::play::CommandNode]| {
+            nodes[0].children.iter().any(|&idx| {
+                matches!(&nodes[idx as usize].kind, CommandNodeKind::Literal { name } if name == "summon")
+            })
+        };
+        assert!(!has_summon(&tree0));
+        assert!(has_summon(&tree2));
+
+        // Default position = player position (10, 65, -20).
+        let out = dispatch(&ctx, &player_lvl2, "summon minecraft:cow").await;
+        assert!(!out[0].is_error, "{}", out[0].plain);
+        assert_eq!(ctx.entities.len(), 1);
+        let nearby = ctx.entities.nearby([10.0, 65.0, -20.0], 0.1);
+        assert_eq!(nearby.len(), 1);
+
+        // Relative coordinates (~2 ~1 ~-3 -> 12, 66, -23).
+        let out = dispatch(&ctx, &player_lvl2, "summon sheep ~2 ~1 ~-3").await;
+        assert!(!out[0].is_error, "{}", out[0].plain);
+        assert_eq!(ctx.entities.nearby([12.0, 66.0, -23.0], 0.1).len(), 1);
+
+        // Console requires explicit coordinates.
+        assert!(dispatch(&ctx, &CommandSender::Console, "summon zombie").await[0].is_error);
+        let out = dispatch(&ctx, &CommandSender::Console, "summon zombie 5 65 5").await;
+        assert!(!out[0].is_error, "{}", out[0].plain);
+        assert_eq!(ctx.entities.nearby([5.0, 65.0, 5.0], 0.1).len(), 1);
+
+        // Invalid entity name or wrong arg count fails cleanly.
+        assert!(dispatch(&ctx, &player_lvl2, "summon dragon").await[0].is_error);
+        assert!(dispatch(&ctx, &player_lvl2, "summon cow 1 2").await[0].is_error);
     }
 }

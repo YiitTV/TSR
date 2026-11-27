@@ -65,7 +65,7 @@ impl Server {
             config: Arc::new(config),
             login,
             world: world.clone(),
-            entities: EntityManager::new(players.clone(), world.clone()),
+            entities: EntityManager::with_game(players.clone(), world.clone(), game.clone()),
             players,
             game,
             admin,
@@ -89,6 +89,7 @@ impl Server {
         let console_ctx = CommandContext {
             config: self.config.clone(),
             players: self.players.clone(),
+            entities: self.entities.clone(),
             game: self.game.clone(),
             admin: self.admin.clone(),
             shutdown: shutdown_tx.clone(),

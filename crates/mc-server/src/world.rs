@@ -317,7 +317,7 @@ impl World {
             .unwrap_or_else(|| terrain::block_at(x, y, z)))
     }
 
-    fn set_block_sync(&self, x: i32, y: i32, z: i32, state: u32) -> Result<u32, WorldError> {
+    pub(crate) fn set_block_sync(&self, x: i32, y: i32, z: i32, state: u32) -> Result<u32, WorldError> {
         validate_block_position(x, y, z)?;
         let chunk_key = (x.div_euclid(16), z.div_euclid(16));
         let local = (x.rem_euclid(16), y, z.rem_euclid(16));

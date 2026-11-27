@@ -278,6 +278,16 @@ pub fn build_command_tree(permission_level: u8) -> Vec<CommandNode> {
             true,
             Some(ASK_SERVER),
         );
+
+        let summon = b.literal(root, "summon", false);
+        let summon_entity = b.arg(
+            summon,
+            "entity",
+            ArgumentParser::ResourceLocation,
+            true,
+            Some(ASK_SERVER),
+        );
+        b.arg(summon_entity, "pos", ArgumentParser::Vec3, true, None);
     }
 
     // ---- Level 3: admin ----
@@ -478,6 +488,16 @@ pub fn suggest(
                 candidates.extend(items::suggest_items(current_prefix, 64));
             }
             ("clear", 1) if level >= 2 => candidates.extend(online_names()),
+            ("summon", 1) if level >= 2 => {
+                let with_ns = current_prefix.contains(':');
+                for kind in crate::mobs::MobKind::ALL {
+                    if with_ns {
+                        candidates.push(format!("minecraft:{}", kind.name()));
+                    } else {
+                        candidates.push(kind.name().to_owned());
+                    }
+                }
+            }
             ("time", 1) if level >= 2 => {
                 candidates.extend(["set", "add", "query"].into_iter().map(str::to_owned));
             }

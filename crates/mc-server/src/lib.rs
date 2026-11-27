@@ -12,6 +12,7 @@ mod connection;
 mod game_state;
 mod interact;
 mod inventory;
+mod mobs;
 mod placement;
 mod recipes;
 #[rustfmt::skip]

@@ -36,6 +36,10 @@ pub const ANIMATION_CRITICAL_HIT: u8 = 4;
 
 /// Index of `minecraft:player_attack` in the synced damage_type registry.
 pub const DAMAGE_TYPE_PLAYER_ATTACK: i32 = 34;
+/// Index of `minecraft:mob_attack` in the synced damage_type registry.
+pub const DAMAGE_TYPE_MOB_ATTACK: i32 = 28;
+/// Index of `minecraft:explosion` in the synced damage_type registry.
+pub const DAMAGE_TYPE_EXPLOSION: i32 = 9;
 /// Index of `minecraft:generic` in the synced damage_type registry.
 pub const DAMAGE_TYPE_GENERIC: i32 = 18;
 
@@ -320,6 +324,8 @@ pub fn attack_knockbacks(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DamageSource {
     PlayerAttack,
+    MobAttack,
+    Explosion,
     Generic,
 }
 
@@ -327,6 +333,8 @@ impl DamageSource {
     pub fn type_id(self) -> i32 {
         match self {
             DamageSource::PlayerAttack => DAMAGE_TYPE_PLAYER_ATTACK,
+            DamageSource::MobAttack => DAMAGE_TYPE_MOB_ATTACK,
+            DamageSource::Explosion => DAMAGE_TYPE_EXPLOSION,
             DamageSource::Generic => DAMAGE_TYPE_GENERIC,
         }
     }
@@ -339,14 +347,25 @@ pub struct Attacker {
     pub pos: [f64; 3],
 }
 
-/// Whether `target` (feet position, 0.6 x 1.8 box) is within reach of `eye`.
-pub fn within_reach(eye: [f64; 3], target: [f64; 3], creative: bool) -> bool {
+/// Whether `target` (feet position, `2*half_width` x `height` box) is within reach of `eye`.
+pub fn within_reach_box(
+    eye: [f64; 3],
+    target: [f64; 3],
+    half_width: f64,
+    height: f64,
+    creative: bool,
+) -> bool {
     let limit = if creative { CREATIVE_REACH } else { SURVIVAL_REACH };
-    let nx = eye[0].clamp(target[0] - 0.3, target[0] + 0.3);
-    let ny = eye[1].clamp(target[1], target[1] + 1.8);
-    let nz = eye[2].clamp(target[2] - 0.3, target[2] + 0.3);
+    let nx = eye[0].clamp(target[0] - half_width, target[0] + half_width);
+    let ny = eye[1].clamp(target[1], target[1] + height);
+    let nz = eye[2].clamp(target[2] - half_width, target[2] + half_width);
     let d = (eye[0] - nx).powi(2) + (eye[1] - ny).powi(2) + (eye[2] - nz).powi(2);
     d <= limit * limit
+}
+
+/// Whether `target` (feet position, 0.6 x 1.8 box) is within reach of `eye`.
+pub fn within_reach(eye: [f64; 3], target: [f64; 3], creative: bool) -> bool {
+    within_reach_box(eye, target, 0.3, 1.8, creative)
 }
 
 /// Damage Event (`0x19`).
@@ -375,7 +394,7 @@ pub struct EntityHit {
 /// entity does not exist, is an item, or the hit was absorbed.
 pub fn hurt_entity(entities: &EntityManager, id: i32, amount: f32, now: u64) -> Option<EntityHit> {
     let snapshot = entities.get(id)?;
-    if matches!(snapshot.kind, EntityKind::Item { .. }) {
+    if matches!(snapshot.kind, EntityKind::Item { .. }) || entities.is_dying(id) {
         return None;
     }
     let applied = {
@@ -456,7 +475,16 @@ pub fn handle_attack(
             }
         }
     } else if let Some(entity) = entities.get(target) {
-        if matches!(entity.kind, EntityKind::Item { .. }) || !within_reach(eye, entity.pos, creative) {
+        if matches!(entity.kind, EntityKind::Item { .. })
+            || entities.is_dying(target)
+            || !within_reach_box(
+                eye,
+                entity.pos,
+                entity.kind.half_width(),
+                entity.kind.height(),
+                creative,
+            )
+        {
             return false;
         }
         let viewers = entities.viewers_of(target);
@@ -655,6 +683,8 @@ mod tests {
             .find(|(name, _)| *name == "minecraft:damage_type")
             .unwrap();
         assert_eq!(entries[DAMAGE_TYPE_PLAYER_ATTACK as usize], "minecraft:player_attack");
+        assert_eq!(entries[DAMAGE_TYPE_MOB_ATTACK as usize], "minecraft:mob_attack");
+        assert_eq!(entries[DAMAGE_TYPE_EXPLOSION as usize], "minecraft:explosion");
         assert_eq!(entries[DAMAGE_TYPE_GENERIC as usize], "minecraft:generic");
     }
 }

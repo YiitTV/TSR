@@ -267,6 +267,8 @@ pub const RULE_FALL_DAMAGE: &str = "fallDamage";
 pub const RULE_IMMEDIATE_RESPAWN: &str = "doImmediateRespawn";
 pub const RULE_SHOW_DEATH_MESSAGES: &str = "showDeathMessages";
 pub const RULE_SPAWN_RADIUS: &str = "spawnRadius";
+pub const RULE_DO_MOB_SPAWNING: &str = "doMobSpawning";
+pub const RULE_MOB_GRIEFING: &str = "mobGriefing";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -293,6 +295,8 @@ const RULE_DEFAULTS: &[(&str, GameRuleValue)] = &[
     (RULE_IMMEDIATE_RESPAWN, GameRuleValue::Bool(false)),
     (RULE_SHOW_DEATH_MESSAGES, GameRuleValue::Bool(true)),
     (RULE_SPAWN_RADIUS, GameRuleValue::Int(10)),
+    (RULE_DO_MOB_SPAWNING, GameRuleValue::Bool(true)),
+    (RULE_MOB_GRIEFING, GameRuleValue::Bool(true)),
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
@@ -429,6 +433,12 @@ impl GameRules {
             Some(GameRuleValue::Int(value)) => value,
             _ => 10,
         }
+    }
+    pub fn do_mob_spawning(&self) -> bool {
+        self.bool(RULE_DO_MOB_SPAWNING)
+    }
+    pub fn mob_griefing(&self) -> bool {
+        self.bool(RULE_MOB_GRIEFING)
     }
 }
 
@@ -945,7 +955,9 @@ mod tests {
             })
         );
         assert_eq!(rules.get("do_weather_cycle"), Some(GameRuleValue::Bool(true)));
-        assert_eq!(GameRules::names().count(), 8);
+        assert!(rules.do_mob_spawning());
+        assert!(rules.mob_griefing());
+        assert_eq!(GameRules::names().count(), 10);
     }
 
     #[test]

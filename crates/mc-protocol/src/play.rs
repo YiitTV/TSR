@@ -494,6 +494,7 @@ pub fn encode_abilities_flags(flags: i8) -> Vec<u8> {
 pub const SERVER_SPAWN_ENTITY_ID: i32 = 0x01;
 pub const SERVER_ANIMATION_ID: i32 = 0x02;
 pub const SERVER_SYNC_ENTITY_POSITION_ID: i32 = 0x23;
+pub const SERVER_EXPLOSION_ID: i32 = 0x24;
 pub const SERVER_REL_ENTITY_MOVE_ID: i32 = 0x33;
 pub const SERVER_ENTITY_MOVE_LOOK_ID: i32 = 0x34;
 pub const SERVER_ENTITY_LOOK_ID: i32 = 0x36;
@@ -1433,6 +1434,40 @@ pub fn encode_entity_status(entity_id: i32, status: i8) -> Vec<u8> {
     writer.into_inner()
 }
 
+/// Explosion (`0x24`, protocol 774): center, radius, affected block count,
+/// optional player knockback, `explosion_emitter` particle (id 22), inline
+/// `minecraft:entity.generic.explode` sound event, empty block particle list.
+pub fn encode_explosion(
+    center: [f64; 3],
+    radius: f32,
+    block_count: i32,
+    player_knockback: Option<[f64; 3]>,
+) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    for c in center {
+        writer.put_f64(c);
+    }
+    writer.put_f32(radius);
+    writer.put_i32(block_count);
+    match player_knockback {
+        Some(v) => {
+            writer.put_bool(true);
+            for c in v {
+                writer.put_f64(c);
+            }
+        }
+        None => writer.put_bool(false),
+    }
+    writer.put_varint(22); // Particle: explosion_emitter (void payload)
+    writer.put_varint(0); // ItemSoundHolder: inline SoundEvent
+    writer
+        .put_string("minecraft:entity.generic.explode", crate::MAX_STRING_CHARS)
+        .expect("valid sound identifier");
+    writer.put_bool(false); // no fixed range
+    writer.put_varint(0); // blockParticles: empty array
+    writer.into_inner()
+}
+
 /// Serverbound Chat Command (`0x06` in protocol 774).
 pub fn decode_chat_command(payload: &[u8]) -> Result<String, CodecError> {
     let mut reader = PacketReader::new(payload);
@@ -1571,6 +1606,7 @@ pub enum ArgumentParser {
     Vec3,
     ItemStack,
     Message,
+    ResourceLocation,
     GameMode,
     Time { min: i32 },
 }
@@ -1589,6 +1625,7 @@ impl ArgumentParser {
             Self::Vec3 => 10,
             Self::ItemStack => 14,
             Self::Message => 20,
+            Self::ResourceLocation => 36,
             Self::GameMode => 42,
             Self::Time { .. } => 43,
         }
@@ -1602,6 +1639,7 @@ impl ArgumentParser {
             | Self::Vec3
             | Self::ItemStack
             | Self::Message
+            | Self::ResourceLocation
             | Self::GameMode => {}
             Self::Float { min, max } => {
                 let flags = u8::from(min.is_some()) | (u8::from(max.is_some()) << 1);
@@ -2013,5 +2051,25 @@ mod command_packet_tests {
         assert_eq!(r.read_varint().unwrap(), 14);
         assert_eq!(r.read_varint().unwrap(), 0);
         r.finish().unwrap();
+    }
+
+    #[test]
+    fn encodes_explosion_and_resource_location_parser() {
+        let exp = encode_explosion([1.0, 65.0, -2.0], 3.0, 12, None);
+        let mut r = PacketReader::new(&exp);
+        assert_eq!(r.read_f64().unwrap(), 1.0);
+        assert_eq!(r.read_f64().unwrap(), 65.0);
+        assert_eq!(r.read_f64().unwrap(), -2.0);
+        assert_eq!(r.read_f32().unwrap(), 3.0);
+        assert_eq!(r.read_i32().unwrap(), 12);
+        assert!(!r.read_bool().unwrap());
+        assert_eq!(r.read_varint().unwrap(), 22);
+        assert_eq!(r.read_varint().unwrap(), 0);
+        assert_eq!(r.read_string(64).unwrap(), "minecraft:entity.generic.explode");
+        assert!(!r.read_bool().unwrap());
+        assert_eq!(r.read_varint().unwrap(), 0);
+        r.finish().unwrap();
+
+        assert_eq!(ArgumentParser::ResourceLocation.id(), 36);
     }
 }

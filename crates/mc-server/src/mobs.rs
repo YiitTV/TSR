@@ -1,0 +1,1335 @@
+//! Basic passive and hostile mobs: definitions, metadata, simple AI, natural
+//! spawning/despawning, creeper explosions, and death loot.
+//!
+//! Entity type ids, hitbox widths/heights, and metadata indexes are verified
+//! against PrismarineJS/minecraft-data `pc/1.21.11` (`entities.json`,
+//! `items.json`, `protocol.json`, protocol 774).
+//!
+//! Note: skeletons currently use a melee-only fallback (no arrow projectiles).
+
+use mc_protocol::{codec::PacketWriter, play};
+use rand::Rng;
+
+use crate::{
+    blocks,
+    combat::{Attacker, DamageSource, Knockback},
+    inventory::ItemStack,
+    players::{Packet, PlayerCommand, PlayerRegistry, PlayerSnapshot},
+    terrain,
+    world::World,
+    game_state::Difficulty,
+};
+
+// ---------------------------------------------------------------------------
+// Constants (verified against 1.21.11 entities.json / items.json / protocol.json)
+// ---------------------------------------------------------------------------
+
+pub const ENTITY_TYPE_CHICKEN: i32 = 26;
+pub const ENTITY_TYPE_COW: i32 = 30;
+pub const ENTITY_TYPE_CREEPER: i32 = 32;
+pub const ENTITY_TYPE_PIG: i32 = 100;
+pub const ENTITY_TYPE_SHEEP: i32 = 111;
+pub const ENTITY_TYPE_SKELETON: i32 = 115;
+pub const ENTITY_TYPE_SPIDER: i32 = 124;
+pub const ENTITY_TYPE_ZOMBIE: i32 = 150;
+
+/// `LivingEntity` health metadata index (serializer 3 = float).
+pub const META_LIVING_HEALTH: u8 = 9;
+/// `Creeper` swell direction metadata index (serializer 1 = varint: -1 idle, 1 fusing).
+pub const META_CREEPER_SWELL_DIR: u8 = 16;
+/// `Sheep` wool byte metadata index (serializer 0 = byte: color 0..15 | sheared 0x10).
+pub const META_SHEEP_WOOL: u8 = 17;
+
+pub const SERIALIZER_BYTE: i32 = 0;
+pub const SERIALIZER_INT: i32 = 1;
+pub const SERIALIZER_FLOAT: i32 = 3;
+
+// Item ids from 1.21.11 items.json.
+pub const ITEM_WHITE_WOOL: u32 = 213;
+pub const ITEM_ARROW: u32 = 895;
+pub const ITEM_STRING: u32 = 948;
+pub const ITEM_FEATHER: u32 = 949;
+pub const ITEM_GUNPOWDER: u32 = 950;
+pub const ITEM_PORKCHOP: u32 = 983;
+pub const ITEM_LEATHER: u32 = 1017;
+pub const ITEM_BONE: u32 = 1083;
+pub const ITEM_BEEF: u32 = 1110;
+pub const ITEM_CHICKEN: u32 = 1112;
+pub const ITEM_ROTTEN_FLESH: u32 = 1114;
+pub const ITEM_MUTTON: u32 = 1264;
+
+pub const PASSIVE_CAP_PER_PLAYER: usize = 10;
+pub const HOSTILE_CAP_PER_PLAYER: usize = 15;
+pub const PASSIVE_MIN_SPAWN_DIST: f64 = 16.0;
+pub const PASSIVE_MAX_SPAWN_DIST: f64 = 48.0;
+pub const HOSTILE_MIN_SPAWN_DIST: f64 = 24.0;
+pub const HOSTILE_MAX_SPAWN_DIST: f64 = 64.0;
+pub const HOSTILE_DESPAWN_RANGE: f64 = 128.0;
+
+pub const AGGRO_RANGE: f64 = 16.0;
+pub const ATTACK_COOLDOWN_TICKS: u16 = 20;
+pub const PANIC_DURATION_TICKS: u16 = 100;
+pub const DEATH_REMOVE_TICKS: u8 = 20;
+
+pub const CREEPER_FUSE_START_RANGE: f64 = 3.0;
+pub const CREEPER_FUSE_CANCEL_RANGE: f64 = 7.0;
+pub const CREEPER_FUSE_TICKS: u8 = 30;
+pub const CREEPER_EXPLOSION_RADIUS: f32 = 3.0;
+
+/// Living entity gravity (blocks/tick^2) for mobs.
+pub const MOB_GRAVITY: f64 = 0.08;
+pub const MOB_DRAG: f64 = 0.98;
+pub const MOB_GROUND_FRICTION: f64 = 0.6;
+
+/// Night window for hostile spawning (ticks within 0..24000).
+pub const NIGHT_START: i64 = 13_000;
+pub const NIGHT_END: i64 = 23_000;
+
+const PASSIVE_SPAWN_INTERVAL: u64 = 200;
+const HOSTILE_SPAWN_INTERVAL: u64 = 20;
+
+// ---------------------------------------------------------------------------
+// Mob kind definitions
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum MobKind {
+    Cow,
+    Pig,
+    Sheep,
+    Chicken,
+    Zombie,
+    Skeleton,
+    Creeper,
+    Spider,
+}
+
+impl MobKind {
+    pub const ALL: &'static [MobKind] = &[
+        MobKind::Cow,
+        MobKind::Pig,
+        MobKind::Sheep,
+        MobKind::Chicken,
+        MobKind::Zombie,
+        MobKind::Skeleton,
+        MobKind::Creeper,
+        MobKind::Spider,
+    ];
+
+    pub const PASSIVE: &'static [MobKind] = &[
+        MobKind::Cow,
+        MobKind::Pig,
+        MobKind::Sheep,
+        MobKind::Chicken,
+    ];
+
+    pub const HOSTILE: &'static [MobKind] = &[
+        MobKind::Zombie,
+        MobKind::Skeleton,
+        MobKind::Creeper,
+        MobKind::Spider,
+    ];
+
+    /// Parses a mob identifier (`cow`, `minecraft:cow`, case-insensitive).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        let name = trimmed.strip_prefix("minecraft:").unwrap_or(&trimmed);
+        match name {
+            "cow" => Some(Self::Cow),
+            "pig" => Some(Self::Pig),
+            "sheep" => Some(Self::Sheep),
+            "chicken" => Some(Self::Chicken),
+            "zombie" => Some(Self::Zombie),
+            "skeleton" => Some(Self::Skeleton),
+            "creeper" => Some(Self::Creeper),
+            "spider" => Some(Self::Spider),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cow => "cow",
+            Self::Pig => "pig",
+            Self::Sheep => "sheep",
+            Self::Chicken => "chicken",
+            Self::Zombie => "zombie",
+            Self::Skeleton => "skeleton",
+            Self::Creeper => "creeper",
+            Self::Spider => "spider",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Cow => "Cow",
+            Self::Pig => "Pig",
+            Self::Sheep => "Sheep",
+            Self::Chicken => "Chicken",
+            Self::Zombie => "Zombie",
+            Self::Skeleton => "Skeleton",
+            Self::Creeper => "Creeper",
+            Self::Spider => "Spider",
+        }
+    }
+
+    pub fn type_id(self) -> i32 {
+        match self {
+            Self::Cow => ENTITY_TYPE_COW,
+            Self::Pig => ENTITY_TYPE_PIG,
+            Self::Sheep => ENTITY_TYPE_SHEEP,
+            Self::Chicken => ENTITY_TYPE_CHICKEN,
+            Self::Zombie => ENTITY_TYPE_ZOMBIE,
+            Self::Skeleton => ENTITY_TYPE_SKELETON,
+            Self::Creeper => ENTITY_TYPE_CREEPER,
+            Self::Spider => ENTITY_TYPE_SPIDER,
+        }
+    }
+
+    /// Hitbox width from 1.21.11 `entities.json`.
+    pub fn width(self) -> f64 {
+        match self {
+            Self::Chicken => 0.4,
+            Self::Cow | Self::Pig | Self::Sheep => 0.9,
+            Self::Zombie | Self::Skeleton | Self::Creeper => 0.6,
+            Self::Spider => 1.4,
+        }
+    }
+
+    /// Hitbox height from 1.21.11 `entities.json`.
+    pub fn height(self) -> f64 {
+        match self {
+            Self::Chicken => 0.7,
+            Self::Cow => 1.4,
+            Self::Pig => 0.9,
+            Self::Sheep => 1.3,
+            Self::Zombie => 1.95,
+            Self::Skeleton => 1.99,
+            Self::Creeper => 1.7,
+            Self::Spider => 0.9,
+        }
+    }
+
+    pub fn half_width(self) -> f64 {
+        self.width() * 0.5
+    }
+
+    pub fn max_health(self) -> f32 {
+        match self {
+            Self::Cow | Self::Pig => 10.0,
+            Self::Sheep => 8.0,
+            Self::Chicken => 4.0,
+            Self::Zombie | Self::Skeleton | Self::Creeper => 20.0,
+            Self::Spider => 16.0,
+        }
+    }
+
+    pub fn is_hostile(self) -> bool {
+        matches!(
+            self,
+            Self::Zombie | Self::Skeleton | Self::Creeper | Self::Spider
+        )
+    }
+
+    pub fn is_passive(self) -> bool {
+        !self.is_hostile()
+    }
+
+    pub fn burns_in_daylight(self) -> bool {
+        matches!(self, Self::Zombie | Self::Skeleton)
+    }
+
+    /// Walk speed in blocks per tick.
+    pub fn walk_speed(self) -> f64 {
+        match self {
+            Self::Cow | Self::Pig | Self::Sheep => 0.09,
+            Self::Chicken => 0.10,
+            Self::Zombie | Self::Creeper => 0.115,
+            Self::Skeleton => 0.12,
+            Self::Spider => 0.15,
+        }
+    }
+
+    /// Panic speed in blocks per tick (passive mobs after being hurt).
+    pub fn panic_speed(self) -> f64 {
+        self.walk_speed() * 1.9
+    }
+
+    /// Base melee damage on Normal difficulty.
+    pub fn base_melee_damage(self) -> f32 {
+        match self {
+            Self::Zombie => 3.0,
+            Self::Skeleton | Self::Spider => 2.0,
+            _ => 0.0,
+        }
+    }
+
+    pub fn melee_damage(self, difficulty: Difficulty) -> f32 {
+        scale_mob_damage(self.base_melee_damage(), difficulty)
+    }
+
+    pub fn melee_range(self) -> f64 {
+        (self.half_width() + 1.5).max(2.0)
+    }
+}
+
+/// Vanilla-like difficulty damage scaling:
+/// - Peaceful: 0
+/// - Easy: `min(base * 0.5 + 1.0, base)`
+/// - Normal: `base`
+/// - Hard: `base * 1.5`
+pub fn scale_mob_damage(base_normal: f32, difficulty: Difficulty) -> f32 {
+    if base_normal <= 0.0 {
+        return 0.0;
+    }
+    match difficulty {
+        Difficulty::Peaceful => 0.0,
+        Difficulty::Easy => (base_normal * 0.5 + 1.0).min(base_normal),
+        Difficulty::Normal => base_normal,
+        Difficulty::Hard => base_normal * 1.5,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-mob runtime state
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MobState {
+    pub kind: MobKind,
+    /// Persistent mobs (e.g. from `/summon`) do not despawn from distance or
+    /// daylight (they still despawn in Peaceful difficulty).
+    pub persistent: bool,
+    pub wander_ticks: u16,
+    pub move_yaw: f32,
+    pub wandering: bool,
+    pub panic_ticks: u16,
+    pub attack_cooldown: u16,
+    /// Creeper fuse counter (`0..=CREEPER_FUSE_TICKS`).
+    pub fuse: u8,
+    /// Whether `swell_dir = 1` metadata has been sent to viewers.
+    pub swelling: bool,
+    /// Sheep wool color (0 = white, unsheared).
+    pub wool_color: u8,
+}
+
+impl MobState {
+    pub fn new(kind: MobKind, persistent: bool) -> Self {
+        Self {
+            kind,
+            persistent,
+            wander_ticks: 20,
+            move_yaw: 0.0,
+            wandering: false,
+            panic_ticks: 0,
+            attack_cooldown: 0,
+            fuse: 0,
+            swelling: false,
+            wool_color: 0,
+        }
+    }
+
+    /// Reacts to taking non-lethal damage.
+    pub fn on_hurt(&mut self, rng: &mut impl Rng) {
+        if self.kind.is_passive() {
+            self.panic_ticks = PANIC_DURATION_TICKS;
+            self.move_yaw = rng.gen_range(-180.0_f32..180.0_f32);
+            self.wandering = true;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metadata encoding (Set Entity Metadata 0x61)
+// ---------------------------------------------------------------------------
+
+/// Encodes initial metadata for a mob (health, plus sheep wool color or creeper swell).
+pub fn encode_mob_spawn_metadata(id: i32, mob: &MobState, health: f32) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_varint(id);
+    // Index 9: LivingEntity health (float, serializer 3)
+    writer.put_u8(META_LIVING_HEALTH);
+    writer.put_varint(SERIALIZER_FLOAT);
+    writer.put_f32(health);
+    if mob.kind == MobKind::Sheep {
+        // Index 17: Sheep wool color + sheared bit (byte, serializer 0)
+        writer.put_u8(META_SHEEP_WOOL);
+        writer.put_varint(SERIALIZER_BYTE);
+        writer.put_i8((mob.wool_color & 0x0f) as i8);
+    } else if mob.kind == MobKind::Creeper && mob.swelling {
+        // Index 16: Creeper swell_dir (varint, serializer 1)
+        writer.put_u8(META_CREEPER_SWELL_DIR);
+        writer.put_varint(SERIALIZER_INT);
+        writer.put_varint(1);
+    }
+    writer.put_u8(0xff);
+    writer.into_inner()
+}
+
+/// Encodes only the health metadata entry (index 9, float).
+pub fn encode_health_metadata(id: i32, health: f32) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_varint(id);
+    writer.put_u8(META_LIVING_HEALTH);
+    writer.put_varint(SERIALIZER_FLOAT);
+    writer.put_f32(health);
+    writer.put_u8(0xff);
+    writer.into_inner()
+}
+
+/// Encodes creeper swell state (index 16, varint: 1 = fusing, -1 = idle).
+pub fn encode_creeper_swell_metadata(id: i32, swelling: bool) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_varint(id);
+    writer.put_u8(META_CREEPER_SWELL_DIR);
+    writer.put_varint(SERIALIZER_INT);
+    writer.put_varint(if swelling { 1 } else { -1 });
+    writer.put_u8(0xff);
+    writer.into_inner()
+}
+
+// ---------------------------------------------------------------------------
+// Loot drops
+// ---------------------------------------------------------------------------
+
+/// Rolls death loot stacks for `kind`.
+pub fn roll_loot(kind: MobKind, rng: &mut impl Rng) -> Vec<ItemStack> {
+    let mut out = Vec::new();
+    let mut push = |item_id: u32, min: u8, max: u8| {
+        let count = if min == max {
+            min
+        } else {
+            rng.gen_range(min..=max)
+        };
+        if count > 0 {
+            out.push(ItemStack::new(item_id, count));
+        }
+    };
+    match kind {
+        MobKind::Cow => {
+            push(ITEM_BEEF, 1, 3);
+            push(ITEM_LEATHER, 0, 2);
+        }
+        MobKind::Pig => {
+            push(ITEM_PORKCHOP, 1, 3);
+        }
+        MobKind::Sheep => {
+            push(ITEM_WHITE_WOOL, 1, 1);
+            push(ITEM_MUTTON, 1, 2);
+        }
+        MobKind::Chicken => {
+            push(ITEM_CHICKEN, 1, 1);
+            push(ITEM_FEATHER, 0, 2);
+        }
+        MobKind::Zombie => {
+            push(ITEM_ROTTEN_FLESH, 0, 2);
+        }
+        MobKind::Skeleton => {
+            push(ITEM_BONE, 0, 2);
+            push(ITEM_ARROW, 0, 2);
+        }
+        MobKind::Spider => {
+            push(ITEM_STRING, 0, 2);
+        }
+        MobKind::Creeper => {
+            push(ITEM_GUNPOWDER, 0, 2);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// AI
+// ---------------------------------------------------------------------------
+
+/// Finds the nearest Survival (0) or Adventure (2) player within `range` blocks.
+pub fn find_hostile_target<'a>(
+    mob_pos: [f64; 3],
+    players: &'a [PlayerSnapshot],
+    range: f64,
+) -> Option<&'a PlayerSnapshot> {
+    let max_d2 = range * range;
+    let mut best: Option<(f64, &'a PlayerSnapshot)> = None;
+    for player in players {
+        if !matches!(player.game_mode, 0 | 2) {
+            continue;
+        }
+        let d2 = dist2(mob_pos, [player.x, player.y, player.z]);
+        if d2 <= max_d2 && best.is_none_or(|(best_d2, _)| d2 < best_d2) {
+            best = Some((d2, player));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Computes Minecraft `(yaw, pitch)` in degrees looking from `from` to `to`.
+/// Yaw 0 faces +Z, yaw -90 faces +X.
+pub fn look_at(from: [f64; 3], to: [f64; 3]) -> (f32, f32) {
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    let dz = to[2] - from[2];
+    let horiz = dx.hypot(dz);
+    let yaw = (-dx).atan2(dz).to_degrees() as f32;
+    let pitch = (-dy).atan2(horiz).to_degrees().clamp(-90.0, 90.0) as f32;
+    (yaw, pitch)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeleeHit {
+    pub target_entity_id: i32,
+    pub amount: f32,
+    pub attacker: Attacker,
+    pub knockback: Vec<Knockback>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MobStepOutcome {
+    /// Desired horizontal displacement `(dx, dz)` for this tick.
+    pub desired_move: [f64; 2],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub melee_attack: Option<MeleeHit>,
+    /// `Some(true)` when creeper starts swelling, `Some(false)` when it stops.
+    pub swell_changed: Option<bool>,
+    pub explode: bool,
+}
+
+/// Runs one tick of mob AI.
+#[allow(clippy::too_many_arguments)]
+pub fn step_mob_ai(
+    mob: &mut MobState,
+    mob_id: i32,
+    pos: [f64; 3],
+    current_yaw: f32,
+    players: &[PlayerSnapshot],
+    difficulty: Difficulty,
+    blocked_horizontally: bool,
+    rng: &mut impl Rng,
+) -> MobStepOutcome {
+    mob.attack_cooldown = mob.attack_cooldown.saturating_sub(1);
+
+    if mob.kind.is_hostile() {
+        if let Some(target) = find_hostile_target(pos, players, AGGRO_RANGE) {
+            let target_pos = [target.x, target.y, target.z];
+            let eye_from = [pos[0], pos[1] + mob.kind.height() * 0.85, pos[2]];
+            let eye_to = [target.x, target.y + 1.4, target.z];
+            let (yaw, pitch) = look_at(eye_from, eye_to);
+            let dist = dist2(pos, target_pos).sqrt();
+
+            if mob.kind == MobKind::Creeper {
+                return step_creeper_target(mob, pos, target_pos, dist, yaw, pitch);
+            }
+
+            // Walk straight toward target until close enough to melee.
+            let melee_range = mob.kind.melee_range();
+            let desired_move = if dist > melee_range * 0.7 {
+                let horiz = (target.x - pos[0]).hypot(target.z - pos[2]);
+                if horiz > 1e-4 {
+                    let speed = mob.kind.walk_speed();
+                    [(target.x - pos[0]) / horiz * speed, (target.z - pos[2]) / horiz * speed]
+                } else {
+                    [0.0, 0.0]
+                }
+            } else {
+                [0.0, 0.0]
+            };
+
+            let melee_attack = if dist <= melee_range && mob.attack_cooldown == 0 {
+                let amount = mob.kind.melee_damage(difficulty);
+                if amount > 0.0 {
+                    mob.attack_cooldown = ATTACK_COOLDOWN_TICKS;
+                    Some(MeleeHit {
+                        target_entity_id: target.entity_id,
+                        amount,
+                        attacker: Attacker {
+                            id: mob_id,
+                            name: mob.kind.display_name().to_owned(),
+                            pos,
+                        },
+                        knockback: vec![Knockback {
+                            strength: 0.4,
+                            dx: pos[0] - target.x,
+                            dz: pos[2] - target.z,
+                        }],
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            return MobStepOutcome {
+                desired_move,
+                yaw,
+                pitch,
+                melee_attack,
+                swell_changed: None,
+                explode: false,
+            };
+        }
+
+        // No target: defuse creeper if it was swelling.
+        if mob.kind == MobKind::Creeper && (mob.fuse > 0 || mob.swelling) {
+            mob.fuse = mob.fuse.saturating_sub(1);
+            let swell_changed = if mob.swelling {
+                mob.swelling = false;
+                Some(false)
+            } else {
+                None
+            };
+            let mut outcome = step_wander(mob, current_yaw, blocked_horizontally, rng);
+            outcome.swell_changed = swell_changed;
+            return outcome;
+        }
+    }
+
+    // Passive panic run after being hurt.
+    if mob.panic_ticks > 0 {
+        mob.panic_ticks -= 1;
+        if blocked_horizontally || mob.panic_ticks % 20 == 0 {
+            mob.move_yaw = rng.gen_range(-180.0_f32..180.0_f32);
+        }
+        let rad = f64::from(mob.move_yaw).to_radians();
+        let speed = mob.kind.panic_speed();
+        return MobStepOutcome {
+            desired_move: [-rad.sin() * speed, rad.cos() * speed],
+            yaw: mob.move_yaw,
+            pitch: 0.0,
+            melee_attack: None,
+            swell_changed: None,
+            explode: false,
+        };
+    }
+
+    step_wander(mob, current_yaw, blocked_horizontally, rng)
+}
+
+fn step_creeper_target(
+    mob: &mut MobState,
+    pos: [f64; 3],
+    target_pos: [f64; 3],
+    dist: f64,
+    yaw: f32,
+    pitch: f32,
+) -> MobStepOutcome {
+    let should_fuse = if mob.swelling {
+        dist <= CREEPER_FUSE_CANCEL_RANGE
+    } else {
+        dist <= CREEPER_FUSE_START_RANGE
+    };
+
+    if should_fuse {
+        let swell_changed = if !mob.swelling {
+            mob.swelling = true;
+            Some(true)
+        } else {
+            None
+        };
+        mob.fuse = mob.fuse.saturating_add(1);
+        let explode = mob.fuse >= CREEPER_FUSE_TICKS;
+        return MobStepOutcome {
+            desired_move: [0.0, 0.0],
+            yaw,
+            pitch,
+            melee_attack: None,
+            swell_changed,
+            explode,
+        };
+    }
+
+    let swell_changed = if mob.swelling {
+        mob.swelling = false;
+        Some(false)
+    } else {
+        None
+    };
+    mob.fuse = mob.fuse.saturating_sub(1);
+
+    let horiz = (target_pos[0] - pos[0]).hypot(target_pos[2] - pos[2]);
+    let desired_move = if horiz > 1e-4 {
+        let speed = mob.kind.walk_speed();
+        [
+            (target_pos[0] - pos[0]) / horiz * speed,
+            (target_pos[2] - pos[2]) / horiz * speed,
+        ]
+    } else {
+        [0.0, 0.0]
+    };
+
+    MobStepOutcome {
+        desired_move,
+        yaw,
+        pitch,
+        melee_attack: None,
+        swell_changed,
+        explode: false,
+    }
+}
+
+fn step_wander(
+    mob: &mut MobState,
+    current_yaw: f32,
+    blocked_horizontally: bool,
+    rng: &mut impl Rng,
+) -> MobStepOutcome {
+    if mob.wander_ticks == 0 || (mob.wandering && blocked_horizontally) {
+        if mob.wandering {
+            // Switch to idle pause.
+            mob.wandering = false;
+            mob.wander_ticks = rng.gen_range(40..=100);
+        } else {
+            // Pick a new direction and walk.
+            mob.wandering = true;
+            mob.move_yaw = rng.gen_range(-180.0_f32..180.0_f32);
+            mob.wander_ticks = rng.gen_range(30..=80);
+        }
+    } else {
+        mob.wander_ticks -= 1;
+    }
+
+    if mob.wandering {
+        let rad = f64::from(mob.move_yaw).to_radians();
+        let speed = mob.kind.walk_speed();
+        MobStepOutcome {
+            desired_move: [-rad.sin() * speed, rad.cos() * speed],
+            yaw: mob.move_yaw,
+            pitch: 0.0,
+            melee_attack: None,
+            swell_changed: None,
+            explode: false,
+        }
+    } else {
+        MobStepOutcome {
+            desired_move: [0.0, 0.0],
+            yaw: current_yaw,
+            pitch: 0.0,
+            melee_attack: None,
+            swell_changed: None,
+            explode: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Creeper explosion
+// ---------------------------------------------------------------------------
+
+/// Integer block coordinates whose centers lie within `radius` blocks of `center`.
+pub fn explosion_block_positions(center: [f64; 3], radius: f32) -> Vec<(i32, i32, i32)> {
+    let r = f64::from(radius);
+    let r2 = r * r;
+    let ir = r.ceil() as i32;
+    let cx = center[0].floor() as i32;
+    let cy = center[1].floor() as i32;
+    let cz = center[2].floor() as i32;
+    let mut blocks_hit = Vec::new();
+    for dy in -ir..=ir {
+        let by = cy + dy;
+        if !(terrain::MIN_Y + 1..320).contains(&by) {
+            continue;
+        }
+        for dz in -ir..=ir {
+            let bz = cz + dz;
+            for dx in -ir..=ir {
+                let bx = cx + dx;
+                let d2 = dist2(center, [f64::from(bx) + 0.5, f64::from(by) + 0.5, f64::from(bz) + 0.5]);
+                if d2 <= r2 {
+                    blocks_hit.push((bx, by, bz));
+                }
+            }
+        }
+    }
+    blocks_hit
+}
+
+/// Whether an explosion can destroy a block with `state`.
+pub fn is_explosion_breakable(state: u32) -> bool {
+    if state == blocks::AIR {
+        return false;
+    }
+    let Some(def) = blocks::by_state(state) else {
+        return false;
+    };
+    if def.hardness < 0.0 || def.hardness >= 50.0 {
+        return false;
+    }
+    !matches!(def.name, "water" | "lava")
+}
+
+/// Vanilla-like explosion damage scaled by distance and difficulty.
+pub fn explosion_damage(
+    center: [f64; 3],
+    target: [f64; 3],
+    radius: f32,
+    difficulty: Difficulty,
+) -> f32 {
+    if difficulty == Difficulty::Peaceful || radius <= 0.0 {
+        return 0.0;
+    }
+    let diameter = f64::from(radius) * 2.0;
+    let dist = dist2(center, target).sqrt();
+    if dist >= diameter {
+        return 0.0;
+    }
+    let impact = 1.0 - dist / diameter;
+    let base_normal = (((impact * impact + impact) * 0.5) * 7.0 * diameter + 1.0) as f32;
+    scale_mob_damage(base_normal, difficulty)
+}
+
+/// Executes a creeper explosion: optionally breaks blocks, damages nearby
+/// players, and sends the Explosion (`0x24`) packet to nearby clients.
+pub fn explode_creeper(
+    center: [f64; 3],
+    creeper_id: i32,
+    world: &World,
+    players: &PlayerRegistry,
+    difficulty: Difficulty,
+    mob_griefing: bool,
+) -> usize {
+    let radius = CREEPER_EXPLOSION_RADIUS;
+    let mut destroyed = 0_usize;
+    if mob_griefing {
+        for (bx, by, bz) in explosion_block_positions(center, radius) {
+            if let Ok(state) = world.block_state_sync(bx, by, bz) {
+                if is_explosion_breakable(state) && world.set_block_sync(bx, by, bz, blocks::AIR).is_ok() {
+                    players.broadcast_block_change(bx, by, bz, blocks::AIR, None);
+                    destroyed += 1;
+                }
+            }
+        }
+    }
+
+    let diameter = f64::from(radius) * 2.0;
+    let payload = play::encode_explosion(center, radius, destroyed as i32, None);
+    for player in players.list() {
+        let ppos = [player.x, player.y, player.z];
+        let d2 = dist2(center, ppos);
+        if d2 <= 64.0 * 64.0 {
+            players.send_to_entity(
+                player.entity_id,
+                Packet::new(play::SERVER_EXPLOSION_ID, payload.clone()),
+            );
+        }
+        if matches!(player.game_mode, 0 | 2) && d2 < diameter * diameter {
+            let amount = explosion_damage(center, ppos, radius, difficulty);
+            if amount > 0.0 {
+                let dist = d2.sqrt().max(1e-4);
+                let strength = (1.0 - dist / diameter).clamp(0.1, 1.0);
+                players.send_command(
+                    player.entity_id,
+                    PlayerCommand::Damage {
+                        amount,
+                        source: DamageSource::Explosion,
+                        attacker: Some(Attacker {
+                            id: creeper_id,
+                            name: "Creeper".to_owned(),
+                            pos: center,
+                        }),
+                        knockback: vec![Knockback {
+                            strength,
+                            dx: center[0] - player.x,
+                            dz: center[2] - player.z,
+                        }],
+                    },
+                );
+            }
+        }
+    }
+    destroyed
+}
+
+// ---------------------------------------------------------------------------
+// Natural spawning & despawning
+// ---------------------------------------------------------------------------
+
+pub fn is_night(day_time: i64) -> bool {
+    (NIGHT_START..=NIGHT_END).contains(&day_time)
+}
+
+pub fn is_daytime(day_time: i64) -> bool {
+    !is_night(day_time)
+}
+
+pub fn passive_cap(player_count: usize) -> usize {
+    player_count.saturating_mul(PASSIVE_CAP_PER_PLAYER)
+}
+
+pub fn hostile_cap(player_count: usize) -> usize {
+    player_count.saturating_mul(HOSTILE_CAP_PER_PLAYER)
+}
+
+/// Decides whether an existing mob should despawn on this tick.
+pub fn should_despawn_hostile(
+    kind: MobKind,
+    persistent: bool,
+    difficulty: Difficulty,
+    day_time: i64,
+    nearest_player_dist_sq: Option<f64>,
+) -> bool {
+    if !kind.is_hostile() {
+        return false;
+    }
+    if difficulty == Difficulty::Peaceful {
+        return true;
+    }
+    if persistent {
+        return false;
+    }
+    if kind.burns_in_daylight() && is_daytime(day_time) {
+        return true;
+    }
+    if let Some(d2) = nearest_player_dist_sq {
+        if d2 > HOSTILE_DESPAWN_RANGE * HOSTILE_DESPAWN_RANGE {
+            return true;
+        }
+    }
+    false
+}
+
+/// Finds the top solid block Y near the terrain surface at `(x, z)`.
+pub fn find_surface_y(world: &World, x: i32, z: i32) -> Option<i32> {
+    let hint = terrain::column(x, z).height;
+    let top = (hint + 16).min(318);
+    let bottom = (hint - 16).max(terrain::MIN_Y + 1);
+    for y in (bottom..=top).rev() {
+        let Ok(state) = world.block_state_sync(x, y, z) else {
+            continue;
+        };
+        if blocks::is_solid(state) {
+            return Some(y);
+        }
+    }
+    None
+}
+
+fn is_clear_for_mob(world: &World, x: i32, foot_y: i32, z: i32, height: f64) -> bool {
+    let needed = height.ceil() as i32;
+    for dy in 0..needed.max(1) {
+        let Ok(state) = world.block_state_sync(x, foot_y + dy, z) else {
+            return false;
+        };
+        if blocks::is_solid(state) || is_fluid_state(state) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_fluid_state(state: u32) -> bool {
+    matches!(blocks::by_state(state).map(|b| b.name), Some("water" | "lava"))
+}
+
+fn is_leaves_state(state: u32) -> bool {
+    blocks::by_state(state).is_some_and(|b| b.name.ends_with("_leaves"))
+}
+
+/// Plans natural passive and hostile mob spawns for this tick.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_natural_spawns(
+    tick: u64,
+    players: &[PlayerSnapshot],
+    world: &World,
+    difficulty: Difficulty,
+    day_time: i64,
+    do_mob_spawning: bool,
+    passive_count: usize,
+    hostile_count: usize,
+    rng: &mut impl Rng,
+) -> Vec<(MobKind, [f64; 3])> {
+    if !do_mob_spawning || players.is_empty() {
+        return Vec::new();
+    }
+    let mut spawns = Vec::new();
+
+    // Passive mobs: small groups on grass near players at a low rate.
+    let p_cap = passive_cap(players.len());
+    if tick % PASSIVE_SPAWN_INTERVAL == 0 && passive_count < p_cap {
+        let mut remaining = p_cap - passive_count;
+        let anchor = &players[rng.gen_range(0..players.len())];
+        let angle = rng.gen_range(0.0..std::f64::consts::TAU);
+        let dist = rng.gen_range(PASSIVE_MIN_SPAWN_DIST..=PASSIVE_MAX_SPAWN_DIST);
+        let cx = (anchor.x + angle.cos() * dist).floor() as i32;
+        let cz = (anchor.z + angle.sin() * dist).floor() as i32;
+        let kind = MobKind::PASSIVE[rng.gen_range(0..MobKind::PASSIVE.len())];
+        let group_size = rng.gen_range(2..=4).min(remaining);
+        for _ in 0..group_size {
+            let x = cx + rng.gen_range(-3..=3);
+            let z = cz + rng.gen_range(-3..=3);
+            let Some(surface_y) = find_surface_y(world, x, z) else {
+                continue;
+            };
+            if world.block_state_sync(x, surface_y, z).ok() != Some(blocks::GRASS_BLOCK) {
+                continue;
+            }
+            let foot_y = surface_y + 1;
+            if !is_clear_for_mob(world, x, foot_y, z, kind.height()) {
+                continue;
+            }
+            spawns.push((kind, [f64::from(x) + 0.5, f64::from(foot_y), f64::from(z) + 0.5]));
+            remaining = remaining.saturating_sub(1);
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+
+    // Hostile mobs: at night, 24-64 blocks from a player (and >= 24 from all players).
+    let h_cap = hostile_cap(players.len());
+    if tick % HOSTILE_SPAWN_INTERVAL == 0
+        && difficulty != Difficulty::Peaceful
+        && is_night(day_time)
+        && hostile_count < h_cap
+    {
+        let mut remaining = h_cap - hostile_count;
+        let min_d2 = HOSTILE_MIN_SPAWN_DIST * HOSTILE_MIN_SPAWN_DIST;
+        for anchor in players {
+            if remaining == 0 {
+                break;
+            }
+            for _ in 0..4 {
+                if remaining == 0 {
+                    break;
+                }
+                let angle = rng.gen_range(0.0..std::f64::consts::TAU);
+                let dist = rng.gen_range(HOSTILE_MIN_SPAWN_DIST..=HOSTILE_MAX_SPAWN_DIST);
+                let x = (anchor.x + angle.cos() * dist).floor() as i32;
+                let z = (anchor.z + angle.sin() * dist).floor() as i32;
+                let pos_xz = [f64::from(x) + 0.5, f64::from(z) + 0.5];
+                let too_close = players.iter().any(|p| {
+                    let dx = p.x - pos_xz[0];
+                    let dz = p.z - pos_xz[1];
+                    dx * dx + dz * dz < min_d2
+                });
+                if too_close {
+                    continue;
+                }
+                let Some(surface_y) = find_surface_y(world, x, z) else {
+                    continue;
+                };
+                let Ok(ground) = world.block_state_sync(x, surface_y, z) else {
+                    continue;
+                };
+                if is_fluid_state(ground) || is_leaves_state(ground) {
+                    continue;
+                }
+                let kind = MobKind::HOSTILE[rng.gen_range(0..MobKind::HOSTILE.len())];
+                let foot_y = surface_y + 1;
+                if !is_clear_for_mob(world, x, foot_y, z, kind.height()) {
+                    continue;
+                }
+                spawns.push((kind, [pos_xz[0], f64::from(foot_y), pos_xz[1]]));
+                remaining -= 1;
+                break; // at most one spawn per player per interval
+            }
+        }
+    }
+
+    spawns
+}
+
+fn dist2(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use rand::{SeedableRng, rngs::StdRng};
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::{config::WorldConfig, players::JoinInfo};
+
+    fn make_player(id: i32, game_mode: u8, pos: [f64; 3]) -> PlayerSnapshot {
+        PlayerSnapshot {
+            entity_id: id,
+            uuid: Uuid::from_u128(id as u128),
+            username: format!("P{id}"),
+            game_mode,
+            x: pos[0],
+            y: pos[1],
+            z: pos[2],
+            yaw: 0.0,
+            pitch: 0.0,
+            on_ground: true,
+            sneaking: false,
+            sprinting: false,
+        }
+    }
+
+    #[test]
+    fn mob_kind_ids_health_and_parsing() {
+        assert_eq!(MobKind::Cow.type_id(), 30);
+        assert_eq!(MobKind::Pig.type_id(), 100);
+        assert_eq!(MobKind::Sheep.type_id(), 111);
+        assert_eq!(MobKind::Chicken.type_id(), 26);
+        assert_eq!(MobKind::Zombie.type_id(), 150);
+        assert_eq!(MobKind::Skeleton.type_id(), 115);
+        assert_eq!(MobKind::Creeper.type_id(), 32);
+        assert_eq!(MobKind::Spider.type_id(), 124);
+
+        assert_eq!(MobKind::Cow.max_health(), 10.0);
+        assert_eq!(MobKind::Pig.max_health(), 10.0);
+        assert_eq!(MobKind::Sheep.max_health(), 8.0);
+        assert_eq!(MobKind::Chicken.max_health(), 4.0);
+        assert_eq!(MobKind::Zombie.max_health(), 20.0);
+        assert_eq!(MobKind::Skeleton.max_health(), 20.0);
+        assert_eq!(MobKind::Creeper.max_health(), 20.0);
+        assert_eq!(MobKind::Spider.max_health(), 16.0);
+
+        assert_eq!(MobKind::parse("cow"), Some(MobKind::Cow));
+        assert_eq!(MobKind::parse("minecraft:ZOMBIE"), Some(MobKind::Zombie));
+        assert_eq!(MobKind::parse("minecraft:creeper"), Some(MobKind::Creeper));
+        assert_eq!(MobKind::parse("ender_dragon"), None);
+    }
+
+    #[test]
+    fn damage_scales_by_difficulty() {
+        assert_eq!(MobKind::Zombie.melee_damage(Difficulty::Peaceful), 0.0);
+        assert_eq!(MobKind::Zombie.melee_damage(Difficulty::Easy), 2.5);
+        assert_eq!(MobKind::Zombie.melee_damage(Difficulty::Normal), 3.0);
+        assert_eq!(MobKind::Zombie.melee_damage(Difficulty::Hard), 4.5);
+
+        assert_eq!(MobKind::Spider.melee_damage(Difficulty::Peaceful), 0.0);
+        assert_eq!(MobKind::Spider.melee_damage(Difficulty::Easy), 2.0);
+        assert_eq!(MobKind::Spider.melee_damage(Difficulty::Normal), 2.0);
+        assert_eq!(MobKind::Spider.melee_damage(Difficulty::Hard), 3.0);
+
+        assert_eq!(MobKind::Skeleton.melee_damage(Difficulty::Normal), 2.0);
+        assert_eq!(MobKind::Skeleton.melee_damage(Difficulty::Hard), 3.0);
+        assert_eq!(MobKind::Cow.melee_damage(Difficulty::Hard), 0.0);
+    }
+
+    #[test]
+    fn ai_targets_nearest_survival_or_adventure_within_range() {
+        let players = vec![
+            make_player(1, 1, [2.0, 65.0, 0.0]),  // creative: ignored
+            make_player(2, 3, [3.0, 65.0, 0.0]),  // spectator: ignored
+            make_player(3, 0, [14.0, 65.0, 0.0]), // survival at 14
+            make_player(4, 2, [8.0, 65.0, 0.0]),  // adventure at 8 (nearest valid)
+            make_player(5, 0, [20.0, 65.0, 0.0]), // out of 16-block range
+        ];
+        let target = find_hostile_target([0.0, 65.0, 0.0], &players, AGGRO_RANGE).unwrap();
+        assert_eq!(target.entity_id, 4);
+
+        let far_only = vec![make_player(5, 0, [17.0, 65.0, 0.0])];
+        assert!(find_hostile_target([0.0, 65.0, 0.0], &far_only, AGGRO_RANGE).is_none());
+    }
+
+    #[test]
+    fn passive_panic_and_creeper_fuse_and_zombie_melee() {
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut cow = MobState::new(MobKind::Cow, false);
+        cow.on_hurt(&mut rng);
+        assert_eq!(cow.panic_ticks, PANIC_DURATION_TICKS);
+        let out = step_mob_ai(&mut cow, 1, [0.0, 65.0, 0.0], 0.0, &[], Difficulty::Normal, false, &mut rng);
+        let speed = out.desired_move[0].hypot(out.desired_move[1]);
+        assert!((speed - MobKind::Cow.panic_speed()).abs() < 1e-6);
+
+        // Zombie melee hits adjacent survival player and respects cooldown.
+        let mut zombie = MobState::new(MobKind::Zombie, false);
+        let victim = vec![make_player(10, 0, [1.0, 65.0, 0.0])];
+        let hit1 = step_mob_ai(&mut zombie, 2, [0.0, 65.0, 0.0], 0.0, &victim, Difficulty::Normal, false, &mut rng);
+        let melee = hit1.melee_attack.expect("zombie should strike");
+        assert_eq!(melee.target_entity_id, 10);
+        assert_eq!(melee.amount, 3.0);
+        let hit2 = step_mob_ai(&mut zombie, 2, [0.0, 65.0, 0.0], 0.0, &victim, Difficulty::Normal, false, &mut rng);
+        assert!(hit2.melee_attack.is_none()); // on cooldown
+
+        // Creeper fuses over 30 ticks when within 3 blocks, and defuses when target retreats > 7 blocks.
+        let mut creeper = MobState::new(MobKind::Creeper, false);
+        let close = vec![make_player(10, 0, [2.0, 65.0, 0.0])];
+        let first = step_mob_ai(&mut creeper, 3, [0.0, 65.0, 0.0], 0.0, &close, Difficulty::Normal, false, &mut rng);
+        assert_eq!(first.swell_changed, Some(true));
+        assert!(!first.explode);
+        let far = vec![make_player(10, 0, [10.0, 65.0, 0.0])];
+        let defuse = step_mob_ai(&mut creeper, 3, [0.0, 65.0, 0.0], 0.0, &far, Difficulty::Normal, false, &mut rng);
+        assert_eq!(defuse.swell_changed, Some(false));
+        assert_eq!(creeper.fuse, 0);
+
+        let mut exploded = false;
+        for _ in 0..CREEPER_FUSE_TICKS {
+            let res = step_mob_ai(&mut creeper, 3, [0.0, 65.0, 0.0], 0.0, &close, Difficulty::Normal, false, &mut rng);
+            exploded |= res.explode;
+        }
+        assert!(exploded);
+    }
+
+    #[test]
+    fn loot_drop_ranges_match_spec() {
+        let mut rng = StdRng::seed_from_u64(12345);
+        for _ in 0..200 {
+            let cow = roll_loot(MobKind::Cow, &mut rng);
+            let beef = cow.iter().find(|s| s.item_id == ITEM_BEEF).map_or(0, |s| s.count);
+            let leather = cow.iter().find(|s| s.item_id == ITEM_LEATHER).map_or(0, |s| s.count);
+            assert!((1..=3).contains(&beef));
+            assert!((0..=2).contains(&leather));
+
+            let pig = roll_loot(MobKind::Pig, &mut rng);
+            let pork = pig.iter().find(|s| s.item_id == ITEM_PORKCHOP).map_or(0, |s| s.count);
+            assert!((1..=3).contains(&pork));
+
+            let sheep = roll_loot(MobKind::Sheep, &mut rng);
+            let wool = sheep.iter().find(|s| s.item_id == ITEM_WHITE_WOOL).map_or(0, |s| s.count);
+            let mutton = sheep.iter().find(|s| s.item_id == ITEM_MUTTON).map_or(0, |s| s.count);
+            assert_eq!(wool, 1);
+            assert!((1..=2).contains(&mutton));
+
+            let chicken = roll_loot(MobKind::Chicken, &mut rng);
+            let meat = chicken.iter().find(|s| s.item_id == ITEM_CHICKEN).map_or(0, |s| s.count);
+            let feather = chicken.iter().find(|s| s.item_id == ITEM_FEATHER).map_or(0, |s| s.count);
+            assert_eq!(meat, 1);
+            assert!((0..=2).contains(&feather));
+
+            let zombie = roll_loot(MobKind::Zombie, &mut rng);
+            let flesh = zombie.iter().find(|s| s.item_id == ITEM_ROTTEN_FLESH).map_or(0, |s| s.count);
+            assert!((0..=2).contains(&flesh));
+
+            let skeleton = roll_loot(MobKind::Skeleton, &mut rng);
+            let bone = skeleton.iter().find(|s| s.item_id == ITEM_BONE).map_or(0, |s| s.count);
+            let arrow = skeleton.iter().find(|s| s.item_id == ITEM_ARROW).map_or(0, |s| s.count);
+            assert!((0..=2).contains(&bone));
+            assert!((0..=2).contains(&arrow));
+
+            let spider = roll_loot(MobKind::Spider, &mut rng);
+            let string = spider.iter().find(|s| s.item_id == ITEM_STRING).map_or(0, |s| s.count);
+            assert!((0..=2).contains(&string));
+
+            let creeper = roll_loot(MobKind::Creeper, &mut rng);
+            let powder = creeper.iter().find(|s| s.item_id == ITEM_GUNPOWDER).map_or(0, |s| s.count);
+            assert!((0..=2).contains(&powder));
+        }
+    }
+
+    #[test]
+    fn spawn_caps_and_despawn_rules() {
+        assert_eq!(passive_cap(0), 0);
+        assert_eq!(passive_cap(2), 20);
+        assert_eq!(hostile_cap(2), 30);
+
+        // Peaceful despawns all hostiles (even persistent ones), never passive.
+        assert!(should_despawn_hostile(MobKind::Zombie, true, Difficulty::Peaceful, 18_000, Some(100.0)));
+        assert!(!should_despawn_hostile(MobKind::Cow, false, Difficulty::Peaceful, 18_000, Some(99999.0)));
+
+        // Natural zombies/skeletons despawn in daytime; spiders/creepers do not; persistent zombies do not.
+        assert!(should_despawn_hostile(MobKind::Zombie, false, Difficulty::Normal, 6_000, Some(100.0)));
+        assert!(should_despawn_hostile(MobKind::Skeleton, false, Difficulty::Normal, 6_000, Some(100.0)));
+        assert!(!should_despawn_hostile(MobKind::Spider, false, Difficulty::Normal, 6_000, Some(100.0)));
+        assert!(!should_despawn_hostile(MobKind::Zombie, true, Difficulty::Normal, 6_000, Some(100.0)));
+
+        // Distance > 128 despawns non-persistent hostiles even at night.
+        assert!(should_despawn_hostile(MobKind::Creeper, false, Difficulty::Normal, 18_000, Some(130.0 * 130.0)));
+        assert!(!should_despawn_hostile(MobKind::Creeper, false, Difficulty::Normal, 18_000, Some(100.0 * 100.0)));
+
+        let world = World::open(WorldConfig {
+            path: std::env::temp_dir().join(format!("rustmc-mobs-cap-{}", rand::random::<u64>())),
+            ..WorldConfig::default()
+        })
+        .unwrap();
+        let players = vec![make_player(1, 0, [0.5, 65.0, 0.5])];
+        let mut rng = StdRng::seed_from_u64(99);
+        // At cap: nothing spawns.
+        assert!(plan_natural_spawns(200, &players, &world, Difficulty::Normal, 18_000, true, 10, 15, &mut rng).is_empty());
+        // doMobSpawning false: nothing spawns.
+        assert!(plan_natural_spawns(200, &players, &world, Difficulty::Normal, 18_000, false, 0, 0, &mut rng).is_empty());
+        // Peaceful: passive can spawn, hostiles cannot.
+        let peaceful_spawns = plan_natural_spawns(200, &players, &world, Difficulty::Peaceful, 18_000, true, 0, 0, &mut rng);
+        assert!(peaceful_spawns.iter().all(|(k, _)| k.is_passive()));
+        // Night with 0 hostiles: spawns at least one hostile at 24..64 blocks.
+        let mut hostile_spawns = Vec::new();
+        for step in 0..10 {
+            hostile_spawns.extend(plan_natural_spawns(
+                step * 20 + 20,
+                &players,
+                &world,
+                Difficulty::Normal,
+                18_000,
+                true,
+                10,
+                0,
+                &mut rng,
+            ));
+        }
+        assert!(!hostile_spawns.is_empty());
+        for (kind, pos) in hostile_spawns {
+            assert!(kind.is_hostile());
+            let d = (pos[0] - 0.5).hypot(pos[2] - 0.5);
+            assert!(d >= HOSTILE_MIN_SPAWN_DIST - 1.0 && d <= HOSTILE_MAX_SPAWN_DIST + 2.0, "dist = {d}");
+        }
+        let _ = std::fs::remove_dir_all(world.root());
+    }
+
+    #[test]
+    fn creeper_explosion_radius_griefing_and_player_damage() {
+        let center = [0.5, 65.0, 0.5];
+        let positions = explosion_block_positions(center, CREEPER_EXPLOSION_RADIUS);
+        assert!(!positions.is_empty());
+        for &(bx, by, bz) in &positions {
+            let d = dist2(center, [bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5]).sqrt();
+            assert!(d <= f64::from(CREEPER_EXPLOSION_RADIUS) + 1e-9);
+        }
+        assert!(!is_explosion_breakable(blocks::BEDROCK));
+        assert!(!is_explosion_breakable(blocks::OBSIDIAN));
+        assert!(is_explosion_breakable(blocks::GRASS_BLOCK));
+        assert!(is_explosion_breakable(blocks::DIRT));
+
+        // Distance falloff & difficulty scaling.
+        let close_normal = explosion_damage(center, [1.5, 65.0, 0.5], 3.0, Difficulty::Normal);
+        let far_normal = explosion_damage(center, [5.0, 65.0, 0.5], 3.0, Difficulty::Normal);
+        let out_of_range = explosion_damage(center, [7.0, 65.0, 0.5], 3.0, Difficulty::Normal);
+        assert!(close_normal > far_normal && far_normal > 0.0);
+        assert_eq!(out_of_range, 0.0);
+        assert_eq!(explosion_damage(center, [1.5, 65.0, 0.5], 3.0, Difficulty::Peaceful), 0.0);
+        assert!(explosion_damage(center, [1.5, 65.0, 0.5], 3.0, Difficulty::Hard) > close_normal);
+
+        // mobGriefing=false keeps blocks intact; mobGriefing=true removes them and damages player.
+        let world = World::open(WorldConfig {
+            path: std::env::temp_dir().join(format!("rustmc-creeper-{}", rand::random::<u64>())),
+            ..WorldConfig::default()
+        })
+        .unwrap();
+        let players = PlayerRegistry::new();
+        let pid = players.allocate_entity_id();
+        let (mut pkt_rx, mut cmd_rx) = players
+            .join_with_commands(
+                JoinInfo {
+                    entity_id: pid,
+                    uuid: Uuid::from_u128(77),
+                    username: "Victim".into(),
+                    properties: Vec::new(),
+                    game_mode: 0,
+                    x: 2.5,
+                    y: 65.0,
+                    z: 0.5,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                },
+                None,
+            )
+            .unwrap();
+
+        let broken_no_grief = explode_creeper(center, 99, &world, &players, Difficulty::Normal, false);
+        assert_eq!(broken_no_grief, 0);
+        assert_eq!(world.block_state_sync(0, 64, 0).unwrap(), blocks::GRASS_BLOCK);
+        assert!(matches!(cmd_rx.try_recv().unwrap(), PlayerCommand::Damage { source: DamageSource::Explosion, .. }));
+        assert_eq!(pkt_rx.try_recv().unwrap().id, play::SERVER_EXPLOSION_ID);
+
+        let broken_grief = explode_creeper(center, 99, &world, &players, Difficulty::Normal, true);
+        assert!(broken_grief > 0);
+        assert_eq!(world.block_state_sync(0, 64, 0).unwrap(), blocks::AIR);
+        let _ = std::fs::remove_dir_all(world.root());
+    }
+
+    #[test]
+    fn metadata_packets_match_1_21_11_layout() {
+        let sheep = MobState::new(MobKind::Sheep, false);
+        let bytes = encode_mob_spawn_metadata(5, &sheep, 8.0);
+        let mut expected = vec![5, META_LIVING_HEALTH, SERIALIZER_FLOAT as u8];
+        expected.extend_from_slice(&8.0_f32.to_be_bytes());
+        expected.extend_from_slice(&[META_SHEEP_WOOL, SERIALIZER_BYTE as u8, 0, 0xff]);
+        assert_eq!(bytes, expected);
+
+        let swell = encode_creeper_swell_metadata(7, true);
+        assert_eq!(swell, vec![7, META_CREEPER_SWELL_DIR, SERIALIZER_INT as u8, 1, 0xff]);
+    }
+}
