@@ -34,6 +34,10 @@ pub const SERVER_DAMAGE_EVENT_ID: i32 = 0x19;
 pub const ENTITY_STATUS_DEATH: i8 = 3;
 pub const ANIMATION_CRITICAL_HIT: u8 = 4;
 
+/// Index of `minecraft:arrow` in the synced damage_type registry.
+pub const DAMAGE_TYPE_ARROW: i32 = 0;
+/// Index of `minecraft:ender_pearl` in the synced damage_type registry.
+pub const DAMAGE_TYPE_ENDER_PEARL: i32 = 8;
 /// Index of `minecraft:player_attack` in the synced damage_type registry.
 pub const DAMAGE_TYPE_PLAYER_ATTACK: i32 = 34;
 /// Index of `minecraft:mob_attack` in the synced damage_type registry.
@@ -42,6 +46,8 @@ pub const DAMAGE_TYPE_MOB_ATTACK: i32 = 28;
 pub const DAMAGE_TYPE_EXPLOSION: i32 = 9;
 /// Index of `minecraft:generic` in the synced damage_type registry.
 pub const DAMAGE_TYPE_GENERIC: i32 = 18;
+/// Index of `minecraft:thrown` in the synced damage_type registry.
+pub const DAMAGE_TYPE_THROWN: i32 = 44;
 
 pub const SURVIVAL_REACH: f64 = 4.5;
 pub const CREATIVE_REACH: f64 = 6.0;
@@ -233,8 +239,11 @@ pub struct Invulnerability {
 
 impl Invulnerability {
     /// Returns the damage that actually applies (before armor), or `None`.
+    /// Zero-damage hits (snowballs, eggs) are accepted outside invulnerability
+    /// so they still trigger knockback and hurt feedback without blocking
+    /// subsequent positive damage.
     pub fn try_hurt(&mut self, now: u64, amount: f32) -> Option<f32> {
-        if amount <= 0.0 {
+        if amount < 0.0 || !amount.is_finite() {
             return None;
         }
         if let Some(at) = self.hurt_at {
@@ -323,19 +332,25 @@ pub fn attack_knockbacks(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DamageSource {
+    Arrow,
+    EnderPearl,
     PlayerAttack,
     MobAttack,
     Explosion,
     Generic,
+    Thrown,
 }
 
 impl DamageSource {
     pub fn type_id(self) -> i32 {
         match self {
+            DamageSource::Arrow => DAMAGE_TYPE_ARROW,
+            DamageSource::EnderPearl => DAMAGE_TYPE_ENDER_PEARL,
             DamageSource::PlayerAttack => DAMAGE_TYPE_PLAYER_ATTACK,
             DamageSource::MobAttack => DAMAGE_TYPE_MOB_ATTACK,
             DamageSource::Explosion => DAMAGE_TYPE_EXPLOSION,
             DamageSource::Generic => DAMAGE_TYPE_GENERIC,
+            DamageSource::Thrown => DAMAGE_TYPE_THROWN,
         }
     }
 }
@@ -394,8 +409,10 @@ pub struct EntityHit {
 /// entity does not exist, is an item, or the hit was absorbed.
 pub fn hurt_entity(entities: &EntityManager, id: i32, amount: f32, now: u64) -> Option<EntityHit> {
     let snapshot = entities.get(id)?;
-    if matches!(snapshot.kind, EntityKind::Item { .. } | EntityKind::FallingBlock { .. })
-        || entities.is_dying(id)
+    if matches!(
+        snapshot.kind,
+        EntityKind::Item { .. } | EntityKind::FallingBlock { .. } | EntityKind::Projectile(_)
+    ) || entities.is_dying(id)
     {
         return None;
     }
@@ -477,7 +494,10 @@ pub fn handle_attack(
             }
         }
     } else if let Some(entity) = entities.get(target) {
-        if matches!(entity.kind, EntityKind::Item { .. } | EntityKind::FallingBlock { .. })
+        if matches!(
+            entity.kind,
+            EntityKind::Item { .. } | EntityKind::FallingBlock { .. } | EntityKind::Projectile(_)
+        )
             || entities.is_dying(target)
             || !within_reach_box(
                 eye,
@@ -684,9 +704,12 @@ mod tests {
             .iter()
             .find(|(name, _)| *name == "minecraft:damage_type")
             .unwrap();
+        assert_eq!(entries[DAMAGE_TYPE_ARROW as usize], "minecraft:arrow");
+        assert_eq!(entries[DAMAGE_TYPE_ENDER_PEARL as usize], "minecraft:ender_pearl");
         assert_eq!(entries[DAMAGE_TYPE_PLAYER_ATTACK as usize], "minecraft:player_attack");
         assert_eq!(entries[DAMAGE_TYPE_MOB_ATTACK as usize], "minecraft:mob_attack");
         assert_eq!(entries[DAMAGE_TYPE_EXPLOSION as usize], "minecraft:explosion");
         assert_eq!(entries[DAMAGE_TYPE_GENERIC as usize], "minecraft:generic");
+        assert_eq!(entries[DAMAGE_TYPE_THROWN as usize], "minecraft:thrown");
     }
 }

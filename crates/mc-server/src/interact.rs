@@ -233,32 +233,57 @@ pub fn apply_food(state: &mut PlayerState, food: &Food) {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Eating {
-    slot: usize,
-    item: u32,
-    ticks_left: u32,
+enum ActiveUse {
+    Eating {
+        slot: usize,
+        item: u32,
+        ticks_left: u32,
+    },
+    Bow {
+        slot: usize,
+        ticks: u32,
+    },
+}
+
+/// Result of releasing a charged bow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BowRelease {
+    pub power: f32,
+    pub critical: bool,
+    /// Inventory slot whose arrow stack shrank in survival/adventure (`None` in creative).
+    pub consumed_slot: Option<usize>,
 }
 
 /// Per-connection item use state.
 #[derive(Debug, Default)]
 pub struct Interaction {
-    eating: Option<Eating>,
+    active: Option<ActiveUse>,
     pub flying: bool,
 }
 
 impl Interaction {
     #[allow(dead_code)]
     pub fn is_eating(&self) -> bool {
-        self.eating.is_some()
+        matches!(self.active, Some(ActiveUse::Eating { .. }))
     }
 
+    #[allow(dead_code)]
+    pub fn is_drawing_bow(&self) -> bool {
+        matches!(self.active, Some(ActiveUse::Bow { .. }))
+    }
+
+    #[allow(dead_code)]
     pub fn cancel_eating(&mut self) {
-        self.eating = None;
+        self.active = None;
+    }
+
+    pub fn cancel_use(&mut self) {
+        self.active = None;
     }
 
     /// Starts eating the held item when it is food the player can eat now.
     pub fn start_eating(&mut self, state: &PlayerState) -> bool {
-        if self.eating.is_some() || state.health <= 0.0 {
+        if self.active.is_some() || state.health <= 0.0 {
             return false;
         }
         let stack = state.inventory.selected_slot();
@@ -269,7 +294,7 @@ impl Interaction {
         if !(hungry || food.always_edible) {
             return false;
         }
-        self.eating = Some(Eating {
+        self.active = Some(ActiveUse::Eating {
             slot: state.inventory.selected_index(),
             item: stack.item_id,
             ticks_left: food.eat_ticks,
@@ -277,39 +302,105 @@ impl Interaction {
         true
     }
 
-    /// Advances eating by one game tick. Returns the inventory slot that changed
-    /// when a meal was completed (food applied, one item consumed).
-    pub fn tick(&mut self, state: &mut PlayerState) -> Option<usize> {
-        let eating = self.eating.as_mut()?;
-        let stack = state.inventory.slots[eating.slot];
-        if state.inventory.selected_index() != eating.slot
-            || stack.item_id != eating.item
+    /// Starts drawing a bow when the player holds one and has arrows (or is in creative).
+    pub fn start_bow(&mut self, state: &PlayerState) -> bool {
+        if self.active.is_some() || state.health <= 0.0 {
+            return false;
+        }
+        let stack = state.inventory.selected_slot();
+        if stack.is_empty() || stack.item_id != crate::projectiles::ITEM_BOW {
+            return false;
+        }
+        let creative = state.game_mode == 1;
+        if !creative && crate::projectiles::find_arrow_slot(&state.inventory).is_none() {
+            return false;
+        }
+        self.active = Some(ActiveUse::Bow {
+            slot: state.inventory.selected_index(),
+            ticks: 0,
+        });
+        true
+    }
+
+    /// Handles `block_dig` status 5 (release use item): cancels eating, or
+    /// releases a charged bow if drawn past the minimum power threshold.
+    pub fn release_use(&mut self, state: &mut PlayerState) -> Option<BowRelease> {
+        let active = self.active.take()?;
+        let ActiveUse::Bow { slot, ticks } = active else {
+            return None;
+        };
+        let stack = state.inventory.slots[slot];
+        if state.inventory.selected_index() != slot
             || stack.is_empty()
+            || stack.item_id != crate::projectiles::ITEM_BOW
             || state.health <= 0.0
         {
-            self.eating = None;
             return None;
         }
-        eating.ticks_left = eating.ticks_left.saturating_sub(1);
-        if eating.ticks_left > 0 {
+        let power = crate::projectiles::bow_power(ticks);
+        if power < crate::projectiles::BOW_MIN_POWER {
             return None;
         }
-        let slot = eating.slot;
-        self.eating = None;
-        let food = food_for(stack.item_id)?;
-        apply_food(state, food);
-        if state.game_mode != 1 {
-            let slot_stack = &mut state.inventory.slots[slot];
-            slot_stack.shrink(1);
-            if food.remainder != 0 {
-                if slot_stack.is_empty() {
-                    *slot_stack = ItemStack::new(food.remainder, 1);
-                } else {
-                    state.inventory.add(food.remainder, 1);
+        let creative = state.game_mode == 1;
+        let consumed_slot = crate::projectiles::consume_arrow(&mut state.inventory, creative).ok()?;
+        Some(BowRelease {
+            power,
+            critical: power >= 1.0,
+            consumed_slot,
+        })
+    }
+
+    /// Advances active item use by one game tick. Returns the inventory slot
+    /// that changed when a meal was completed (food applied, one item consumed).
+    pub fn tick(&mut self, state: &mut PlayerState) -> Option<usize> {
+        match self.active.as_mut()? {
+            ActiveUse::Eating { slot, item, ticks_left } => {
+                let slot = *slot;
+                let item = *item;
+                let stack = state.inventory.slots[slot];
+                if state.inventory.selected_index() != slot
+                    || stack.item_id != item
+                    || stack.is_empty()
+                    || state.health <= 0.0
+                {
+                    self.active = None;
+                    return None;
                 }
+                *ticks_left = ticks_left.saturating_sub(1);
+                if *ticks_left > 0 {
+                    return None;
+                }
+                self.active = None;
+                let food = food_for(stack.item_id)?;
+                apply_food(state, food);
+                if state.game_mode != 1 {
+                    let slot_stack = &mut state.inventory.slots[slot];
+                    slot_stack.shrink(1);
+                    if food.remainder != 0 {
+                        if slot_stack.is_empty() {
+                            *slot_stack = ItemStack::new(food.remainder, 1);
+                        } else {
+                            state.inventory.add(food.remainder, 1);
+                        }
+                    }
+                }
+                Some(slot)
+            }
+            ActiveUse::Bow { slot, ticks } => {
+                let slot = *slot;
+                let stack = state.inventory.slots[slot];
+                if state.inventory.selected_index() != slot
+                    || stack.item_id != crate::projectiles::ITEM_BOW
+                    || stack.is_empty()
+                    || state.health <= 0.0
+                {
+                    self.active = None;
+                    return None;
+                }
+                *ticks = ticks.saturating_add(1);
+                None
             }
         }
-        Some(slot)
     }
 }
 
@@ -543,5 +634,50 @@ mod tests {
         assert_eq!((x, y, z, new), (0, 199, 0, blocks::WATER));
         assert_eq!(state.inventory.selected_slot(), ItemStack::new(BUCKET, 1));
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn bow_charging_release_and_arrow_consumption() {
+        let (mut state, path, _world) = player();
+        let _ = std::fs::remove_dir_all(path);
+        state.game_mode = 0;
+        *state.inventory.selected_slot_mut() = ItemStack::new(crate::projectiles::ITEM_BOW, 1);
+
+        let mut interaction = Interaction::default();
+        // Without arrows in survival, bow cannot start charging.
+        assert!(!interaction.start_bow(&state));
+
+        // Add 2 arrows to main inventory.
+        state.inventory.slots[10] = ItemStack::new(crate::projectiles::ITEM_ARROW, 2);
+        assert!(interaction.start_bow(&state));
+        assert!(interaction.is_drawing_bow());
+
+        // Release after 1 tick (< 0.1 power): cancels without firing or consuming arrow.
+        interaction.tick(&mut state);
+        assert!(interaction.release_use(&mut state).is_none());
+        assert_eq!(state.inventory.slots[10].count, 2);
+
+        // Full charge (20 ticks): power = 1.0, critical = true, consumes 1 arrow.
+        assert!(interaction.start_bow(&state));
+        for _ in 0..20 {
+            assert_eq!(interaction.tick(&mut state), None);
+        }
+        let release = interaction.release_use(&mut state).expect("full bow shot");
+        assert_eq!(release.power, 1.0);
+        assert!(release.critical);
+        assert_eq!(release.consumed_slot, Some(10));
+        assert_eq!(state.inventory.slots[10].count, 1);
+
+        // Creative mode shoots without arrows and without consuming anything.
+        state.game_mode = 1;
+        state.inventory.slots[10] = ItemStack::EMPTY;
+        assert!(interaction.start_bow(&state));
+        for _ in 0..10 {
+            interaction.tick(&mut state);
+        }
+        let creative_shot = interaction.release_use(&mut state).expect("creative shot");
+        assert!(creative_shot.power > 0.4 && creative_shot.power < 0.5);
+        assert!(!creative_shot.critical);
+        assert_eq!(creative_shot.consumed_slot, None);
     }
 }

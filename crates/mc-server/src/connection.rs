@@ -677,7 +677,11 @@ async fn handle_play(
                             if state.health > 0.0 && matches!(state.game_mode, 0 | 2) {
                                 if let Some(extra) = hurt_timer.try_hurt(now, amount) {
                                     let (armor, toughness) = crate::combat::worn_armor(&state.inventory);
-                                    let dealt = crate::combat::reduce_damage(extra, armor, toughness);
+                                    let dealt = if source == crate::combat::DamageSource::EnderPearl {
+                                        extra
+                                    } else {
+                                        crate::combat::reduce_damage(extra, armor, toughness)
+                                    };
                                     state.health = (state.health - dealt).max(0.0);
                                     survival::add_exhaustion(&mut state, crate::combat::HURT_EXHAUSTION);
                                     players.broadcast(
@@ -708,6 +712,17 @@ async fn handle_play(
                                         .await?;
                                     if state.health <= 0.0 {
                                         let death_text = match (&attacker, source) {
+                                            (Some(attacker), crate::combat::DamageSource::Arrow) => Text::translate(
+                                                "death.attack.arrow",
+                                                vec![Text::plain(profile.username.clone()), Text::plain(attacker.name.clone())],
+                                            ),
+                                            (Some(attacker), crate::combat::DamageSource::Thrown) => Text::translate(
+                                                "death.attack.thrown",
+                                                vec![Text::plain(profile.username.clone()), Text::plain(attacker.name.clone())],
+                                            ),
+                                            (_, crate::combat::DamageSource::EnderPearl) => {
+                                                chat::death_component(&profile.username, "death.fell.accident.generic")
+                                            }
                                             (Some(attacker), crate::combat::DamageSource::PlayerAttack) => Text::translate(
                                                 "death.attack.player",
                                                 vec![Text::plain(profile.username.clone()), Text::plain(attacker.name.clone())],
@@ -1020,7 +1035,25 @@ async fn handle_play(
                         }
                         let dig = play::BlockDig::decode(&frame.payload)?;
                         if dig.status == crate::interact::DIG_STATUS_RELEASE_USE_ITEM {
-                            interaction.cancel_eating();
+                            if let Some(release) = interaction.release_use(&mut state) {
+                                let origin = crate::projectiles::player_launch_origin(state.x, state.y, state.z);
+                                let vel = crate::projectiles::bow_launch_velocity(state.yaw, state.pitch, release.power);
+                                entities.spawn_projectile(
+                                    crate::projectiles::ProjectileState::arrow(
+                                        entity_id,
+                                        profile.username.clone(),
+                                        true,
+                                        release.critical,
+                                        state.game_mode != 1,
+                                        crate::projectiles::ARROW_BASE_DAMAGE,
+                                    ),
+                                    origin,
+                                    vel,
+                                );
+                                if let Some(slot) = release.consumed_slot {
+                                    sync_inventory_slot(transport, &state, slot).await?;
+                                }
+                            }
                             continue;
                         }
                         if matches!(dig.status, 3 | 4) {
@@ -1095,6 +1128,7 @@ async fn handle_play(
                         }
                         if state.inventory.selected != slot as u8 {
                             last_attack_tick = crate::combat::now_tick();
+                            interaction.cancel_use();
                         }
                         state.inventory.selected = slot as u8;
                     } else if frame.id == play::CLIENT_CHANGE_GAMEMODE_ID {
@@ -1214,8 +1248,30 @@ async fn handle_play(
                                 &play::encode_sequence(use_item.sequence),
                             )
                             .await?;
-                        if use_item.hand == 0 && !interaction.start_eating(&state) {
-                            if let Some(((x, y, z, new_state), slot)) = crate::interact::use_bucket(
+                        if use_item.hand == 0
+                            && !interaction.start_eating(&state)
+                            && !interaction.start_bow(&state)
+                        {
+                            if let Some((kind, changed_slot)) = crate::projectiles::consume_thrown_item(
+                                &mut state.inventory,
+                                state.game_mode == 1,
+                            ) {
+                                let origin = crate::projectiles::player_launch_origin(state.x, state.y, state.z);
+                                let vel = crate::projectiles::thrown_launch_velocity(use_item.yaw, use_item.pitch);
+                                entities.spawn_projectile(
+                                    crate::projectiles::ProjectileState::thrown(
+                                        kind,
+                                        entity_id,
+                                        profile.username.clone(),
+                                        true,
+                                    ),
+                                    origin,
+                                    vel,
+                                );
+                                if let Some(slot) = changed_slot {
+                                    sync_inventory_slot(transport, &state, slot).await?;
+                                }
+                            } else if let Some(((x, y, z, new_state), slot)) = crate::interact::use_bucket(
                                 &world,
                                 &mut state,
                                 use_item.yaw,

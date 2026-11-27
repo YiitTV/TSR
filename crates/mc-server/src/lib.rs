@@ -15,6 +15,7 @@ mod interact;
 mod inventory;
 mod mobs;
 mod placement;
+mod projectiles;
 mod recipes;
 #[rustfmt::skip]
 mod recipes_data;

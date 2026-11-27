@@ -45,6 +45,7 @@ use crate::{
     inventory::{Inventory, ItemStack},
     mobs::{self, MobKind, MobState},
     players::{Packet, PlayerCommand, PlayerRegistry},
+    projectiles::{self, ProjectileEffect, ProjectileKind, ProjectileState, TargetBox},
     world::World,
 };
 
@@ -89,6 +90,7 @@ pub enum EntityKind {
         /// Ticks lived; drops as an item after [`FALLING_BLOCK_MAX_AGE`].
         age: u32,
     },
+    Projectile(ProjectileState),
 }
 
 impl EntityKind {
@@ -97,12 +99,14 @@ impl EntityKind {
             EntityKind::Item { .. } => ITEM_ENTITY_TYPE,
             EntityKind::Mob(mob) => mob.kind.type_id(),
             EntityKind::FallingBlock { .. } => FALLING_BLOCK_ENTITY_TYPE,
+            EntityKind::Projectile(proj) => proj.kind.type_id(),
         }
     }
 
     pub fn object_data(&self) -> i32 {
         match self {
             EntityKind::FallingBlock { block_state, .. } => *block_state as i32,
+            EntityKind::Projectile(proj) => proj.shooter_id,
             _ => 0,
         }
     }
@@ -112,6 +116,7 @@ impl EntityKind {
             EntityKind::Item { .. } => HALF_WIDTH,
             EntityKind::Mob(mob) => mob.kind.half_width(),
             EntityKind::FallingBlock { .. } => FALLING_BLOCK_HALF_WIDTH,
+            EntityKind::Projectile(proj) => proj.kind.half_width(),
         }
     }
 
@@ -120,6 +125,7 @@ impl EntityKind {
             EntityKind::Item { .. } => HEIGHT,
             EntityKind::Mob(mob) => mob.kind.height(),
             EntityKind::FallingBlock { .. } => FALLING_BLOCK_HEIGHT,
+            EntityKind::Projectile(proj) => proj.kind.height(),
         }
     }
 
@@ -127,7 +133,7 @@ impl EntityKind {
         match self {
             EntityKind::Item { .. } => DEFAULT_ITEM_HEALTH,
             EntityKind::Mob(mob) => mob.kind.max_health(),
-            EntityKind::FallingBlock { .. } => 1.0,
+            EntityKind::FallingBlock { .. } | EntityKind::Projectile(_) => 1.0,
         }
     }
 }
@@ -618,6 +624,20 @@ impl EntityManager {
         )
     }
 
+    /// Spawns a projectile with initial orientation derived from `vel`.
+    pub fn spawn_projectile(&self, proj: ProjectileState, pos: [f64; 3], vel: [f64; 3]) -> i32 {
+        let (yaw, pitch) = projectiles::projectile_rotation(vel);
+        let id = self.spawn(EntityKind::Projectile(proj), pos, vel);
+        let mut inner = self.lock();
+        if let Some(entity) = inner.entities.get_mut(&id) {
+            entity.yaw = yaw;
+            entity.pitch = pitch;
+            entity.sent_yaw = play::angle_byte(yaw);
+            entity.sent_pitch = play::angle_byte(pitch);
+        }
+        id
+    }
+
     pub fn is_dying(&self, id: i32) -> bool {
         self.lock()
             .entities
@@ -757,7 +777,7 @@ impl EntityManager {
                     }
                     result
                 }
-                EntityKind::FallingBlock { .. } => return false,
+                EntityKind::FallingBlock { .. } | EntityKind::Projectile(_) => return false,
             }
         };
         if let Some((pos, drops)) = loot_spawn {
@@ -813,8 +833,8 @@ impl EntityManager {
         }
     }
 
-    /// Lets a player collect nearby items into `inventory`. Returns the window
-    /// slots that changed (the caller resyncs them to the client).
+    /// Lets a player collect nearby items (and stuck arrows) into `inventory`.
+    /// Returns the window slots that changed (the caller resyncs them to the client).
     pub fn pickup(&self, collector: i32, pos: [f64; 3], inventory: &mut Inventory) -> Vec<usize> {
         let mut changed_slots = Vec::new();
         let mut inner = self.lock();
@@ -822,8 +842,14 @@ impl EntityManager {
             .entities
             .values()
             .filter(|entity| {
-                matches!(entity.kind, EntityKind::Item { pickup_delay: 0, .. })
-                    && in_pickup_range(pos, entity.pos)
+                let pickable = match &entity.kind {
+                    EntityKind::Item { pickup_delay: 0, .. } => true,
+                    EntityKind::Projectile(proj) => {
+                        proj.kind == ProjectileKind::Arrow && proj.in_ground && proj.pickup_allowed
+                    }
+                    _ => false,
+                };
+                pickable && in_pickup_range(pos, entity.pos)
             })
             .map(|entity| entity.id)
             .collect();
@@ -831,31 +857,52 @@ impl EntityManager {
             let Some(entity) = inner.entities.get_mut(&id) else {
                 continue;
             };
-            let EntityKind::Item { stack, .. } = &mut entity.kind else {
-                continue;
-            };
-            let before = stack.count;
-            let (rest, changed) = inventory.insert(*stack);
-            if changed.is_empty() {
-                continue;
-            }
-            for slot in changed {
-                if !changed_slots.contains(&slot) {
-                    changed_slots.push(slot);
+            match &mut entity.kind {
+                EntityKind::Item { stack, .. } => {
+                    let before = stack.count;
+                    let (rest, changed) = inventory.insert(*stack);
+                    if changed.is_empty() {
+                        continue;
+                    }
+                    for slot in changed {
+                        if !changed_slots.contains(&slot) {
+                            changed_slots.push(slot);
+                        }
+                    }
+                    let taken = before - rest.count;
+                    let packet = Packet::new(SERVER_TAKE_ITEM_ENTITY_ID, encode_take_item(id, collector, taken));
+                    self.players.send_to_entity(collector, packet.clone());
+                    for viewer in entity.viewers.iter().filter(|viewer| **viewer != collector) {
+                        self.players.send_to_entity(*viewer, packet.clone());
+                    }
+                    if rest.is_empty() {
+                        self.remove_locked(&mut inner, id);
+                    } else {
+                        *stack = rest;
+                        let payload = encode_item_metadata(id, rest);
+                        self.send_viewers(entity, play::SERVER_ENTITY_METADATA_ID, &payload);
+                    }
                 }
-            }
-            let taken = before - rest.count;
-            let packet = Packet::new(SERVER_TAKE_ITEM_ENTITY_ID, encode_take_item(id, collector, taken));
-            self.players.send_to_entity(collector, packet.clone());
-            for viewer in entity.viewers.iter().filter(|viewer| **viewer != collector) {
-                self.players.send_to_entity(*viewer, packet.clone());
-            }
-            if rest.is_empty() {
-                self.remove_locked(&mut inner, id);
-            } else {
-                *stack = rest;
-                let payload = encode_item_metadata(id, rest);
-                self.send_viewers(entity, play::SERVER_ENTITY_METADATA_ID, &payload);
+                EntityKind::Projectile(proj)
+                    if proj.kind == ProjectileKind::Arrow && proj.in_ground && proj.pickup_allowed =>
+                {
+                    let (rest, changed) = inventory.insert(ItemStack::new(projectiles::ITEM_ARROW, 1));
+                    if changed.is_empty() || !rest.is_empty() {
+                        continue;
+                    }
+                    for slot in changed {
+                        if !changed_slots.contains(&slot) {
+                            changed_slots.push(slot);
+                        }
+                    }
+                    let packet = Packet::new(SERVER_TAKE_ITEM_ENTITY_ID, encode_take_item(id, collector, 1));
+                    self.players.send_to_entity(collector, packet.clone());
+                    for viewer in entity.viewers.iter().filter(|viewer| **viewer != collector) {
+                        self.players.send_to_entity(*viewer, packet.clone());
+                    }
+                    self.remove_locked(&mut inner, id);
+                }
+                _ => {}
             }
         }
         changed_slots
@@ -876,6 +923,8 @@ impl EntityManager {
         };
 
         let mut melee_hits: Vec<mobs::MeleeHit> = Vec::new();
+        let mut ranged_shots: Vec<mobs::RangedShot> = Vec::new();
+        let mut projectile_effects: Vec<ProjectileEffect> = Vec::new();
         let mut explosions: Vec<(i32, [f64; 3])> = Vec::new();
         let mut landed_blocks: Vec<([f64; 3], u32, bool)> = Vec::new();
         let mut passive_count = 0_usize;
@@ -887,6 +936,38 @@ impl EntityManager {
             inner.tick += 1;
             now = inner.tick;
             let mut rng = rand::thread_rng();
+
+            // Snapshot living target hitboxes once when any flying projectile exists.
+            let has_flying_projectile = inner.entities.values().any(|e| {
+                matches!(&e.kind, EntityKind::Projectile(p) if !p.in_ground)
+            });
+            let mut targets: Vec<TargetBox> = Vec::new();
+            if has_flying_projectile {
+                for p in &players {
+                    if p.game_mode != 3 {
+                        targets.push(TargetBox {
+                            id: p.entity_id,
+                            is_player: true,
+                            pos: [p.x, p.y, p.z],
+                            half_width: 0.3,
+                            height: 1.8,
+                        });
+                    }
+                }
+                for e in inner.entities.values() {
+                    if e.dying_ticks.is_none() {
+                        if let EntityKind::Mob(mob) = &e.kind {
+                            targets.push(TargetBox {
+                                id: e.id,
+                                is_player: false,
+                                pos: e.pos,
+                                half_width: mob.kind.half_width(),
+                                height: mob.kind.height(),
+                            });
+                        }
+                    }
+                }
+            }
 
             // Physics, AI, aging, despawn.
             let mut removals = Vec::new();
@@ -940,7 +1021,7 @@ impl EntityManager {
                             hostile_count += 1;
                         }
 
-                        let outcome = mobs::step_mob_ai(
+                        let outcome = mobs::step_mob_ai_with_world(
                             mob,
                             entity.id,
                             entity.pos,
@@ -948,6 +1029,7 @@ impl EntityManager {
                             &players,
                             difficulty,
                             entity.blocked_horizontally,
+                            &solid,
                             &mut rng,
                         );
                         entity.yaw = outcome.yaw;
@@ -977,6 +1059,9 @@ impl EntityManager {
                                 }
                             }
                             melee_hits.push(hit);
+                        }
+                        if let Some(shot) = outcome.ranged_attack {
+                            ranged_shots.push(shot);
                         }
                         let hw = mob.kind.half_width();
                         let h = mob.kind.height();
@@ -1012,6 +1097,46 @@ impl EntityManager {
                             removals.push(entity.id);
                         } else if landed || *age > FALLING_BLOCK_MAX_AGE {
                             landed_blocks.push((entity.pos, *block_state, !landed));
+                            removals.push(entity.id);
+                        }
+                    }
+                    EntityKind::Projectile(proj) => {
+                        let outcome = projectiles::step_projectile(
+                            proj,
+                            &mut entity.pos,
+                            &mut entity.vel,
+                            &mut entity.yaw,
+                            &mut entity.pitch,
+                            &mut entity.on_ground,
+                            &targets,
+                            &solid,
+                            &mut rng,
+                        );
+                        projectile_effects.extend(outcome.effects);
+                        if outcome.just_stuck && !entity.viewers.is_empty() {
+                            let sync = encode_sync_position_rotated(
+                                entity.id,
+                                entity.pos,
+                                [0.0; 3],
+                                entity.yaw,
+                                entity.pitch,
+                                true,
+                            );
+                            let zero_vel = encode_velocity(entity.id, [0.0; 3]);
+                            for viewer in &entity.viewers {
+                                self.players.send_to_entity(
+                                    *viewer,
+                                    Packet::new(play::SERVER_SYNC_ENTITY_POSITION_ID, sync.clone()),
+                                );
+                                self.players.send_to_entity(
+                                    *viewer,
+                                    Packet::new(SERVER_ENTITY_VELOCITY_ID, zero_vel.clone()),
+                                );
+                            }
+                            entity.sent_q = quantize(entity.pos);
+                            entity.last_sync = now;
+                        }
+                        if outcome.remove {
                             removals.push(entity.id);
                         }
                     }
@@ -1063,7 +1188,8 @@ impl EntityManager {
                 let yaw_b = play::angle_byte(entity.yaw);
                 let pitch_b = play::angle_byte(entity.pitch);
                 let is_mob = matches!(entity.kind, EntityKind::Mob(_));
-                let turned = is_mob && (yaw_b != entity.sent_yaw || pitch_b != entity.sent_pitch);
+                let tracks_rotation = matches!(entity.kind, EntityKind::Mob(_) | EntityKind::Projectile(_));
+                let turned = tracks_rotation && (yaw_b != entity.sent_yaw || pitch_b != entity.sent_pitch);
                 let periodic = now - entity.last_sync >= SYNC_INTERVAL;
                 if !entity.viewers.is_empty() && (moved || turned || periodic) {
                     let fits = delta.iter().all(|d| i16::try_from(*d).is_ok());
@@ -1093,8 +1219,10 @@ impl EntityManager {
                             entity.on_ground,
                         );
                         self.send_viewers(entity, play::SERVER_ENTITY_MOVE_LOOK_ID, &payload);
-                        let head = play::encode_head_rotation(entity.id, entity.yaw);
-                        self.send_viewers(entity, play::SERVER_ENTITY_HEAD_ROTATION_ID, &head);
+                        if is_mob {
+                            let head = play::encode_head_rotation(entity.id, entity.yaw);
+                            self.send_viewers(entity, play::SERVER_ENTITY_HEAD_ROTATION_ID, &head);
+                        }
                     } else if moved {
                         let payload = play::encode_entity_position(
                             entity.id,
@@ -1112,8 +1240,10 @@ impl EntityManager {
                             entity.on_ground,
                         );
                         self.send_viewers(entity, play::SERVER_ENTITY_LOOK_ID, &payload);
-                        let head = play::encode_head_rotation(entity.id, entity.yaw);
-                        self.send_viewers(entity, play::SERVER_ENTITY_HEAD_ROTATION_ID, &head);
+                        if is_mob {
+                            let head = play::encode_head_rotation(entity.id, entity.yaw);
+                            self.send_viewers(entity, play::SERVER_ENTITY_HEAD_ROTATION_ID, &head);
+                        }
                     }
                 }
                 if moved || periodic {
@@ -1169,7 +1299,7 @@ impl EntityManager {
             }
         }
 
-        // Dispatch deferred combat hits, creeper explosions, and natural spawning outside lock.
+        // Dispatch deferred combat hits, projectile impacts, skeleton shots, creeper explosions, and natural spawning outside lock.
         for hit in melee_hits {
             self.players.send_command(
                 hit.target_entity_id,
@@ -1180,6 +1310,136 @@ impl EntityManager {
                     knockback: hit.knockback,
                 },
             );
+        }
+        for shot in ranged_shots {
+            self.spawn_projectile(
+                ProjectileState::arrow(
+                    shot.shooter_id,
+                    shot.shooter_name,
+                    false,
+                    false,
+                    false,
+                    shot.base_damage,
+                ),
+                shot.origin,
+                shot.vel,
+            );
+        }
+        let combat_now = crate::combat::now_tick();
+        for effect in projectile_effects {
+            match effect {
+                ProjectileEffect::HitPlayer {
+                    target_id,
+                    amount,
+                    source,
+                    attacker,
+                    knockback,
+                    critical,
+                } => {
+                    if let Some(victim) = self.players.find_by_entity(target_id) {
+                        if matches!(victim.game_mode, 0 | 2) {
+                            self.players.send_command(
+                                target_id,
+                                PlayerCommand::Damage {
+                                    amount,
+                                    source,
+                                    attacker,
+                                    knockback,
+                                },
+                            );
+                            if critical {
+                                self.players.broadcast(
+                                    Packet::new(
+                                        play::SERVER_ANIMATION_ID,
+                                        play::encode_entity_animation(
+                                            target_id,
+                                            crate::combat::ANIMATION_CRITICAL_HIT,
+                                        ),
+                                    ),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+                ProjectileEffect::HitMob {
+                    target_id,
+                    amount,
+                    source,
+                    shooter_id,
+                    knockback,
+                    critical,
+                } => {
+                    let Some(target) = self.get(target_id) else {
+                        continue;
+                    };
+                    let viewers = self.viewers_of(target_id);
+                    if let Some(hit) = crate::combat::hurt_entity(self, target_id, amount, combat_now) {
+                        let damage_event =
+                            crate::combat::encode_damage_event(target_id, source, shooter_id);
+                        let status = play::encode_entity_status(
+                            target_id,
+                            crate::combat::ENTITY_STATUS_DEATH,
+                        );
+                        let crit = play::encode_entity_animation(
+                            target_id,
+                            crate::combat::ANIMATION_CRITICAL_HIT,
+                        );
+                        for viewer in viewers {
+                            self.players.send_to_entity(
+                                viewer,
+                                Packet::new(crate::combat::SERVER_DAMAGE_EVENT_ID, damage_event.clone()),
+                            );
+                            if critical {
+                                self.players.send_to_entity(
+                                    viewer,
+                                    Packet::new(play::SERVER_ANIMATION_ID, crit.clone()),
+                                );
+                            }
+                            if hit.died {
+                                self.players.send_to_entity(
+                                    viewer,
+                                    Packet::new(play::SERVER_ENTITY_STATUS_ID, status.clone()),
+                                );
+                            }
+                        }
+                        if !hit.died && !knockback.is_empty() {
+                            let vel = crate::combat::apply_knockbacks(
+                                target.vel,
+                                &knockback,
+                                target.on_ground,
+                            );
+                            self.set_velocity(target_id, vel);
+                        }
+                    }
+                }
+                ProjectileEffect::EnderPearlTeleport { thrower_id, pos } => {
+                    if self.players.find_by_entity(thrower_id).is_some() {
+                        self.players.send_command(
+                            thrower_id,
+                            PlayerCommand::Teleport {
+                                x: pos[0],
+                                y: pos[1],
+                                z: pos[2],
+                                yaw: None,
+                                pitch: None,
+                            },
+                        );
+                        self.players.send_command(
+                            thrower_id,
+                            PlayerCommand::Damage {
+                                amount: projectiles::ENDER_PEARL_DAMAGE,
+                                source: DamageSource::EnderPearl,
+                                attacker: None,
+                                knockback: Vec::new(),
+                            },
+                        );
+                    }
+                }
+                ProjectileEffect::SpawnChicken { pos } => {
+                    self.spawn_mob(MobKind::Chicken, pos, false);
+                }
+            }
         }
         let mob_griefing = level.rules.mob_griefing();
         for (creeper_id, pos) in explosions {
@@ -1309,6 +1569,12 @@ fn spawn_packets(entity: &Entity) -> Vec<Packet> {
             ));
         }
         EntityKind::FallingBlock { .. } => {}
+        EntityKind::Projectile(_) => {
+            packets.push(Packet::new(
+                SERVER_ENTITY_VELOCITY_ID,
+                encode_velocity(entity.id, entity.vel),
+            ));
+        }
     }
     packets
 }
@@ -1707,6 +1973,191 @@ mod tests {
         assert_eq!(reader.read_i8().unwrap(), 0);
         assert_eq!(reader.read_varint().unwrap(), crate::blocks::SAND as i32);
         reader.finish().unwrap();
+    }
+
+    #[test]
+    fn projectile_spawn_packet_carries_shooter_id_and_velocity() {
+        let (entities, players) = manager();
+        let pid = players.allocate_entity_id();
+        let mut rx = players
+            .join(JoinInfo {
+                entity_id: pid,
+                uuid: Uuid::from_u128(88),
+                username: "Archer".into(),
+                properties: Vec::new(),
+                game_mode: 0,
+                x: 0.5,
+                y: 65.0,
+                z: 0.5,
+                yaw: 0.0,
+                pitch: 0.0,
+            })
+            .unwrap();
+        let arrow_id = entities.spawn_projectile(
+            ProjectileState::arrow(pid, "Archer".into(), true, true, true, projectiles::ARROW_BASE_DAMAGE),
+            [0.5, 70.0, 0.5],
+            [2.0, 0.0, 0.0],
+        );
+        entities.tick();
+        let spawn = rx.try_recv().unwrap();
+        assert_eq!(spawn.id, play::SERVER_SPAWN_ENTITY_ID);
+        let vel_pkt = rx.try_recv().unwrap();
+        assert_eq!(vel_pkt.id, SERVER_ENTITY_VELOCITY_ID);
+
+        let mut reader = mc_protocol::codec::PacketReader::new(&spawn.payload);
+        assert_eq!(reader.read_varint().unwrap(), arrow_id);
+        let _uuid = reader.read_uuid().unwrap();
+        assert_eq!(reader.read_varint().unwrap(), projectiles::ENTITY_TYPE_ARROW);
+        let _x = reader.read_f64().unwrap();
+        let _y = reader.read_f64().unwrap();
+        let _z = reader.read_f64().unwrap();
+        // lpVec3 velocity with scale=2 (6 bytes, no continuation)
+        let b0 = reader.read_u8().unwrap();
+        assert_ne!(b0, 0);
+        let _b1 = reader.read_u8().unwrap();
+        let _rest = reader.read_i32().unwrap();
+        let _pitch = reader.read_i8().unwrap();
+        let _yaw = reader.read_i8().unwrap();
+        let _head = reader.read_i8().unwrap();
+        assert_eq!(reader.read_varint().unwrap(), pid);
+        reader.finish().unwrap();
+    }
+
+    #[test]
+    fn arrow_hits_mob_deals_damage_and_snowball_knocks_back() {
+        let (entities, _) = manager();
+        let shooter = 999;
+        let cow = entities.spawn_mob(MobKind::Cow, [3.0, 65.0, 0.5], true);
+        let arrow = entities.spawn_projectile(
+            ProjectileState::arrow(shooter, "Archer".into(), true, false, true, projectiles::ARROW_BASE_DAMAGE),
+            [0.5, 65.7, 0.5],
+            [3.0, 0.0, 0.0],
+        );
+        entities.tick();
+        assert!(entities.get(arrow).is_none(), "arrow should despawn on hitting cow");
+        let after_arrow = entities.get(cow).unwrap();
+        assert_eq!(after_arrow.health, 4.0, "10.0 - ceil(3.0 * 2.0) = 4.0");
+        assert!(after_arrow.vel[0] > 0.1, "cow should receive +X knockback: {:?}", after_arrow.vel);
+
+        // Snowball deals 0 damage to a separate mob but still applies knockback.
+        let pig = entities.spawn_mob(MobKind::Pig, [3.0, 65.0, 10.5], true);
+        let sb = entities.spawn_projectile(
+            ProjectileState::thrown(ProjectileKind::Snowball, shooter, "Archer".into(), true),
+            [1.8, 65.5, 10.5],
+            [1.5, 0.0, 0.0],
+        );
+        entities.tick();
+        assert!(entities.get(sb).is_none());
+        let after_sb = entities.get(pig).unwrap();
+        assert_eq!(after_sb.health, 10.0, "snowball deals 0 damage");
+        assert!(after_sb.vel[0] > 0.1, "snowball should knock pig back: {:?}", after_sb.vel);
+    }
+
+    #[test]
+    fn stuck_arrow_pickup_respects_creative_flag() {
+        let (entities, _) = manager();
+        // Shoot an arrow straight down into the y=64 ground block.
+        let surv = entities.spawn_projectile(
+            ProjectileState::arrow(1, "Surv".into(), true, false, true, projectiles::ARROW_BASE_DAMAGE),
+            [0.5, 65.5, 0.5],
+            [0.0, -1.0, 0.0],
+        );
+        let crea = entities.spawn_projectile(
+            ProjectileState::arrow(2, "Crea".into(), true, false, false, projectiles::ARROW_BASE_DAMAGE),
+            [0.5, 65.5, 0.5],
+            [0.0, -1.0, 0.0],
+        );
+        entities.tick();
+        assert!(matches!(
+            entities.get(surv).unwrap().kind,
+            EntityKind::Projectile(ref p) if p.in_ground
+        ));
+        assert!(matches!(
+            entities.get(crea).unwrap().kind,
+            EntityKind::Projectile(ref p) if p.in_ground
+        ));
+
+        let mut inv = Inventory::default();
+        let changed = entities.pickup(1, [0.5, 65.0, 0.5], &mut inv);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(inv.slots[changed[0]], ItemStack::new(projectiles::ITEM_ARROW, 1));
+        assert!(entities.get(surv).is_none(), "survival arrow picked up");
+        assert!(entities.get(crea).is_some(), "creative arrow cannot be picked up");
+    }
+
+    #[test]
+    fn ender_pearl_teleports_thrower_and_deals_five_damage() {
+        let (entities, players) = manager();
+        let pid = players.allocate_entity_id();
+        let (_pkt_rx, mut cmd_rx) = players
+            .join_with_commands(
+                JoinInfo {
+                    entity_id: pid,
+                    uuid: Uuid::from_u128(99),
+                    username: "Pearler".into(),
+                    properties: Vec::new(),
+                    game_mode: 0,
+                    x: 0.5,
+                    y: 65.0,
+                    z: 0.5,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                },
+                None,
+            )
+            .unwrap();
+        let pearl = entities.spawn_projectile(
+            ProjectileState::thrown(ProjectileKind::EnderPearl, pid, "Pearler".into(), true),
+            [5.5, 65.5, 0.5],
+            [0.0, -1.0, 0.0],
+        );
+        entities.tick();
+        assert!(entities.get(pearl).is_none());
+        let cmd1 = cmd_rx.try_recv().expect("expected Teleport command");
+        match cmd1 {
+            PlayerCommand::Teleport { x, y, z, .. } => {
+                assert!((x - 5.5).abs() < 1e-6);
+                assert!((y - 65.0).abs() < 1e-6);
+                assert!((z - 0.5).abs() < 1e-6);
+            }
+            other => panic!("expected Teleport, got {other:?}"),
+        }
+        let cmd2 = cmd_rx.try_recv().expect("expected Damage command");
+        match cmd2 {
+            PlayerCommand::Damage { amount, source, .. } => {
+                assert_eq!(amount, 5.0);
+                assert_eq!(source, DamageSource::EnderPearl);
+            }
+            other => panic!("expected Damage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn skeleton_tick_spawns_arrow_entity() {
+        let (entities, players) = manager();
+        let pid = players.allocate_entity_id();
+        let _rx = players
+            .join(JoinInfo {
+                entity_id: pid,
+                uuid: Uuid::from_u128(100),
+                username: "Target".into(),
+                properties: Vec::new(),
+                game_mode: 0,
+                x: 8.5,
+                y: 65.0,
+                z: 0.5,
+                yaw: 0.0,
+                pitch: 0.0,
+            })
+            .unwrap();
+        let skel = entities.spawn_mob(MobKind::Skeleton, [0.5, 65.0, 0.5], true);
+        entities.tick();
+        let arrows: Vec<_> = entities
+            .nearby([0.5, 66.0, 0.5], 10.0)
+            .into_iter()
+            .filter(|e| matches!(e.kind, EntityKind::Projectile(ref p) if p.kind == ProjectileKind::Arrow && p.shooter_id == skel && !p.pickup_allowed))
+            .collect();
+        assert_eq!(arrows.len(), 1, "skeleton should fire a non-pickup arrow");
     }
 }
 

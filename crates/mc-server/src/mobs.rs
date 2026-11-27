@@ -68,6 +68,12 @@ pub const HOSTILE_DESPAWN_RANGE: f64 = 128.0;
 
 pub const AGGRO_RANGE: f64 = 16.0;
 pub const ATTACK_COOLDOWN_TICKS: u16 = 20;
+pub const SKELETON_RANGE: f64 = 15.0;
+pub const SKELETON_MIN_DIST: f64 = 6.0;
+pub const SKELETON_MAX_DIST: f64 = 10.0;
+pub const SKELETON_COOLDOWN_MIN: u16 = 20;
+pub const SKELETON_COOLDOWN_MAX: u16 = 40;
+pub const SKELETON_ARROW_SPEED: f64 = 1.6;
 pub const PANIC_DURATION_TICKS: u16 = 100;
 pub const DEATH_REMOVE_TICKS: u8 = 20;
 
@@ -483,19 +489,29 @@ pub struct MeleeHit {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct RangedShot {
+    pub shooter_id: i32,
+    pub shooter_name: String,
+    pub origin: [f64; 3],
+    pub vel: [f64; 3],
+    pub base_damage: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct MobStepOutcome {
     /// Desired horizontal displacement `(dx, dz)` for this tick.
     pub desired_move: [f64; 2],
     pub yaw: f32,
     pub pitch: f32,
     pub melee_attack: Option<MeleeHit>,
+    pub ranged_attack: Option<RangedShot>,
     /// `Some(true)` when creeper starts swelling, `Some(false)` when it stops.
     pub swell_changed: Option<bool>,
     pub explode: bool,
 }
 
-/// Runs one tick of mob AI.
-#[allow(clippy::too_many_arguments)]
+/// Runs one tick of mob AI with an unobstructed world assumption (tests).
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn step_mob_ai(
     mob: &mut MobState,
     mob_id: i32,
@@ -504,6 +520,32 @@ pub fn step_mob_ai(
     players: &[PlayerSnapshot],
     difficulty: Difficulty,
     blocked_horizontally: bool,
+    rng: &mut impl Rng,
+) -> MobStepOutcome {
+    step_mob_ai_with_world(
+        mob,
+        mob_id,
+        pos,
+        current_yaw,
+        players,
+        difficulty,
+        blocked_horizontally,
+        &|_, _, _| false,
+        rng,
+    )
+}
+
+/// Runs one tick of mob AI using `solid` for skeleton line-of-sight checks.
+#[allow(clippy::too_many_arguments)]
+pub fn step_mob_ai_with_world(
+    mob: &mut MobState,
+    mob_id: i32,
+    pos: [f64; 3],
+    current_yaw: f32,
+    players: &[PlayerSnapshot],
+    difficulty: Difficulty,
+    blocked_horizontally: bool,
+    solid: &dyn Fn(i32, i32, i32) -> bool,
     rng: &mut impl Rng,
 ) -> MobStepOutcome {
     mob.attack_cooldown = mob.attack_cooldown.saturating_sub(1);
@@ -518,6 +560,22 @@ pub fn step_mob_ai(
 
             if mob.kind == MobKind::Creeper {
                 return step_creeper_target(mob, pos, target_pos, dist, yaw, pitch);
+            }
+            if mob.kind == MobKind::Skeleton {
+                return step_skeleton_target(
+                    mob,
+                    mob_id,
+                    pos,
+                    eye_from,
+                    target_pos,
+                    eye_to,
+                    dist,
+                    yaw,
+                    pitch,
+                    difficulty,
+                    solid,
+                    rng,
+                );
             }
 
             // Walk straight toward target until close enough to melee.
@@ -564,6 +622,7 @@ pub fn step_mob_ai(
                 yaw,
                 pitch,
                 melee_attack,
+                ranged_attack: None,
                 swell_changed: None,
                 explode: false,
             };
@@ -597,12 +656,92 @@ pub fn step_mob_ai(
             yaw: mob.move_yaw,
             pitch: 0.0,
             melee_attack: None,
+            ranged_attack: None,
             swell_changed: None,
             explode: false,
         };
     }
 
     step_wander(mob, current_yaw, blocked_horizontally, rng)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_skeleton_target(
+    mob: &mut MobState,
+    mob_id: i32,
+    pos: [f64; 3],
+    eye_from: [f64; 3],
+    target_pos: [f64; 3],
+    eye_to: [f64; 3],
+    dist: f64,
+    yaw: f32,
+    pitch: f32,
+    difficulty: Difficulty,
+    solid: &dyn Fn(i32, i32, i32) -> bool,
+    rng: &mut impl Rng,
+) -> MobStepOutcome {
+    let has_los = crate::projectiles::has_line_of_sight(eye_from, eye_to, solid);
+    let horiz = (target_pos[0] - pos[0]).hypot(target_pos[2] - pos[2]);
+    let speed = mob.kind.walk_speed();
+
+    // Keep 6-10 blocks distance when line of sight is clear; otherwise approach.
+    let desired_move = if horiz > 1e-4 {
+        let dir_x = (target_pos[0] - pos[0]) / horiz;
+        let dir_z = (target_pos[2] - pos[2]) / horiz;
+        if !has_los || dist > SKELETON_MAX_DIST {
+            [dir_x * speed, dir_z * speed]
+        } else if dist < SKELETON_MIN_DIST {
+            [-dir_x * speed * 0.8, -dir_z * speed * 0.8]
+        } else {
+            [0.0, 0.0]
+        }
+    } else {
+        [0.0, 0.0]
+    };
+
+    let ranged_attack = if dist <= SKELETON_RANGE
+        && has_los
+        && mob.attack_cooldown == 0
+        && difficulty != Difficulty::Peaceful
+    {
+        mob.attack_cooldown = rng.gen_range(SKELETON_COOLDOWN_MIN..=SKELETON_COOLDOWN_MAX);
+        let dx = target_pos[0] - eye_from[0];
+        let dz = target_pos[2] - eye_from[2];
+        let h = dx.hypot(dz);
+        // Compensate for arrow gravity along the ballistic arc (vanilla `horiz * 0.2`).
+        let dy = (target_pos[1] + 1.1) - eye_from[1] + h * 0.2;
+        let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+        let vel = [
+            dx / len * SKELETON_ARROW_SPEED,
+            dy / len * SKELETON_ARROW_SPEED,
+            dz / len * SKELETON_ARROW_SPEED,
+        ];
+        let base_damage = match difficulty {
+            Difficulty::Peaceful => 0.0,
+            Difficulty::Easy => 1.5,
+            Difficulty::Normal => 2.0,
+            Difficulty::Hard => 2.5,
+        };
+        Some(RangedShot {
+            shooter_id: mob_id,
+            shooter_name: mob.kind.display_name().to_owned(),
+            origin: eye_from,
+            vel,
+            base_damage,
+        })
+    } else {
+        None
+    };
+
+    MobStepOutcome {
+        desired_move,
+        yaw,
+        pitch,
+        melee_attack: None,
+        ranged_attack,
+        swell_changed: None,
+        explode: false,
+    }
 }
 
 fn step_creeper_target(
@@ -633,6 +772,7 @@ fn step_creeper_target(
             yaw,
             pitch,
             melee_attack: None,
+            ranged_attack: None,
             swell_changed,
             explode,
         };
@@ -662,6 +802,7 @@ fn step_creeper_target(
         yaw,
         pitch,
         melee_attack: None,
+        ranged_attack: None,
         swell_changed,
         explode: false,
     }
@@ -696,6 +837,7 @@ fn step_wander(
             yaw: mob.move_yaw,
             pitch: 0.0,
             melee_attack: None,
+            ranged_attack: None,
             swell_changed: None,
             explode: false,
         }
@@ -705,6 +847,7 @@ fn step_wander(
             yaw: current_yaw,
             pitch: 0.0,
             melee_attack: None,
+            ranged_attack: None,
             swell_changed: None,
             explode: false,
         }
@@ -1331,5 +1474,126 @@ mod tests {
 
         let swell = encode_creeper_swell_metadata(7, true);
         assert_eq!(swell, vec![7, META_CREEPER_SWELL_DIR, SERIALIZER_INT as u8, 1, 0xff]);
+    }
+
+    #[test]
+    fn skeleton_ranged_cooldown_los_and_spacing() {
+        let mut rng = StdRng::seed_from_u64(101);
+        let mut skel = MobState::new(MobKind::Skeleton, true);
+        let target_8 = vec![make_player(10, 0, [8.0, 65.0, 0.0])];
+
+        // Clear LOS at 8 blocks: holds position and fires immediately, setting 20..=40 tick cooldown.
+        let out = step_mob_ai_with_world(
+            &mut skel,
+            2,
+            [0.0, 65.0, 0.0],
+            0.0,
+            &target_8,
+            Difficulty::Normal,
+            false,
+            &|_, _, _| false,
+            &mut rng,
+        );
+        assert!(out.melee_attack.is_none());
+        let shot = out.ranged_attack.expect("skeleton should shoot at 8 blocks");
+        assert_eq!(shot.shooter_id, 2);
+        assert!(shot.vel[0] > 0.5);
+        assert_eq!(out.desired_move, [0.0, 0.0]);
+        assert!((SKELETON_COOLDOWN_MIN..=SKELETON_COOLDOWN_MAX).contains(&skel.attack_cooldown));
+        let cooldown = skel.attack_cooldown;
+
+        // Does not fire again until cooldown ticks down to zero.
+        for _ in 0..cooldown - 1 {
+            let o = step_mob_ai_with_world(
+                &mut skel,
+                2,
+                [0.0, 65.0, 0.0],
+                0.0,
+                &target_8,
+                Difficulty::Normal,
+                false,
+                &|_, _, _| false,
+                &mut rng,
+            );
+            assert!(o.ranged_attack.is_none());
+        }
+        let next = step_mob_ai_with_world(
+            &mut skel,
+            2,
+            [0.0, 65.0, 0.0],
+            0.0,
+            &target_8,
+            Difficulty::Normal,
+            false,
+            &|_, _, _| false,
+            &mut rng,
+        );
+        assert!(next.ranged_attack.is_some());
+
+        // Solid wall between skeleton and player blocks LOS: approaches instead of shooting.
+        skel.attack_cooldown = 0;
+        let wall = |x: i32, _y: i32, _z: i32| x == 4;
+        let blocked = step_mob_ai_with_world(
+            &mut skel,
+            2,
+            [0.0, 65.0, 0.0],
+            0.0,
+            &target_8,
+            Difficulty::Normal,
+            false,
+            &wall,
+            &mut rng,
+        );
+        assert!(blocked.ranged_attack.is_none());
+        assert!(blocked.desired_move[0] > 0.0);
+
+        // Closer than 6 blocks: backs away.
+        let target_3 = vec![make_player(10, 0, [3.0, 65.0, 0.0])];
+        let close = step_mob_ai_with_world(
+            &mut skel,
+            2,
+            [0.0, 65.0, 0.0],
+            0.0,
+            &target_3,
+            Difficulty::Normal,
+            false,
+            &|_, _, _| false,
+            &mut rng,
+        );
+        assert!(close.desired_move[0] < 0.0);
+
+        // Farther than 10 blocks (at 13): approaches while still firing within 15 blocks.
+        skel.attack_cooldown = 0;
+        let target_13 = vec![make_player(10, 0, [13.0, 65.0, 0.0])];
+        let far = step_mob_ai_with_world(
+            &mut skel,
+            2,
+            [0.0, 65.0, 0.0],
+            0.0,
+            &target_13,
+            Difficulty::Normal,
+            false,
+            &|_, _, _| false,
+            &mut rng,
+        );
+        assert!(far.desired_move[0] > 0.0);
+        assert!(far.ranged_attack.is_some());
+
+        // Beyond 15 blocks (at 15.5, still within AGGRO_RANGE 16): approaches and does not shoot.
+        skel.attack_cooldown = 0;
+        let target_155 = vec![make_player(10, 0, [15.5, 65.0, 0.0])];
+        let too_far = step_mob_ai_with_world(
+            &mut skel,
+            2,
+            [0.0, 65.0, 0.0],
+            0.0,
+            &target_155,
+            Difficulty::Normal,
+            false,
+            &|_, _, _| false,
+            &mut rng,
+        );
+        assert!(too_far.desired_move[0] > 0.0);
+        assert!(too_far.ranged_attack.is_none());
     }
 }
