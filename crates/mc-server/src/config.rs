@@ -20,6 +20,7 @@ pub struct Config {
     pub play: PlayConfig,
     pub world: WorldConfig,
     pub game: GameConfig,
+    pub chat: ChatConfig,
     pub logging: LoggingConfig,
 }
 
@@ -109,6 +110,22 @@ impl GameConfig {
                 (name.clone(), text)
             })
             .collect()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChatConfig {
+    pub tab_header: String,
+    pub tab_footer: String,
+}
+
+impl Default for ChatConfig {
+    fn default() -> Self {
+        Self {
+            tab_header: "RustMC".to_owned(),
+            tab_footer: "Minecraft 1.21.11".to_owned(),
+        }
     }
 }
 
@@ -224,6 +241,13 @@ impl Config {
                 "status.motd must not exceed 32000 characters",
             ));
         }
+        if self.chat.tab_header.chars().count() > 32_000
+            || self.chat.tab_footer.chars().count() > 32_000
+        {
+            return Err(ConfigError::Invalid(
+                "chat tab_header and tab_footer must not exceed 32000 characters",
+            ));
+        }
         if self.login.compression_threshold > self.network.max_packet_size {
             return Err(ConfigError::Invalid(
                 "login.compression_threshold must not exceed network.max_packet_size",
@@ -333,5 +357,20 @@ keepInventory = 3
         let mut config = Config::default();
         config.network.max_connections = 0;
         assert!(matches!(config.validate(), Err(ConfigError::Invalid(_))));
+    }
+
+    #[test]
+    fn chat_section_parses_and_defaults() {
+        let default_cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(default_cfg.chat.tab_header, "RustMC");
+        assert_eq!(default_cfg.chat.tab_footer, "Minecraft 1.21.11");
+
+        let custom: Config = toml::from_str(
+            "[chat]\ntab_header = \"Welcome\"\ntab_footer = \"Have fun\"\n",
+        )
+        .unwrap();
+        assert_eq!(custom.chat.tab_header, "Welcome");
+        assert_eq!(custom.chat.tab_footer, "Have fun");
+        custom.validate().unwrap();
     }
 }

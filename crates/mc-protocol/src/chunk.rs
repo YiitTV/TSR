@@ -50,7 +50,7 @@ impl ChunkSection {
             }
         }
         writer.put_u8(0);
-        writer.put_varint(1);
+        writer.put_varint(crate::registries::PLAINS_BIOME_ID);
     }
 
     pub fn block(&self, x: usize, y: usize, z: usize) -> u32 {
@@ -236,7 +236,10 @@ mod tests {
     #[test]
     fn single_value_sections_use_the_modern_compact_encoding() {
         let bytes = encode_chunk_data(&[ChunkSection::single(1)]);
-        assert_eq!(bytes, [0x10, 0x00, 0, 1, 0, 1]);
+        assert_eq!(
+            bytes,
+            [0x10, 0x00, 0, 1, 0, crate::registries::PLAINS_BIOME_ID as u8]
+        );
     }
 
     #[test]

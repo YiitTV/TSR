@@ -80,6 +80,7 @@ pub struct JoinInfo {
 struct Entry {
     snapshot: PlayerSnapshot,
     properties: Vec<ProfileProperty>,
+    latency_ms: i32,
     /// Position as the other clients currently believe it to be.
     sent: (f64, f64, f64),
     sender: mpsc::UnboundedSender<Packet>,
@@ -191,7 +192,7 @@ impl PlayerRegistry {
                 &other.username,
                 &entry.properties,
                 i32::from(other.game_mode),
-                0,
+                entry.latency_ms,
             )?;
             let _ = sender.send(Packet::new(play::SERVER_PLAYER_INFO_ID, other_add));
             let _ = sender.send(Packet::new(
@@ -233,6 +234,7 @@ impl PlayerRegistry {
                 sent: (info.x, info.y, info.z),
                 snapshot,
                 properties: info.properties,
+                latency_ms: 0,
                 sender,
             },
         );
@@ -407,6 +409,25 @@ impl PlayerRegistry {
                 play::encode_block_change(x, y, z, state),
             ),
             except,
+        );
+    }
+
+    /// Updates a player's measured ping and broadcasts a Player Info Update
+    /// (latency action) to everyone online when the value changes.
+    pub fn update_latency(&self, entity_id: i32, latency_ms: i32) {
+        let mut inner = self.lock();
+        let Some(entry) = inner.players.get_mut(&entity_id) else {
+            return;
+        };
+        if entry.latency_ms == latency_ms {
+            return;
+        }
+        entry.latency_ms = latency_ms;
+        let uuid = entry.snapshot.uuid;
+        inner.broadcast_raw(
+            play::SERVER_PLAYER_INFO_ID,
+            play::encode_player_info_latency(uuid, latency_ms),
+            None,
         );
     }
 
@@ -653,5 +674,37 @@ mod tests {
                 .iter()
                 .any(|packet| packet.id == play::SERVER_ENTITY_METADATA_ID)
         );
+    }
+
+    #[test]
+    fn latency_update_broadcasts_player_info_and_persists_for_new_joiners() {
+        let registry = PlayerRegistry::new();
+        let (a, mut rx_a) = join(&registry, "Alice", 1);
+        let (_b, mut rx_b) = join(&registry, "Bob", 2);
+        drain(&mut rx_a);
+        drain(&mut rx_b);
+
+        registry.update_latency(a, 37);
+        registry.update_latency(a, 37); // unchanged: no duplicate packet
+        let to_a = drain(&mut rx_a);
+        let to_b = drain(&mut rx_b);
+        assert_eq!(to_a.len(), 1);
+        assert_eq!(to_a, to_b);
+        assert_eq!(to_a[0].id, play::SERVER_PLAYER_INFO_ID);
+        assert_eq!(
+            to_a[0].payload,
+            play::encode_player_info_latency(Uuid::from_u128(1), 37)
+        );
+
+        let (_c, mut rx_c) = join(&registry, "Carol", 3);
+        let to_c = drain(&mut rx_c);
+        let alice_info = to_c
+            .iter()
+            .find(|p| {
+                p.id == play::SERVER_PLAYER_INFO_ID
+                    && p.payload.windows(16).any(|w| w == Uuid::from_u128(1).as_bytes())
+            })
+            .expect("Carol receives Alice's player info");
+        assert_eq!(*alice_info.payload.last().unwrap(), 37);
     }
 }

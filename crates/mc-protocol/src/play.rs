@@ -551,6 +551,16 @@ pub fn encode_player_info_remove(uuids: &[uuid::Uuid]) -> Vec<u8> {
     writer.into_inner()
 }
 
+/// Player Info Update (`0x44`) updating only latency for one player.
+pub fn encode_player_info_latency(uuid: uuid::Uuid, latency_ms: i32) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_u8(PLAYER_INFO_LATENCY);
+    writer.put_varint(1);
+    writer.put_uuid(uuid);
+    writer.put_varint(latency_ms);
+    writer.into_inner()
+}
+
 /// Spawn Entity for a player (zero velocity).
 pub fn encode_spawn_player(
     entity_id: i32,
@@ -1107,5 +1117,257 @@ mod container_tests {
         writer.put_i16(-1);
         writer.put_varint(0);
         assert_eq!(CreativeSlot::decode(&writer.into_inner()).unwrap().item, None);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chat, server data, disconnect and tab list packets (protocol 774; ids
+// verified against PrismarineJS minecraft-data data/pc/1.21.11/protocol.json)
+// ---------------------------------------------------------------------------
+
+pub const CLIENT_MESSAGE_ACKNOWLEDGEMENT_ID: i32 = 0x05;
+pub const CLIENT_CHAT_MESSAGE_ID: i32 = 0x08;
+pub const CLIENT_CHAT_SESSION_UPDATE_ID: i32 = 0x09;
+
+pub const SERVER_DISCONNECT_ID: i32 = 0x20;
+pub const SERVER_SERVER_DATA_ID: i32 = 0x54;
+pub const SERVER_TAB_LIST_ID: i32 = 0x78;
+
+pub const MAX_CHAT_MESSAGE_CHARS: usize = 256;
+const CHAT_SIGNATURE_LEN: usize = 256;
+const CHAT_ACK_BITSET_LEN: usize = 3;
+const MAX_CHAT_PUBLIC_KEY_BYTES: usize = 1024;
+const MAX_CHAT_KEY_SIGNATURE_BYTES: usize = 4096;
+
+fn read_fixed<const N: usize>(reader: &mut PacketReader<'_>) -> Result<[u8; N], CodecError> {
+    let mut bytes = [0u8; N];
+    for byte in &mut bytes {
+        *byte = reader.read_u8()?;
+    }
+    Ok(bytes)
+}
+
+/// Serverbound Chat Message (`0x08` in protocol 774).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChatMessage {
+    pub message: String,
+    pub timestamp: i64,
+    pub salt: i64,
+    pub signature: Option<[u8; CHAT_SIGNATURE_LEN]>,
+    pub message_count: i32,
+    pub acknowledged: [u8; CHAT_ACK_BITSET_LEN],
+    pub checksum: u8,
+}
+
+impl ChatMessage {
+    pub fn decode(payload: &[u8]) -> Result<Self, CodecError> {
+        let mut reader = PacketReader::new(payload);
+        let message = reader.read_string(MAX_CHAT_MESSAGE_CHARS)?;
+        let timestamp = reader.read_i64()?;
+        let salt = reader.read_i64()?;
+        let signature = if reader.read_bool()? {
+            Some(read_fixed::<CHAT_SIGNATURE_LEN>(&mut reader)?)
+        } else {
+            None
+        };
+        let message_count = reader.read_varint()?;
+        if message_count < 0 {
+            return Err(CodecError::InvalidValue("negative chat message count"));
+        }
+        let acknowledged = read_fixed::<CHAT_ACK_BITSET_LEN>(&mut reader)?;
+        let checksum = reader.read_u8()?;
+        reader.finish()?;
+        Ok(Self {
+            message,
+            timestamp,
+            salt,
+            signature,
+            message_count,
+            acknowledged,
+            checksum,
+        })
+    }
+}
+
+/// Serverbound Player Session / Chat Session Update (`0x09` in protocol 774).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChatSessionUpdate {
+    pub session_id: uuid::Uuid,
+    pub expires_at: i64,
+    pub public_key: Vec<u8>,
+    pub key_signature: Vec<u8>,
+}
+
+impl ChatSessionUpdate {
+    pub fn decode(payload: &[u8]) -> Result<Self, CodecError> {
+        let mut reader = PacketReader::new(payload);
+        let session_id = reader.read_uuid()?;
+        let expires_at = reader.read_i64()?;
+        let public_key = reader.read_byte_array(MAX_CHAT_PUBLIC_KEY_BYTES)?;
+        let key_signature = reader.read_byte_array(MAX_CHAT_KEY_SIGNATURE_BYTES)?;
+        reader.finish()?;
+        Ok(Self {
+            session_id,
+            expires_at,
+            public_key,
+            key_signature,
+        })
+    }
+}
+
+/// Serverbound Message Acknowledgment (`0x05` in protocol 774).
+pub fn decode_message_acknowledgement(payload: &[u8]) -> Result<i32, CodecError> {
+    let mut reader = PacketReader::new(payload);
+    let count = reader.read_varint()?;
+    reader.finish()?;
+    if count < 0 {
+        return Err(CodecError::InvalidValue("negative chat acknowledgement count"));
+    }
+    Ok(count)
+}
+
+/// Play-state Disconnect (`0x20`) with a network-NBT reason text component.
+pub fn encode_disconnect_nbt(reason_nbt: &[u8]) -> Vec<u8> {
+    reason_nbt.to_vec()
+}
+
+/// Death Combat Event (`0x42`) with a network-NBT message text component.
+pub fn encode_death_nbt(player_id: i32, message_nbt: &[u8]) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_varint(player_id);
+    writer.put_bytes(message_nbt);
+    writer.into_inner()
+}
+
+/// Server Data (`0x54`): MOTD as network NBT plus optional PNG icon bytes.
+/// Note: in 1.21.11 (protocol 774), `enforcesSecureChat` lives in Play Login (`0x30`).
+pub fn encode_server_data(motd_nbt: &[u8], icon: Option<&[u8]>) -> Result<Vec<u8>, CodecError> {
+    let mut writer = PacketWriter::new();
+    writer.put_bytes(motd_nbt);
+    writer.put_bool(icon.is_some());
+    if let Some(icon_bytes) = icon {
+        writer.put_byte_array(icon_bytes)?;
+    }
+    Ok(writer.into_inner())
+}
+
+/// Set Tab List Header And Footer (`0x78`): two network-NBT text components.
+pub fn encode_tab_list_header_footer(header_nbt: &[u8], footer_nbt: &[u8]) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_bytes(header_nbt);
+    writer.put_bytes(footer_nbt);
+    writer.into_inner()
+}
+
+#[cfg(test)]
+mod chat_tests {
+    use super::*;
+
+    #[test]
+    fn decodes_unsigned_and_signed_chat_message() {
+        let mut writer = PacketWriter::new();
+        writer.put_string("hello world", MAX_CHAT_MESSAGE_CHARS).unwrap();
+        writer.put_i64(1_700_000_000_000);
+        writer.put_i64(42);
+        writer.put_bool(false);
+        writer.put_varint(3);
+        writer.put_bytes(&[0x01, 0x02, 0x03]);
+        writer.put_u8(0x7f);
+
+        let decoded = ChatMessage::decode(&writer.into_inner()).unwrap();
+        assert_eq!(decoded.message, "hello world");
+        assert_eq!(decoded.timestamp, 1_700_000_000_000);
+        assert_eq!(decoded.salt, 42);
+        assert_eq!(decoded.signature, None);
+        assert_eq!(decoded.message_count, 3);
+        assert_eq!(decoded.acknowledged, [0x01, 0x02, 0x03]);
+        assert_eq!(decoded.checksum, 0x7f);
+
+        let sig = [0xab_u8; 256];
+        let mut signed = PacketWriter::new();
+        signed.put_string("signed", MAX_CHAT_MESSAGE_CHARS).unwrap();
+        signed.put_i64(10);
+        signed.put_i64(-99);
+        signed.put_bool(true);
+        signed.put_bytes(&sig);
+        signed.put_varint(0);
+        signed.put_bytes(&[0, 0, 0]);
+        signed.put_u8(1);
+
+        let decoded = ChatMessage::decode(&signed.into_inner()).unwrap();
+        assert_eq!(decoded.signature, Some(sig));
+        assert_eq!(decoded.salt, -99);
+    }
+
+    #[test]
+    fn rejects_overlong_and_malformed_chat_message() {
+        let long_msg = "a".repeat(257);
+        let mut writer = PacketWriter::new();
+        writer.put_string(&long_msg, 300).unwrap();
+        writer.put_i64(0);
+        writer.put_i64(0);
+        writer.put_bool(false);
+        writer.put_varint(0);
+        writer.put_bytes(&[0, 0, 0]);
+        writer.put_u8(0);
+        assert!(matches!(
+            ChatMessage::decode(&writer.into_inner()),
+            Err(CodecError::StringTooLong(_, 256))
+        ));
+
+        let mut negative_count = PacketWriter::new();
+        negative_count.put_string("ok", 256).unwrap();
+        negative_count.put_i64(0);
+        negative_count.put_i64(0);
+        negative_count.put_bool(false);
+        negative_count.put_varint(-1);
+        negative_count.put_bytes(&[0, 0, 0]);
+        negative_count.put_u8(0);
+        assert!(matches!(
+            ChatMessage::decode(&negative_count.into_inner()),
+            Err(CodecError::InvalidValue(_))
+        ));
+    }
+
+    #[test]
+    fn decodes_chat_session_update_and_message_ack() {
+        let session_id = uuid::Uuid::from_u128(0xdead_beef);
+        let mut writer = PacketWriter::new();
+        writer.put_uuid(session_id);
+        writer.put_i64(999_999);
+        writer.put_byte_array(&[1, 2, 3, 4]).unwrap();
+        writer.put_byte_array(&[5, 6]).unwrap();
+        let session = ChatSessionUpdate::decode(&writer.into_inner()).unwrap();
+        assert_eq!(session.session_id, session_id);
+        assert_eq!(session.expires_at, 999_999);
+        assert_eq!(session.public_key, vec![1, 2, 3, 4]);
+        assert_eq!(session.key_signature, vec![5, 6]);
+
+        let mut ack = PacketWriter::new();
+        ack.put_varint(5);
+        assert_eq!(decode_message_acknowledgement(&ack.into_inner()).unwrap(), 5);
+
+        let mut bad_ack = PacketWriter::new();
+        bad_ack.put_varint(-1);
+        assert!(decode_message_acknowledgement(&bad_ack.into_inner()).is_err());
+    }
+
+    #[test]
+    fn encodes_server_data_tab_list_and_latency() {
+        let data = encode_server_data(&[10, 0], None).unwrap();
+        assert_eq!(data, vec![10, 0, 0]);
+
+        let data_with_icon = encode_server_data(&[10, 0], Some(&[0x89, 0x50])).unwrap();
+        assert_eq!(data_with_icon, vec![10, 0, 1, 2, 0x89, 0x50]);
+
+        let tab = encode_tab_list_header_footer(&[8, 0, 1, b'H'], &[8, 0, 1, b'F']);
+        assert_eq!(tab, vec![8, 0, 1, b'H', 8, 0, 1, b'F']);
+
+        let uuid = uuid::Uuid::from_u128(7);
+        let latency = encode_player_info_latency(uuid, 42);
+        let mut expected = vec![PLAYER_INFO_LATENCY, 1];
+        expected.extend_from_slice(uuid.as_bytes());
+        expected.push(42);
+        assert_eq!(latency, expected);
     }
 }

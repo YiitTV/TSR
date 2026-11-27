@@ -4,6 +4,7 @@ use mc_protocol::{
     MAX_STRING_CHARS,
     codec::{CodecError, Frame, PacketReader, PacketWriter},
     configuration,
+    registries,
     handshake::{HANDSHAKE_PACKET_ID, Handshake, NextState},
     login::{
         ENCRYPTION_REQUEST_ID, ENCRYPTION_RESPONSE_ID, EncryptionResponse, GameProfile,
@@ -24,8 +25,8 @@ use tracing::{debug, info, warn};
 
 use crate::{
     Config,
-    container,
     authentication::{AuthenticationError, LoginService, offline_uuid, valid_username},
+    chat, container,
     game_state::{GameMode, GameState, GameSync},
     players::{self, JoinInfo, PlayerRegistry},
     survival, terrain,
@@ -218,6 +219,12 @@ async fn handle_configuration(transport: &mut ServerTransport) -> Result<(), Con
     let vanilla_pack = configuration::KnownPack::vanilla();
     let packs = configuration::encode_known_packs(std::slice::from_ref(&vanilla_pack))?;
     transport
+        .write_frame(
+            configuration::SERVER_FEATURE_FLAGS_ID,
+            &registries::encode_vanilla_feature_flags()?,
+        )
+        .await?;
+    transport
         .write_frame(configuration::SERVER_SELECT_KNOWN_PACKS_ID, &packs)
         .await?;
     let mut finish_sent = false;
@@ -229,12 +236,16 @@ async fn handle_configuration(transport: &mut ServerTransport) -> Result<(), Con
                 if !selected.contains(&vanilla_pack) {
                     return Err(ConnectionError::MissingVanillaKnownPack);
                 }
-                transport
-                    .write_frame(
-                        configuration::SERVER_FEATURE_FLAGS_ID,
-                        &configuration::encode_empty_list(),
-                    )
-                    .await?;
+                // The client knows the vanilla pack, so registry entries are sent
+                // by name only and their contents come from the client's own data.
+                for (registry, entries) in registries::SYNCED_REGISTRIES {
+                    transport
+                        .write_frame(
+                            registries::SERVER_REGISTRY_DATA_ID,
+                            &registries::encode_registry_data(registry, entries)?,
+                        )
+                        .await?;
+                }
                 transport
                     .write_frame(
                         configuration::SERVER_TAGS_ID,
@@ -361,13 +372,34 @@ async fn handle_play(
         &mut loaded_chunks,
     )
     .await?;
+    let server_data = chat::server_data_packet(&config.status.motd)?;
+    transport
+        .write_frame(server_data.id, &server_data.payload)
+        .await?;
+    let tab_list = chat::tab_list_packet(&config.chat.tab_header, &config.chat.tab_footer);
+    transport
+        .write_frame(tab_list.id, &tab_list.payload)
+        .await?;
+    let self_info = play::encode_player_info_add(
+        profile.uuid,
+        &profile.username,
+        &profile.properties,
+        i32::from(state.game_mode),
+        0,
+    )?;
+    transport
+        .write_frame(play::SERVER_PLAYER_INFO_ID, &self_info)
+        .await?;
     info!(username = profile.username, uuid = %profile.uuid, "entered play state");
 
     let keep_alive_interval =
         std::time::Duration::from_secs(config.play.keep_alive_interval_seconds);
     let mut timer = interval(keep_alive_interval);
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut survival_timer = interval(std::time::Duration::from_millis(50));
+    let mut survival_timer = tokio::time::interval_at(
+        Instant::now() + std::time::Duration::from_millis(50),
+        std::time::Duration::from_millis(50),
+    );
     let mut game_rx = game.subscribe();
     let mut game_time_timer = tokio::time::interval_at(
         Instant::now() + std::time::Duration::from_secs(1),
@@ -385,6 +417,7 @@ async fn handle_play(
     let mut containers = container::Session::new(container::ChestStore::shared(&config.world.path));
     let mut active_dig = None;
     let mut sent_pose = (false, false);
+    let mut spam_limiter = chat::SpamLimiter::default();
     let mut outbound = players.join(JoinInfo {
         entity_id,
         uuid: profile.uuid,
@@ -397,7 +430,7 @@ async fn handle_play(
         yaw: state.yaw,
         pitch: state.pitch,
     })?;
-    players.broadcast_system_message(&format!("{} joined the game", profile.username));
+    chat::broadcast_join(&players, &profile.username);
     let result = async {
         loop {
             tokio::select! {
@@ -429,14 +462,23 @@ async fn handle_play(
                         ).await?;
                     }
                     if update.died {
+                        let death_nbt =
+                            chat::death_component(&profile.username, "death.attack.starve")
+                                .to_nbt();
                         transport.write_frame(
                             play::SERVER_DEATH_COMBAT_EVENT_ID,
-                            &play::encode_death(
-                                login.entity_id,
-                                &profile.username,
-                                "death.attack.starve",
-                            ),
+                            &play::encode_death_nbt(login.entity_id, &death_nbt),
                         ).await?;
+                        if game.snapshot().rules.show_death_messages() {
+                            let chat_payload = play::encode_system_chat_nbt(&death_nbt, false);
+                            transport
+                                .write_frame(play::SERVER_SYSTEM_CHAT_ID, &chat_payload)
+                                .await?;
+                            players.broadcast(
+                                players::Packet::new(play::SERVER_SYSTEM_CHAT_ID, chat_payload),
+                                Some(entity_id),
+                            );
+                        }
                         active_dig = None;
                     }
                 }
@@ -460,10 +502,52 @@ async fn handle_play(
                         let mut reader = PacketReader::new(&frame.payload);
                         let value = reader.read_i64()?;
                         reader.finish()?;
-                        if pending_keep_alive.map(|(id, _)| id) != Some(value) {
+                        let Some((expected, sent_at)) = pending_keep_alive else {
+                            return Err(ConnectionError::InvalidKeepAlive(value));
+                        };
+                        if expected != value {
                             return Err(ConnectionError::InvalidKeepAlive(value));
                         }
                         pending_keep_alive = None;
+                        let rtt_ms = sent_at.elapsed().as_millis().min(i32::MAX as u128) as i32;
+                        players.update_latency(entity_id, rtt_ms);
+                    } else if frame.id == play::CLIENT_CHAT_MESSAGE_ID {
+                        let chat_msg = play::ChatMessage::decode(&frame.payload)?;
+                        if chat::has_illegal_characters(&chat_msg.message) {
+                            warn!(
+                                username = profile.username,
+                                "disconnecting player for illegal characters in chat"
+                            );
+                            let kick = chat::disconnect_packet(&chat::illegal_characters_reason());
+                            transport.write_frame(kick.id, &kick.payload).await?;
+                            return Ok(());
+                        }
+                        if !spam_limiter.check_now() {
+                            warn!(
+                                username = profile.username,
+                                "disconnecting player for chat spam"
+                            );
+                            let kick = chat::disconnect_packet(&chat::spam_reason());
+                            transport.write_frame(kick.id, &kick.payload).await?;
+                            return Ok(());
+                        }
+                        if !chat_msg.message.is_empty() {
+                            chat::broadcast_chat(&players, &profile.username, &chat_msg.message);
+                        }
+                    } else if frame.id == play::CLIENT_CHAT_SESSION_UPDATE_ID {
+                        let session = play::ChatSessionUpdate::decode(&frame.payload)?;
+                        debug!(
+                            username = profile.username,
+                            session_id = %session.session_id,
+                            "accepted chat session update"
+                        );
+                    } else if frame.id == play::CLIENT_MESSAGE_ACKNOWLEDGEMENT_ID {
+                        let count = play::decode_message_acknowledgement(&frame.payload)?;
+                        debug!(
+                            username = profile.username,
+                            count,
+                            "accepted chat message acknowledgement"
+                        );
                     } else if frame.id == play::CLIENT_TELEPORT_CONFIRM_ID {
                         let mut reader = PacketReader::new(&frame.payload);
                         let value = reader.read_varint()?;
@@ -592,14 +676,25 @@ async fn handle_play(
                             ).await?;
                         }
                         if update.died {
+                            let death_nbt = chat::death_component(
+                                &profile.username,
+                                "death.fell.accident.generic",
+                            )
+                            .to_nbt();
                             transport.write_frame(
                                 play::SERVER_DEATH_COMBAT_EVENT_ID,
-                                &play::encode_death(
-                                    login.entity_id,
-                                    &profile.username,
-                                    "death.fell.accident.generic",
-                                ),
+                                &play::encode_death_nbt(login.entity_id, &death_nbt),
                             ).await?;
+                            if game.snapshot().rules.show_death_messages() {
+                                let chat_payload = play::encode_system_chat_nbt(&death_nbt, false);
+                                transport
+                                    .write_frame(play::SERVER_SYSTEM_CHAT_ID, &chat_payload)
+                                    .await?;
+                                players.broadcast(
+                                    players::Packet::new(play::SERVER_SYSTEM_CHAT_ID, chat_payload),
+                                    Some(entity_id),
+                                );
+                            }
                             active_dig = None;
                         }
                         let new_center = (
@@ -635,7 +730,7 @@ async fn handle_play(
     }
     .await;
     if players.leave(entity_id) {
-        players.broadcast_system_message(&format!("{} left the game", profile.username));
+        chat::broadcast_leave(&players, &profile.username);
     }
     containers.close(&mut state.inventory);
     let save_result = world.save_player(profile.uuid, state).await;
@@ -1459,6 +1554,14 @@ mod tests {
         let mut reader = PacketReader::new(&death.payload);
         assert_eq!(reader.read_varint().unwrap(), 1);
         assert_eq!(reader.read_u8().unwrap(), 10);
+        let death_chat = read_game_frame(&mut client).await;
+        assert_eq!(death_chat.id, play::SERVER_SYSTEM_CHAT_ID);
+        assert!(
+            death_chat
+                .payload
+                .windows(b"death.fell.accident.generic".len())
+                .any(|w| w == b"death.fell.accident.generic")
+        );
 
         let mut command = PacketWriter::new();
         command.put_varint(0);
@@ -1554,6 +1657,14 @@ mod tests {
         assert_eq!(death.id, play::SERVER_DEATH_COMBAT_EVENT_ID);
         assert!(
             death
+                .payload
+                .windows(b"death.attack.starve".len())
+                .any(|window| window == b"death.attack.starve")
+        );
+        let death_chat = read_game_frame(&mut client).await;
+        assert_eq!(death_chat.id, play::SERVER_SYSTEM_CHAT_ID);
+        assert!(
+            death_chat
                 .payload
                 .windows(b"death.attack.starve".len())
                 .any(|window| window == b"death.attack.starve")
@@ -1682,6 +1793,8 @@ mod tests {
     }
 
     async fn complete_configuration_and_play(client: &mut ServerTransport) {
+        let flags = client.read_frame().await.unwrap().unwrap();
+        assert_eq!(flags.id, configuration::SERVER_FEATURE_FLAGS_ID);
         let select = client.read_frame().await.unwrap().unwrap();
         assert_eq!(select.id, configuration::SERVER_SELECT_KNOWN_PACKS_ID);
         let packs = configuration::decode_known_packs(&select.payload).unwrap();
@@ -1694,8 +1807,13 @@ mod tests {
             .await
             .unwrap();
 
+        for (registry, _) in registries::SYNCED_REGISTRIES {
+            let frame = client.read_frame().await.unwrap().unwrap();
+            assert_eq!(frame.id, registries::SERVER_REGISTRY_DATA_ID);
+            let mut reader = PacketReader::new(&frame.payload);
+            assert_eq!(reader.read_string(MAX_STRING_CHARS).unwrap(), *registry);
+        }
         for expected in [
-            configuration::SERVER_FEATURE_FLAGS_ID,
             configuration::SERVER_TAGS_ID,
             configuration::SERVER_FINISH_CONFIGURATION_ID,
         ] {
@@ -1781,11 +1899,15 @@ mod tests {
             .await
             .unwrap();
 
-        // Join broadcasts (system chat, player info, time sync) may arrive before keep-alive.
+        // Join broadcasts (server data, tab list, system chat, player info, time sync) may arrive before keep-alive.
+        let mut saw_server_data = false;
+        let mut saw_tab_list = false;
         let keep_alive = loop {
             let frame = client.read_frame().await.unwrap().unwrap();
             match frame.id {
                 play::SERVER_KEEP_ALIVE_ID => break frame,
+                play::SERVER_SERVER_DATA_ID => saw_server_data = true,
+                play::SERVER_TAB_LIST_ID => saw_tab_list = true,
                 play::SERVER_SYSTEM_CHAT_ID
                 | play::SERVER_PLAYER_INFO_ID
                 | play::SERVER_UPDATE_TIME_ID
@@ -1793,6 +1915,8 @@ mod tests {
                 other => panic!("unexpected packet before keep-alive: {other}"),
             }
         };
+        assert!(saw_server_data, "server data packet was not sent on join");
+        assert!(saw_tab_list, "tab list header/footer packet was not sent on join");
         let mut reader = PacketReader::new(&keep_alive.payload);
         let value = reader.read_i64().unwrap();
         reader.finish().unwrap();
@@ -1804,11 +1928,99 @@ mod tests {
             .unwrap();
     }
 
-    /// Reads the next frame, skipping periodic time sync packets that can arrive at any point.
+    #[tokio::test]
+    async fn handles_chat_session_ack_broadcast_and_illegal_character_kick() {
+        let (address, server, world) = spawn_server().await;
+        let mut client = connect_offline(address, "Chatter").await;
+        complete_configuration_and_play(&mut client).await;
+
+        // Player Session (0x09) and Message Acknowledgement (0x05) are accepted without disconnect.
+        let mut session = PacketWriter::new();
+        session.put_uuid(Uuid::from_u128(42));
+        session.put_i64(1_800_000_000_000);
+        session.put_byte_array(&[1, 2, 3]).unwrap();
+        session.put_byte_array(&[4, 5]).unwrap();
+        client
+            .write_frame(play::CLIENT_CHAT_SESSION_UPDATE_ID, &session.into_inner())
+            .await
+            .unwrap();
+
+        let mut ack = PacketWriter::new();
+        ack.put_varint(2);
+        client
+            .write_frame(play::CLIENT_MESSAGE_ACKNOWLEDGEMENT_ID, &ack.into_inner())
+            .await
+            .unwrap();
+
+        // Valid chat message is broadcast back as System Chat (0x77) using chat.type.text.
+        let mut msg = PacketWriter::new();
+        msg.put_string("hello chat", play::MAX_CHAT_MESSAGE_CHARS)
+            .unwrap();
+        msg.put_i64(1_700_000_000_000);
+        msg.put_i64(123);
+        msg.put_bool(false);
+        msg.put_varint(0);
+        msg.put_bytes(&[0, 0, 0]);
+        msg.put_u8(0);
+        client
+            .write_frame(play::CLIENT_CHAT_MESSAGE_ID, &msg.into_inner())
+            .await
+            .unwrap();
+
+        let broadcast = loop {
+            let frame = read_game_frame(&mut client).await;
+            if frame.id == play::SERVER_SYSTEM_CHAT_ID
+                && frame
+                    .payload
+                    .windows(b"hello chat".len())
+                    .any(|w| w == b"hello chat")
+            {
+                break frame;
+            }
+        };
+        assert!(
+            broadcast
+                .payload
+                .windows(b"chat.type.text".len())
+                .any(|w| w == b"chat.type.text")
+        );
+
+        // Illegal character triggers a Play Disconnect (0x20) with the vanilla key.
+        let mut illegal = PacketWriter::new();
+        illegal
+            .put_string("bad §c text", play::MAX_CHAT_MESSAGE_CHARS)
+            .unwrap();
+        illegal.put_i64(1_700_000_000_001);
+        illegal.put_i64(456);
+        illegal.put_bool(false);
+        illegal.put_varint(0);
+        illegal.put_bytes(&[0, 0, 0]);
+        illegal.put_u8(0);
+        client
+            .write_frame(play::CLIENT_CHAT_MESSAGE_ID, &illegal.into_inner())
+            .await
+            .unwrap();
+
+        let disconnect = read_game_frame(&mut client).await;
+        assert_eq!(disconnect.id, play::SERVER_DISCONNECT_ID);
+        assert!(
+            disconnect
+                .payload
+                .windows(b"multiplayer.disconnect.illegal_characters".len())
+                .any(|w| w == b"multiplayer.disconnect.illegal_characters")
+        );
+        server.await.unwrap().unwrap();
+        std::fs::remove_dir_all(world.root()).unwrap();
+    }
+
+    /// Reads the next frame, skipping periodic time sync and latency updates that can arrive at any point.
     async fn read_game_frame(client: &mut ServerTransport) -> Frame {
         loop {
             let frame = client.read_frame().await.unwrap().unwrap();
-            if frame.id != play::SERVER_UPDATE_TIME_ID {
+            if !matches!(
+                frame.id,
+                play::SERVER_UPDATE_TIME_ID | play::SERVER_PLAYER_INFO_ID
+            ) {
                 return frame;
             }
         }

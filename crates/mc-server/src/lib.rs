@@ -1,5 +1,6 @@
 mod authentication;
 mod blocks;
+mod chat;
 mod config;
 mod container;
 mod connection;
@@ -9,6 +10,7 @@ mod players;
 mod server;
 mod survival;
 mod terrain;
+mod text;
 mod world;
 
 pub use config::Config;

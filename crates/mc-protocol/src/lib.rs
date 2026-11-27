@@ -3,6 +3,7 @@ pub mod codec;
 pub mod configuration;
 pub mod handshake;
 pub mod login;
+pub mod registries;
 pub mod play;
 pub mod transport;
 pub mod version;
