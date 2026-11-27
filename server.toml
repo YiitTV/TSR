@@ -33,6 +33,7 @@ difficulty = "normal"            # peaceful, easy, normal, hard
 hardcore = false
 seed = 0
 spawn_protection = 16
+pvp = true                       # players can damage each other
 
 # Initial game rules; only used when the world has no level.json yet.
 [game.gamerules]

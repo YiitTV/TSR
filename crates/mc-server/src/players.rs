@@ -60,6 +60,13 @@ pub enum PlayerCommand {
     Kill,
     Kick(Text),
     UpdatePermissionLevel(u8),
+    /// Melee/other damage dealt by someone else (see `combat.rs`).
+    Damage {
+        amount: f32,
+        source: crate::combat::DamageSource,
+        attacker: Option<crate::combat::Attacker>,
+        knockback: Vec<crate::combat::Knockback>,
+    },
     Save(Option<oneshot::Sender<()>>),
 }
 

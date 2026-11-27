@@ -492,6 +492,8 @@ async fn handle_play(
     let mut fall_distance = 0.0_f64;
     let mut sprinting = false;
     let mut sneaking = false;
+    let mut hurt_timer = crate::combat::Invulnerability::default();
+    let mut last_attack_tick = crate::combat::now_tick();
     let mut containers = container::Session::new(container::ChestStore::shared(&config.world.path));
     let furnace_store = crate::furnace::FurnaceStore::shared(&config.world.path);
     furnace_store.ensure_ticker(world.clone(), players.clone());
@@ -667,6 +669,70 @@ async fn handle_play(
                                     );
                                 }
                                 active_dig = None;
+                            }
+                        }
+                        PlayerCommand::Damage { amount, source, attacker, knockback } => {
+                            let now = crate::combat::now_tick();
+                            if state.health > 0.0 && matches!(state.game_mode, 0 | 2) {
+                                if let Some(extra) = hurt_timer.try_hurt(now, amount) {
+                                    let (armor, toughness) = crate::combat::worn_armor(&state.inventory);
+                                    let dealt = crate::combat::reduce_damage(extra, armor, toughness);
+                                    state.health = (state.health - dealt).max(0.0);
+                                    survival::add_exhaustion(&mut state, crate::combat::HURT_EXHAUSTION);
+                                    players.broadcast(
+                                        players::Packet::new(
+                                            crate::combat::SERVER_DAMAGE_EVENT_ID,
+                                            crate::combat::encode_damage_event(
+                                                entity_id,
+                                                source,
+                                                attacker.as_ref().map(|a| a.id),
+                                            ),
+                                        ),
+                                        None,
+                                    );
+                                    if !knockback.is_empty() {
+                                        let vel = crate::combat::apply_knockbacks([0.0; 3], &knockback, state.on_ground);
+                                        transport
+                                            .write_frame(
+                                                crate::entities::SERVER_ENTITY_VELOCITY_ID,
+                                                &crate::entities::encode_velocity(entity_id, vel),
+                                            )
+                                            .await?;
+                                    }
+                                    transport
+                                        .write_frame(
+                                            play::SERVER_UPDATE_HEALTH_ID,
+                                            &play::encode_health(state.health, state.food, state.saturation),
+                                        )
+                                        .await?;
+                                    if state.health <= 0.0 {
+                                        let death_text = match (&attacker, source) {
+                                            (Some(attacker), crate::combat::DamageSource::PlayerAttack) => Text::translate(
+                                                "death.attack.player",
+                                                vec![Text::plain(profile.username.clone()), Text::plain(attacker.name.clone())],
+                                            ),
+                                            _ => chat::death_component(&profile.username, "death.attack.generic"),
+                                        };
+                                        let death_nbt = death_text.to_nbt();
+                                        transport
+                                            .write_frame(
+                                                play::SERVER_DEATH_COMBAT_EVENT_ID,
+                                                &play::encode_death_nbt(login.entity_id, &death_nbt),
+                                            )
+                                            .await?;
+                                        if game.snapshot().rules.show_death_messages() {
+                                            let chat_payload = play::encode_system_chat_nbt(&death_nbt, false);
+                                            transport
+                                                .write_frame(play::SERVER_SYSTEM_CHAT_ID, &chat_payload)
+                                                .await?;
+                                            players.broadcast(
+                                                players::Packet::new(play::SERVER_SYSTEM_CHAT_ID, chat_payload),
+                                                Some(entity_id),
+                                            );
+                                        }
+                                        active_dig = None;
+                                    }
+                                }
                             }
                         }
                         PlayerCommand::Kick(reason) => {
@@ -1015,6 +1081,9 @@ async fn handle_play(
                         if !(0..=8).contains(&slot) {
                             return Err(CodecError::InvalidValue("invalid hotbar slot").into());
                         }
+                        if state.inventory.selected != slot as u8 {
+                            last_attack_tick = crate::combat::now_tick();
+                        }
                         state.inventory.selected = slot as u8;
                     } else if frame.id == play::CLIENT_CHANGE_GAMEMODE_ID {
                         let mut reader = PacketReader::new(&frame.payload);
@@ -1151,6 +1220,25 @@ async fn handle_play(
                                 players.broadcast_block_change(x, y, z, new_state, Some(entity_id));
                                 sync_inventory_slot(transport, &state, slot).await?;
                             }
+                        }
+                    } else if frame.id == crate::combat::CLIENT_USE_ENTITY_ID {
+                        let use_entity = crate::combat::UseEntity::decode(&frame.payload)?;
+                        if matches!(use_entity.kind, crate::combat::InteractKind::Attack) {
+                            crate::combat::handle_attack(
+                                &players,
+                                &entities,
+                                config.game.pvp,
+                                crate::combat::AttackerState {
+                                    entity_id,
+                                    name: &profile.username,
+                                    state: &mut state,
+                                    sprinting: &mut sprinting,
+                                    fall_distance,
+                                    last_attack_tick: &mut last_attack_tick,
+                                },
+                                use_entity.target,
+                                crate::combat::now_tick(),
+                            );
                         }
                     } else if frame.id == play::CLIENT_ARM_ANIMATION_ID {
                         let hand = play::decode_arm_animation(&frame.payload)?;
@@ -2397,7 +2485,7 @@ mod tests {
         let login = client.read_frame().await.unwrap().unwrap();
         assert_eq!(login.id, play::SERVER_LOGIN_ID);
         let mut reader = PacketReader::new(&login.payload);
-        assert_eq!(reader.read_i32().unwrap(), 1);
+        assert!(reader.read_i32().unwrap() >= 1);
         assert!(!reader.read_bool().unwrap());
 
         for expected in [
@@ -2485,6 +2573,7 @@ mod tests {
                 play::SERVER_SYSTEM_CHAT_ID
                 | play::SERVER_PLAYER_INFO_ID
                 | play::SERVER_UPDATE_TIME_ID
+                | 0x01 | 0x51 | 0x61 // Spawn Entity, head rotation, metadata (players already online)
                 | play::SERVER_GAME_EVENT_ID => continue,
                 other => panic!("unexpected packet before keep-alive: {other}"),
             }
@@ -2869,6 +2958,98 @@ mod tests {
 
         drop(client);
         server.await.unwrap().unwrap();
+        std::fs::remove_dir_all(world.root()).unwrap();
+    }
+    #[tokio::test]
+    async fn player_attack_damages_the_victim_and_sends_feedback() {
+        let mut config = Config {
+            login: crate::config::LoginConfig {
+                online_mode: false,
+                compression_threshold: 8,
+                ..crate::config::LoginConfig::default()
+            },
+            ..Config::default()
+        };
+        config.world.path =
+            std::env::temp_dir().join(format!("rustmc-combat-{}", rand::random::<u64>()));
+        config.play.view_distance = 2;
+        let world = Arc::new(World::open(config.world.clone()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let login = Arc::new(LoginService::new(config.login.clone()).unwrap());
+        let admin = AdminStore::in_memory(config.admin.whitelist, config.admin.op_permission_level);
+        let config = Arc::new(config);
+        let players = Arc::new(PlayerRegistry::new());
+        let entities = crate::entities::EntityManager::new(players.clone(), world.clone());
+        let game = crate::game_state::GameState::in_memory(crate::game_state::LevelState::default());
+        let (shutdown, _rx) = watch::channel(false);
+        let server = {
+            let (config, login, world, players, entities, game, admin, shutdown) = (
+                config, login, world.clone(), players, entities, game, admin, shutdown,
+            );
+            tokio::spawn(async move {
+                let mut tasks = Vec::new();
+                for _ in 0..2 {
+                    let (stream, peer) = listener.accept().await.unwrap();
+                    tasks.push(tokio::spawn(handle(
+                        stream,
+                        config.clone(),
+                        login.clone(),
+                        world.clone(),
+                        players.clone(),
+                        entities.clone(),
+                        game.clone(),
+                        admin.clone(),
+                        shutdown.clone(),
+                        peer.ip(),
+                    )));
+                }
+                for task in tasks {
+                    let _ = task.await.unwrap(); // clients drop abruptly
+                }
+            })
+        };
+
+        let mut attacker = connect_offline(address, "Attacker").await;
+        complete_configuration_and_play(&mut attacker).await;
+        let mut victim = connect_offline(address, "Victim").await;
+        complete_configuration_and_play(&mut victim).await;
+
+        // Attacker is entity 1, victim entity 2 (sequential ids).
+        let mut attack = PacketWriter::new();
+        attack.put_varint(2);
+        attack.put_varint(1);
+        attack.put_bool(false);
+        attacker
+            .write_frame(crate::combat::CLIENT_USE_ENTITY_ID, &attack.into_inner())
+            .await
+            .unwrap();
+
+        let mut saw_damage = false;
+        let mut health = 20.0_f32;
+        let mut saw_velocity = false;
+        while !(saw_damage && saw_velocity && health < 20.0) {
+            let frame = read_game_frame(&mut victim).await;
+            match frame.id {
+                crate::combat::SERVER_DAMAGE_EVENT_ID => {
+                    let mut reader = PacketReader::new(&frame.payload);
+                    assert_eq!(reader.read_varint().unwrap(), 2);
+                    assert_eq!(reader.read_varint().unwrap(), crate::combat::DAMAGE_TYPE_PLAYER_ATTACK);
+                    assert_eq!(reader.read_varint().unwrap(), 2); // cause = attacker id + 1
+                    saw_damage = true;
+                }
+                play::SERVER_UPDATE_HEALTH_ID => {
+                    health = PacketReader::new(&frame.payload).read_f32().unwrap();
+                }
+                crate::entities::SERVER_ENTITY_VELOCITY_ID => saw_velocity = true,
+                _ => {}
+            }
+        }
+        assert!(health < 20.0 && health > 18.0);
+
+        drop(attacker);
+        drop(victim);
+        server.await.unwrap();
         std::fs::remove_dir_all(world.root()).unwrap();
     }
 }

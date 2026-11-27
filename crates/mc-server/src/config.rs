@@ -81,6 +81,8 @@ pub struct GameConfig {
     pub seed: i64,
     /// Radius (blocks) around spawn where non-operators may not build.
     pub spawn_protection: u32,
+    /// Whether players can damage each other.
+    pub pvp: bool,
     /// Initial game rules, applied only when a world has no level.json yet.
     pub gamerules: BTreeMap<String, toml::Value>,
 }
@@ -93,6 +95,7 @@ impl Default for GameConfig {
             hardcore: false,
             seed: 0,
             spawn_protection: 16,
+            pvp: true,
             gamerules: BTreeMap::new(),
         }
     }

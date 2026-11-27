@@ -136,6 +136,8 @@ pub struct EntityManager {
     players: Arc<PlayerRegistry>,
     world: Arc<World>,
     inner: Mutex<Inner>,
+    /// Per-entity hurt timers used by melee combat (see `combat.rs`).
+    pub(crate) hurt: Mutex<std::collections::HashMap<i32, crate::combat::Invulnerability>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -336,7 +338,17 @@ impl EntityManager {
             players,
             world,
             inner: Mutex::new(Inner::default()),
+            hurt: Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    /// Player entity ids that currently have entity `id` spawned.
+    pub fn viewers_of(&self, id: i32) -> Vec<i32> {
+        self.lock()
+            .entities
+            .get(&id)
+            .map(|entity| entity.viewers.iter().copied().collect())
+            .unwrap_or_default()
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {

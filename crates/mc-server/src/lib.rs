@@ -2,6 +2,7 @@ mod admin;
 mod authentication;
 mod blocks;
 mod chat;
+mod combat;
 mod commands;
 mod config;
 mod container;
