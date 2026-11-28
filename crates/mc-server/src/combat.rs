@@ -36,6 +36,8 @@ pub const ANIMATION_CRITICAL_HIT: u8 = 4;
 
 /// Index of `minecraft:arrow` in the synced damage_type registry.
 pub const DAMAGE_TYPE_ARROW: i32 = 0;
+/// Index of `minecraft:bad_respawn_point` in the synced damage_type registry.
+pub const DAMAGE_TYPE_BAD_RESPAWN_POINT: i32 = 1;
 /// Index of `minecraft:ender_pearl` in the synced damage_type registry.
 pub const DAMAGE_TYPE_ENDER_PEARL: i32 = 8;
 /// Index of `minecraft:player_attack` in the synced damage_type registry.
@@ -344,6 +346,7 @@ pub fn attack_knockbacks(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DamageSource {
     Arrow,
+    BadRespawnPoint,
     EnderPearl,
     PlayerAttack,
     MobAttack,
@@ -356,6 +359,7 @@ impl DamageSource {
     pub fn type_id(self) -> i32 {
         match self {
             DamageSource::Arrow => DAMAGE_TYPE_ARROW,
+            DamageSource::BadRespawnPoint => DAMAGE_TYPE_BAD_RESPAWN_POINT,
             DamageSource::EnderPearl => DAMAGE_TYPE_ENDER_PEARL,
             DamageSource::PlayerAttack => DAMAGE_TYPE_PLAYER_ATTACK,
             DamageSource::MobAttack => DAMAGE_TYPE_MOB_ATTACK,
@@ -496,7 +500,10 @@ pub fn handle_attack(
     );
 
     if let Some(victim) = players.find_by_entity(target) {
-        if !pvp || !within_reach(eye, [victim.x, victim.y, victim.z], creative) {
+        if !pvp
+            || victim.dimension != state.dimension
+            || !within_reach(eye, [victim.x, victim.y, victim.z], creative)
+        {
             return false;
         }
         if !matches!(victim.game_mode, 1 | 3) {
@@ -515,7 +522,8 @@ pub fn handle_attack(
                 },
             );
             if outcome.critical {
-                players.broadcast(
+                players.broadcast_in_dimension(
+                    state.dimension,
                     Packet::new(
                         play::SERVER_ANIMATION_ID,
                         play::encode_entity_animation(target, ANIMATION_CRITICAL_HIT),
@@ -525,13 +533,14 @@ pub fn handle_attack(
             }
         }
     } else if let Some(entity) = entities.get(target) {
-        if matches!(
-            entity.kind,
-            EntityKind::Item { .. }
-                | EntityKind::FallingBlock { .. }
-                | EntityKind::Projectile(_)
-                | EntityKind::ExperienceOrb { .. }
-        )
+        if entity.dimension != state.dimension
+            || matches!(
+                entity.kind,
+                EntityKind::Item { .. }
+                    | EntityKind::FallingBlock { .. }
+                    | EntityKind::Projectile(_)
+                    | EntityKind::ExperienceOrb { .. }
+            )
             || entities.is_dying(target)
             || !within_reach_box(
                 eye,

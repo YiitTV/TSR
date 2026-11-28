@@ -2,6 +2,7 @@ use crate::codec::PacketWriter;
 
 pub const SECTION_VOLUME: usize = 4096;
 pub const OVERWORLD_SECTIONS: usize = 24;
+pub const NETHER_SECTIONS: usize = 16;
 pub const GLOBAL_PALETTE_BITS: u8 = 15;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -20,7 +21,7 @@ impl ChunkSection {
         Self { blocks }
     }
 
-    fn write(&self, writer: &mut PacketWriter) {
+    fn write_with_biome(&self, writer: &mut PacketWriter, biome_id: i32) {
         let solid_count = self.blocks.iter().filter(|&&state| state != 0).count();
         writer.put_i16(solid_count as i16);
         let mut palette = Vec::new();
@@ -50,7 +51,7 @@ impl ChunkSection {
             }
         }
         writer.put_u8(0);
-        writer.put_varint(crate::registries::PLAINS_BIOME_ID);
+        writer.put_varint(biome_id);
     }
 
     pub fn block(&self, x: usize, y: usize, z: usize) -> u32 {
@@ -69,14 +70,19 @@ impl Default for ChunkSection {
 }
 
 pub fn encode_chunk_data(sections: &[ChunkSection]) -> Vec<u8> {
+    encode_chunk_data_with_biome(sections, crate::registries::PLAINS_BIOME_ID)
+}
+
+pub fn encode_chunk_data_with_biome(sections: &[ChunkSection], biome_id: i32) -> Vec<u8> {
     let mut writer = PacketWriter::new();
     for section in sections {
-        section.write(&mut writer);
+        section.write_with_biome(&mut writer, biome_id);
     }
     writer.into_inner()
 }
 
 pub const LIGHT_SECTIONS: usize = OVERWORLD_SECTIONS + 2;
+pub const NETHER_LIGHT_SECTIONS: usize = NETHER_SECTIONS + 2;
 pub const LIGHT_ARRAY_BYTES: usize = 2048;
 const WORLD_MIN_Y: i32 = -64;
 
@@ -163,6 +169,91 @@ pub fn encode_chunk_packet_with_light(
         }
     }
     writer.put_varint(0);
+    writer.into_inner()
+}
+
+/// Encodes a chunk packet for any dimension with `light_sections` (`section_count + 2`).
+/// `sky_light` and `block_light` are either empty (all sections marked empty) or have length `light_sections`.
+pub fn encode_chunk_packet_full(
+    x: i32,
+    z: i32,
+    chunk_data: &[u8],
+    heightmaps: &Heightmaps,
+    sky_light: &[Vec<u8>],
+    block_light: &[Vec<u8>],
+    light_sections: usize,
+) -> Vec<u8> {
+    assert!(
+        sky_light.is_empty() || sky_light.len() == light_sections,
+        "sky_light must be empty or have light_sections entries"
+    );
+    assert!(
+        block_light.is_empty() || block_light.len() == light_sections,
+        "block_light must be empty or have light_sections entries"
+    );
+    let mut writer = PacketWriter::new();
+    writer.put_i32(x);
+    writer.put_i32(z);
+    writer.put_varint(2);
+    for (kind, map) in [(1, &heightmaps.world_surface), (4, &heightmaps.motion_blocking)] {
+        writer.put_varint(kind);
+        let packed = pack_heightmap(map);
+        writer.put_varint(packed.len() as i32);
+        for value in packed {
+            writer.put_i64(value as i64);
+        }
+    }
+    writer
+        .put_byte_array(chunk_data)
+        .expect("chunk data fits protocol limits");
+    writer.put_varint(0); // block entities
+
+    let full_mask = (1_i64 << light_sections) - 1;
+    let classify = |arrays: &[Vec<u8>]| -> (i64, i64) {
+        if arrays.is_empty() {
+            return (0, full_mask);
+        }
+        let (mut non_empty, mut empty) = (0_i64, 0_i64);
+        for (section, array) in arrays.iter().enumerate() {
+            assert_eq!(array.len(), LIGHT_ARRAY_BYTES);
+            if array.iter().any(|&byte| byte != 0) {
+                non_empty |= 1 << section;
+            } else {
+                empty |= 1 << section;
+            }
+        }
+        (non_empty, empty)
+    };
+    let (sky_mask, empty_sky_mask) = classify(sky_light);
+    let (block_mask, empty_block_mask) = classify(block_light);
+
+    let write_mask = |writer: &mut PacketWriter, mask: i64| {
+        if mask == 0 {
+            writer.put_varint(0);
+        } else {
+            writer.put_varint(1);
+            writer.put_i64(mask);
+        }
+    };
+    write_mask(&mut writer, sky_mask);
+    write_mask(&mut writer, block_mask);
+    write_mask(&mut writer, empty_sky_mask);
+    write_mask(&mut writer, empty_block_mask);
+
+    writer.put_varint(sky_mask.count_ones() as i32);
+    for (section, array) in sky_light.iter().enumerate() {
+        if sky_mask & (1 << section) != 0 {
+            writer.put_varint(LIGHT_ARRAY_BYTES as i32);
+            writer.put_bytes(array);
+        }
+    }
+    writer.put_varint(block_mask.count_ones() as i32);
+    for (section, array) in block_light.iter().enumerate() {
+        if block_mask & (1 << section) != 0 {
+            writer.put_varint(LIGHT_ARRAY_BYTES as i32);
+            writer.put_bytes(array);
+        }
+    }
     writer.into_inner()
 }
 
@@ -355,5 +446,68 @@ mod tests {
         );
         assert!(packet.len() > LIGHT_SECTIONS * LIGHT_ARRAY_BYTES);
         assert_eq!(&packet[..4], &3_i32.to_be_bytes());
+    }
+
+    #[test]
+    fn nether_chunk_packet_encodes_biome_no_sky_light_and_block_light() {
+        let sections = vec![ChunkSection::single(6796); NETHER_SECTIONS];
+        let data = encode_chunk_data_with_biome(&sections, crate::registries::NETHER_WASTES_BIOME_ID);
+        // Verify biome id in first section
+        let mut sreader = PacketReader::new(&data);
+        assert_eq!(sreader.read_i16().unwrap(), 4096);
+        assert_eq!(sreader.read_u8().unwrap(), 0);
+        assert_eq!(sreader.read_varint().unwrap(), 6796);
+        assert_eq!(sreader.read_u8().unwrap(), 0);
+        assert_eq!(sreader.read_varint().unwrap(), crate::registries::NETHER_WASTES_BIOME_ID);
+
+        let mut block_light = vec![vec![0_u8; LIGHT_ARRAY_BYTES]; NETHER_LIGHT_SECTIONS];
+        block_light[2][0] = 0xff;
+        let packet = encode_chunk_packet_full(
+            -2,
+            5,
+            &data,
+            &Heightmaps {
+                world_surface: [128; 256],
+                motion_blocking: [128; 256],
+            },
+            &[],
+            &block_light,
+            NETHER_LIGHT_SECTIONS,
+        );
+        let mut reader = PacketReader::new(&packet);
+        assert_eq!(reader.read_i32().unwrap(), -2);
+        assert_eq!(reader.read_i32().unwrap(), 5);
+        assert_eq!(reader.read_varint().unwrap(), 2);
+        for expected_kind in [1, 4] {
+            assert_eq!(reader.read_varint().unwrap(), expected_kind);
+            assert_eq!(reader.read_varint().unwrap(), 37);
+            for _ in 0..37 {
+                reader.read_i64().unwrap();
+            }
+        }
+        let chunk_bytes = reader.read_byte_array(1_048_576).unwrap();
+        assert_eq!(chunk_bytes, data);
+        assert_eq!(reader.read_varint().unwrap(), 0); // block entities
+        // skyLightMask = empty (0 longs)
+        assert_eq!(reader.read_varint().unwrap(), 0);
+        // blockLightMask = 1 long with bit 2 set
+        assert_eq!(reader.read_varint().unwrap(), 1);
+        assert_eq!(reader.read_i64().unwrap(), 1 << 2);
+        // emptySkyLightMask = 1 long with all 18 bits set
+        assert_eq!(reader.read_varint().unwrap(), 1);
+        assert_eq!(reader.read_i64().unwrap(), (1 << NETHER_LIGHT_SECTIONS) - 1);
+        // emptyBlockLightMask = 1 long with all bits except bit 2 set
+        assert_eq!(reader.read_varint().unwrap(), 1);
+        assert_eq!(
+            reader.read_i64().unwrap(),
+            ((1 << NETHER_LIGHT_SECTIONS) - 1) ^ (1 << 2)
+        );
+        // 0 sky light arrays, 1 block light array
+        assert_eq!(reader.read_varint().unwrap(), 0);
+        assert_eq!(reader.read_varint().unwrap(), 1);
+        let bl = reader.read_byte_array(LIGHT_ARRAY_BYTES).unwrap();
+        assert_eq!(bl.len(), LIGHT_ARRAY_BYTES);
+        assert_eq!(bl[0], 0xff);
+        reader.finish().unwrap();
     }
 }

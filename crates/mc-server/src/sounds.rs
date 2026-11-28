@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Sound Effect (`0x73`) broadcasting using inline sound events (no registry
 //! ids needed), block material sound grouping, and gameplay sound helpers.
 
@@ -8,6 +9,7 @@ use crate::{
     blocks,
     mobs::MobKind,
     players::{Packet, PlayerRegistry},
+    world::Dimension,
 };
 
 /// Standard sound hearing radius in blocks (when `volume <= 1.0`).
@@ -262,10 +264,26 @@ pub fn material_group(name: &str) -> MaterialGroup {
     MaterialGroup::Stone
 }
 
-/// Plays a sound effect to all players within range (16 blocks when `volume <= 1.0`),
+/// Plays a sound effect to all players in the Overworld within range (16 blocks when `volume <= 1.0`),
 /// optionally excluding `except` (for client-predicted actions).
 pub fn play_at(
     players: &PlayerRegistry,
+    sound: &str,
+    category: SoundCategory,
+    pos: [f64; 3],
+    volume: f32,
+    pitch: f32,
+    except: Option<i32>,
+) {
+    play_at_in(players, Dimension::Overworld, sound, category, pos, volume, pitch, except);
+}
+
+/// Plays a sound effect to all players in `dim` within range (16 blocks when `volume <= 1.0`),
+/// optionally excluding `except`.
+#[allow(clippy::too_many_arguments)]
+pub fn play_at_in(
+    players: &PlayerRegistry,
+    dim: Dimension,
     sound: &str,
     category: SoundCategory,
     pos: [f64; 3],
@@ -287,7 +305,7 @@ pub fn play_at(
         seed,
     );
     let packet = Packet::new(play::SERVER_SOUND_EFFECT_ID, payload);
-    for player in players.list() {
+    for player in players.list_in(dim) {
         if Some(player.entity_id) == except {
             continue;
         }

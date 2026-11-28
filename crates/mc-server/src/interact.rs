@@ -15,7 +15,7 @@ use crate::{
     blocks,
     inventory::ItemStack,
     players::PlayerRegistry,
-    world::{PlayerState, World, WorldError},
+    world::{Dimension, PlayerState, World, WorldError},
 };
 
 pub const CLIENT_ABILITIES_ID: i32 = 0x27;
@@ -114,17 +114,31 @@ pub fn plan_use(state: u32, at: &dyn Fn(i32) -> u32) -> Option<UsePlan> {
     None
 }
 
-/// Applies a right-click on the block at `(x, y, z)`. Returns every changed
-/// block as `(x, y, z, state)`, or an empty list when the block is not interactive.
+/// Applies a right-click on the block at `(x, y, z)` in the Overworld.
+#[allow(dead_code)]
 pub async fn use_block(
     world: &Arc<World>,
     x: i32,
     y: i32,
     z: i32,
 ) -> Result<(Vec<(i32, i32, i32, u32)>, Option<u32>), WorldError> {
-    let state = world.block_state(x, y, z).await?;
+    use_block_in(world, Dimension::Overworld, x, y, z).await
+}
+
+/// Applies a right-click on the block at `(x, y, z)` in `dim`.
+pub async fn use_block_in(
+    world: &Arc<World>,
+    dim: Dimension,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Result<(Vec<(i32, i32, i32, u32)>, Option<u32>), WorldError> {
+    let state = world.block_state_in(dim, x, y, z).await?;
     let (above, below) = if blocks::by_state(state).is_some_and(|b| b.name.ends_with("_door")) {
-        (world.block_state(x, y + 1, z).await?, world.block_state(x, y - 1, z).await?)
+        (
+            world.block_state_in(dim, x, y + 1, z).await?,
+            world.block_state_in(dim, x, y - 1, z).await?,
+        )
     } else {
         (0, 0)
     };
@@ -134,13 +148,54 @@ pub async fn use_block(
     };
     let mut changed = Vec::new();
     for (dy, new_state) in plan.changes {
-        world.set_block(x, y + dy, z, new_state).await?;
+        world.set_block_in(dim, x, y + dy, z, new_state).await?;
         changed.push((x, y + dy, z, new_state));
     }
     Ok((changed, plan.release_after_ticks))
 }
 
-/// Releases a pressed button after `ticks` game ticks and tells every player.
+/// Releases a pressed button after `ticks` game ticks and tells players in `dim`.
+#[allow(clippy::too_many_arguments)]
+pub fn schedule_button_release_in(
+    world: Arc<World>,
+    players: Arc<PlayerRegistry>,
+    dim: Dimension,
+    x: i32,
+    y: i32,
+    z: i32,
+    ticks: u32,
+) {
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(u64::from(ticks) * 50)).await;
+        let Ok(state) = world.block_state_in(dim, x, y, z).await else { return };
+        let Some(block) = blocks::by_state(state) else { return };
+        if !block.name.ends_with("_button") || block.prop_value(state, "powered") != Some("true") {
+            return;
+        }
+        let released = block.with_prop(state, "powered", "false");
+        if world.set_block_in(dim, x, y, z, released).await.is_ok() {
+            players.broadcast_block_change_in(dim, x, y, z, released, None);
+            let sound = if block.name.starts_with("stone") || block.name.starts_with("polished_blackstone") {
+                "minecraft:block.stone_button.click_off"
+            } else {
+                "minecraft:block.wooden_button.click_off"
+            };
+            crate::sounds::play_at_in(
+                &players,
+                dim,
+                sound,
+                crate::sounds::SoundCategory::Blocks,
+                [f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5],
+                0.3,
+                0.5,
+                None,
+            );
+        }
+    });
+}
+
+/// Releases a pressed button after `ticks` game ticks in the Overworld.
+#[allow(dead_code)]
 pub fn schedule_button_release(
     world: Arc<World>,
     players: Arc<PlayerRegistry>,
@@ -149,19 +204,7 @@ pub fn schedule_button_release(
     z: i32,
     ticks: u32,
 ) {
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(u64::from(ticks) * 50)).await;
-        let Ok(state) = world.block_state(x, y, z).await else { return };
-        let Some(block) = blocks::by_state(state) else { return };
-        if !block.name.ends_with("_button") || block.prop_value(state, "powered") != Some("true") {
-            return;
-        }
-        let released = block.with_prop(state, "powered", "false");
-        if world.set_block(x, y, z, released).await.is_ok() {
-            players.broadcast_block_change(x, y, z, released, None);
-            crate::sounds::play_block_interact(&players, released, x, y, z);
-        }
-    });
+    schedule_button_release_in(world, players, Dimension::Overworld, x, y, z, ticks);
 }
 
 // ---------------------------------------------------------------- food
@@ -410,6 +453,7 @@ impl Interaction {
 /// Blocks hit by the player's look ray, from the eye. Returns `(hit, previous)` cells.
 async fn raycast(
     world: &Arc<World>,
+    dim: Dimension,
     state: &PlayerState,
     yaw: f32,
     pitch: f32,
@@ -430,7 +474,11 @@ async fn raycast(
         if cell == previous {
             continue;
         }
-        let s = world.block_state(cell.0, cell.1, cell.2).await?;
+        if !(dim.min_y()..dim.max_y()).contains(&cell.1) {
+            previous = cell;
+            continue;
+        }
+        let s = world.block_state_in(dim, cell.0, cell.1, cell.2).await?;
         let passable = s == blocks::AIR
             || (blocks::is_replaceable(s) && !(through_fluid && is_source(s)));
         if !passable {
@@ -445,15 +493,38 @@ fn is_source(state: u32) -> bool {
     state == blocks::WATER || state == blocks::LAVA
 }
 
-/// Right-click with a bucket in the air or on a fluid: picks up a source block
-/// or places one (scheduling fluid flow via the world block-change hook).
-/// Returns the changed block and the inventory slot that changed.
+/// Outcome of right-clicking with a bucket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BucketOutcome {
+    pub changed: Option<(i32, i32, i32, u32)>,
+    pub slot: usize,
+    /// Set when a water bucket evaporated in the Nether.
+    pub evaporated_at: Option<(i32, i32, i32)>,
+}
+
+/// Right-click with a bucket in the Overworld.
+#[allow(dead_code)]
 pub async fn use_bucket(
     world: &Arc<World>,
     player: &mut PlayerState,
     yaw: f32,
     pitch: f32,
 ) -> Result<Option<((i32, i32, i32, u32), usize)>, WorldError> {
+    let Some(outcome) = use_bucket_in(world, Dimension::Overworld, player, yaw, pitch).await? else {
+        return Ok(None);
+    };
+    Ok(outcome.changed.map(|c| (c, outcome.slot)))
+}
+
+/// Right-click with a bucket in `dim`: picks up or places a fluid source.
+/// Water buckets evaporate in the Nether without placing water.
+pub async fn use_bucket_in(
+    world: &Arc<World>,
+    dim: Dimension,
+    player: &mut PlayerState,
+    yaw: f32,
+    pitch: f32,
+) -> Result<Option<BucketOutcome>, WorldError> {
     let slot = player.inventory.selected_index();
     let held = player.inventory.selected_slot();
     if held.is_empty() {
@@ -462,42 +533,64 @@ pub async fn use_bucket(
     let creative = player.game_mode == 1;
     match held.item_id {
         BUCKET => {
-            let Some((hit, _)) = raycast(world, player, yaw, pitch, true).await? else {
+            let Some((hit, _)) = raycast(world, dim, player, yaw, pitch, true).await? else {
                 return Ok(None);
             };
-            let target = world.block_state(hit.0, hit.1, hit.2).await?;
+            let target = world.block_state_in(dim, hit.0, hit.1, hit.2).await?;
             let filled = match target {
                 blocks::WATER => WATER_BUCKET,
                 blocks::LAVA => LAVA_BUCKET,
                 _ => return Ok(None),
             };
-            world.set_block(hit.0, hit.1, hit.2, blocks::AIR).await?;
+            world.set_block_in(dim, hit.0, hit.1, hit.2, blocks::AIR).await?;
             if !creative {
                 player.inventory.slots[slot] = ItemStack::new(filled, 1);
             }
-            Ok(Some(((hit.0, hit.1, hit.2, blocks::AIR), slot)))
+            Ok(Some(BucketOutcome {
+                changed: Some((hit.0, hit.1, hit.2, blocks::AIR)),
+                slot,
+                evaporated_at: None,
+            }))
         }
         WATER_BUCKET | LAVA_BUCKET => {
-            let Some((hit, previous)) = raycast(world, player, yaw, pitch, false).await? else {
+            let Some((hit, previous)) = raycast(world, dim, player, yaw, pitch, false).await? else {
                 return Ok(None);
             };
             // Place into a replaceable block that was hit, otherwise next to the hit face.
-            let hit_state = world.block_state(hit.0, hit.1, hit.2).await?;
+            let hit_state = world.block_state_in(dim, hit.0, hit.1, hit.2).await?;
             let target = if blocks::is_replaceable(hit_state) { hit } else { previous };
-            let current = world.block_state(target.0, target.1, target.2).await?;
+            if !(dim.min_y()..dim.max_y()).contains(&target.1) {
+                return Ok(None);
+            }
+            let current = world.block_state_in(dim, target.0, target.1, target.2).await?;
             if !blocks::is_replaceable(current) {
                 return Ok(None);
             }
+            // Nether rule: water evaporates immediately without placing water.
+            if held.item_id == WATER_BUCKET && dim.is_nether() {
+                if !creative {
+                    player.inventory.slots[slot] = ItemStack::new(BUCKET, 1);
+                }
+                return Ok(Some(BucketOutcome {
+                    changed: None,
+                    slot,
+                    evaporated_at: Some(target),
+                }));
+            }
             let fluid = if held.item_id == WATER_BUCKET { blocks::WATER } else { blocks::LAVA };
-            world.set_block(target.0, target.1, target.2, fluid).await?;
+            world.set_block_in(dim, target.0, target.1, target.2, fluid).await?;
             if current == fluid {
                 // Ensure flow ticks are still scheduled when placing onto an identical source.
-                world.notify_block_change(target.0, target.1, target.2, current, fluid);
+                world.notify_block_change_in(dim, target.0, target.1, target.2, current, fluid);
             }
             if !creative {
                 player.inventory.slots[slot] = ItemStack::new(BUCKET, 1);
             }
-            Ok(Some(((target.0, target.1, target.2, fluid), slot)))
+            Ok(Some(BucketOutcome {
+                changed: Some((target.0, target.1, target.2, fluid)),
+                slot,
+                evaporated_at: None,
+            }))
         }
         _ => Ok(None),
     }
@@ -633,6 +726,37 @@ mod tests {
         world.set_block(0, 198, 0, blocks::STONE).await.unwrap();
         let ((x, y, z, new), _) = use_bucket(&world, &mut state, 0.0, 90.0).await.unwrap().unwrap();
         assert_eq!((x, y, z, new), (0, 199, 0, blocks::WATER));
+        assert_eq!(state.inventory.selected_slot(), ItemStack::new(BUCKET, 1));
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn water_bucket_evaporates_in_nether() {
+        let (mut state, path, world) = player();
+        state.game_mode = 0;
+        state.dimension = Dimension::Nether;
+        state.x = 0.5;
+        state.y = 152.0;
+        state.z = 0.5;
+        world
+            .set_block_in(Dimension::Nether, 0, 150, 0, blocks::NETHERRACK)
+            .await
+            .unwrap();
+        world
+            .set_block_in(Dimension::Nether, 0, 151, 0, blocks::AIR)
+            .await
+            .unwrap();
+        *state.inventory.selected_slot_mut() = ItemStack::new(WATER_BUCKET, 1);
+        let outcome = use_bucket_in(&world, Dimension::Nether, &mut state, 0.0, 90.0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.changed, None);
+        assert_eq!(outcome.evaporated_at, Some((0, 151, 0)));
+        assert_eq!(
+            world.block_state_in(Dimension::Nether, 0, 151, 0).await.unwrap(),
+            blocks::AIR
+        );
         assert_eq!(state.inventory.selected_slot(), ItemStack::new(BUCKET, 1));
         let _ = std::fs::remove_dir_all(path);
     }

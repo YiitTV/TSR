@@ -32,6 +32,10 @@ pub const SERVER_HELD_ITEM_SLOT_ID: i32 = 0x67;
 pub const CLIENT_HELD_ITEM_SLOT_ID: i32 = 0x34;
 pub const CLIENT_BLOCK_PLACE_ID: i32 = 0x3f;
 
+pub const RESPAWN_KEEP_ATTRIBUTES: u8 = 0x01;
+pub const RESPAWN_KEEP_METADATA: u8 = 0x02;
+pub const RESPAWN_KEEP_ALL: u8 = RESPAWN_KEEP_ATTRIBUTES | RESPAWN_KEEP_METADATA;
+
 #[derive(Clone, Debug)]
 pub struct PlayLogin {
     pub entity_id: i32,
@@ -223,9 +227,20 @@ pub fn decode_player_input(payload: &[u8]) -> Result<u8, CodecError> {
 }
 
 pub fn encode_spawn_position(x: i32, y: i32, z: i32, yaw: f32, pitch: f32) -> Vec<u8> {
+    encode_spawn_position_in("minecraft:overworld", x, y, z, yaw, pitch)
+}
+
+pub fn encode_spawn_position_in(
+    dimension: &str,
+    x: i32,
+    y: i32,
+    z: i32,
+    yaw: f32,
+    pitch: f32,
+) -> Vec<u8> {
     let mut writer = PacketWriter::new();
     writer
-        .put_string("minecraft:overworld", crate::MAX_STRING_CHARS)
+        .put_string(dimension, crate::MAX_STRING_CHARS)
         .expect("valid dimension name");
     writer.put_position(x, y, z);
     writer.put_f32(yaw);
@@ -324,6 +339,31 @@ mod tests {
             reader.read_varint().unwrap(),
             ((14 << 12) | (1 << 8) | (3 << 4) | 2) as i32
         );
+        reader.finish().unwrap();
+    }
+
+    #[test]
+    fn encodes_nether_login_and_respawn_packets() {
+        let login = PlayLogin {
+            dimension: crate::registries::NETHER_DIMENSION_TYPE_ID,
+            dimension_name: "minecraft:the_nether".to_owned(),
+            sea_level: 32,
+            game_mode: 0,
+            ..PlayLogin::default()
+        };
+        let respawn_bytes = login.encode_respawn(RESPAWN_KEEP_ALL).unwrap();
+        let mut reader = PacketReader::new(&respawn_bytes);
+        assert_eq!(reader.read_varint().unwrap(), 3);
+        assert_eq!(reader.read_string(crate::MAX_STRING_CHARS).unwrap(), "minecraft:the_nether");
+        assert_eq!(reader.read_i64().unwrap(), 0);
+        assert_eq!(reader.read_i8().unwrap(), 0);
+        assert_eq!(reader.read_u8().unwrap(), u8::MAX);
+        assert!(!reader.read_bool().unwrap());
+        assert!(!reader.read_bool().unwrap());
+        assert!(!reader.read_bool().unwrap());
+        assert_eq!(reader.read_varint().unwrap(), 0);
+        assert_eq!(reader.read_varint().unwrap(), 32);
+        assert_eq!(reader.read_u8().unwrap(), RESPAWN_KEEP_ALL);
         reader.finish().unwrap();
     }
 }

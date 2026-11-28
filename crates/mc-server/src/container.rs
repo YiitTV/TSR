@@ -819,6 +819,13 @@ impl Session {
         }
     }
 
+    /// Switches the backing chest/furnace stores when a player changes dimension.
+    pub fn set_dimension_root(&mut self, root: &Path) {
+        self.store = ChestStore::shared(root);
+        self.furnaces = FurnaceStore::shared(root);
+        self.furnace_sent = None;
+    }
+
     /// Drains any furnace XP released by recent container clicks.
     pub fn take_earned_xp(&mut self) -> i32 {
         std::mem::take(&mut self.earned_xp)
@@ -1163,7 +1170,7 @@ impl Session {
         if reach > 36.0 {
             return Ok(false);
         }
-        let state = world.block_state(place.x, place.y, place.z).await?;
+        let state = world.block_state_in(player.dimension, place.x, place.y, place.z).await?;
         let furnace_kind = furnace::kind_of_state(state);
         let (kind, menu_type, title) = if let Some(cook) = furnace_kind {
             match cook {

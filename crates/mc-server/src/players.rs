@@ -23,7 +23,7 @@ use mc_protocol::{login::ProfileProperty, play};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use crate::{game_state::GameMode, text::Text};
+use crate::{game_state::GameMode, text::Text, world::Dimension};
 
 /// An encoded play-state clientbound packet: id plus payload.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -105,6 +105,7 @@ pub struct PlayerSnapshot {
     pub sneaking: bool,
     pub sprinting: bool,
     pub sleeping: Option<(i32, i32, i32)>,
+    pub dimension: Dimension,
 }
 
 /// Everything needed to register a player.
@@ -156,6 +157,18 @@ impl Inner {
     fn broadcast_raw(&self, id: i32, payload: Vec<u8>, except: Option<i32>) {
         self.broadcast(&Packet { id, payload }, except);
     }
+
+    fn broadcast_in(&self, dim: Dimension, packet: &Packet, except: Option<i32>) {
+        for (id, entry) in &self.players {
+            if entry.snapshot.dimension == dim && Some(*id) != except {
+                let _ = entry.sender.send(packet.clone());
+            }
+        }
+    }
+
+    fn broadcast_raw_in(&self, dim: Dimension, id: i32, payload: Vec<u8>, except: Option<i32>) {
+        self.broadcast_in(dim, &Packet { id, payload }, except);
+    }
 }
 
 pub struct PlayerRegistry {
@@ -193,7 +206,11 @@ impl PlayerRegistry {
     /// Registers a player. Queues the info + spawn of every online player on
     /// the new player's channel and announces the new player to everyone else.
     pub fn join(&self, info: JoinInfo) -> Result<PacketReceiver, PlayersError> {
-        let (packets, _commands) = self.join_with_commands(info, None)?;
+        self.join_in(info, Dimension::Overworld)
+    }
+
+    pub fn join_in(&self, info: JoinInfo, dimension: Dimension) -> Result<PacketReceiver, PlayersError> {
+        let (packets, _commands) = self.join_with_commands_in(info, dimension, None)?;
         Ok(packets)
     }
 
@@ -202,6 +219,15 @@ impl PlayerRegistry {
     pub fn join_with_commands(
         &self,
         info: JoinInfo,
+        ip: Option<IpAddr>,
+    ) -> Result<(PacketReceiver, CommandReceiver), PlayersError> {
+        self.join_with_commands_in(info, Dimension::Overworld, ip)
+    }
+
+    pub fn join_with_commands_in(
+        &self,
+        info: JoinInfo,
+        dimension: Dimension,
         ip: Option<IpAddr>,
     ) -> Result<(PacketReceiver, CommandReceiver), PlayersError> {
         let mut inner = self.lock();
@@ -228,6 +254,7 @@ impl PlayerRegistry {
             sneaking: false,
             sprinting: false,
             sleeping: None,
+            dimension,
         };
         let add = play::encode_player_info_add(
             info.uuid,
@@ -255,6 +282,10 @@ impl PlayerRegistry {
                 entry.latency_ms,
             )?;
             let _ = sender.send(Packet::new(play::SERVER_PLAYER_INFO_ID, other_add));
+            entry.send(play::SERVER_PLAYER_INFO_ID, add.clone());
+            if other.dimension != dimension {
+                continue;
+            }
             let _ = sender.send(Packet::new(
                 play::SERVER_SPAWN_ENTITY_ID,
                 play::encode_spawn_player(
@@ -291,7 +322,6 @@ impl PlayerRegistry {
                     ),
                 ));
             }
-            entry.send(play::SERVER_PLAYER_INFO_ID, add.clone());
             entry.send(play::SERVER_SPAWN_ENTITY_ID, spawn.clone());
             entry.send(
                 play::SERVER_ENTITY_HEAD_ROTATION_ID,
@@ -313,6 +343,111 @@ impl PlayerRegistry {
         Ok((receiver, command_rx))
     }
 
+    /// Moves a player to another dimension, despawning them for players in the
+    /// old dimension and exchanging entity spawns with players in the new dimension.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_dimension(
+        &self,
+        entity_id: i32,
+        new_dim: Dimension,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+    ) {
+        let mut inner = self.lock();
+        let (old_dim, uuid, sneaking, sprinting, self_sender) = {
+            let Some(entry) = inner.players.get_mut(&entity_id) else {
+                return;
+            };
+            let old = entry.snapshot.dimension;
+            entry.snapshot.dimension = new_dim;
+            entry.snapshot.x = x;
+            entry.snapshot.y = y;
+            entry.snapshot.z = z;
+            entry.snapshot.yaw = yaw;
+            entry.snapshot.pitch = pitch;
+            entry.snapshot.sleeping = None;
+            entry.sent = (x, y, z);
+            (
+                old,
+                entry.snapshot.uuid,
+                entry.snapshot.sneaking,
+                entry.snapshot.sprinting,
+                entry.sender.clone(),
+            )
+        };
+        if old_dim != new_dim {
+            inner.broadcast_raw_in(
+                old_dim,
+                play::SERVER_ENTITY_DESTROY_ID,
+                play::encode_remove_entities(&[entity_id]),
+                Some(entity_id),
+            );
+        }
+        let spawn = play::encode_spawn_player(entity_id, uuid, x, y, z, yaw, pitch);
+        let head = play::encode_head_rotation(entity_id, yaw);
+        let pose = (sneaking || sprinting)
+            .then(|| play::encode_entity_pose_metadata(entity_id, sneaking, sprinting));
+        for (&other_id, entry) in &inner.players {
+            if other_id == entity_id || entry.snapshot.dimension != new_dim {
+                continue;
+            }
+            let other = &entry.snapshot;
+            if old_dim != new_dim {
+                entry.send(play::SERVER_SPAWN_ENTITY_ID, spawn.clone());
+                entry.send(play::SERVER_ENTITY_HEAD_ROTATION_ID, head.clone());
+                if let Some(ref p) = pose {
+                    entry.send(play::SERVER_ENTITY_METADATA_ID, p.clone());
+                }
+            } else {
+                entry.send(
+                    play::SERVER_SYNC_ENTITY_POSITION_ID,
+                    play::encode_entity_sync_position(entity_id, x, y, z, yaw, pitch, true),
+                );
+                entry.send(play::SERVER_ENTITY_HEAD_ROTATION_ID, head.clone());
+            }
+            // The switching client cleared all entities on Respawn, so always send spawns in new_dim.
+            let _ = self_sender.send(Packet::new(
+                play::SERVER_SPAWN_ENTITY_ID,
+                play::encode_spawn_player(
+                    other.entity_id,
+                    other.uuid,
+                    other.x,
+                    other.y,
+                    other.z,
+                    other.yaw,
+                    other.pitch,
+                ),
+            ));
+            let _ = self_sender.send(Packet::new(
+                play::SERVER_ENTITY_HEAD_ROTATION_ID,
+                play::encode_head_rotation(other.entity_id, other.yaw),
+            ));
+            if other.sleeping.is_some() {
+                let _ = self_sender.send(Packet::new(
+                    play::SERVER_ENTITY_METADATA_ID,
+                    play::encode_entity_sleeping_metadata(
+                        other.entity_id,
+                        other.sleeping,
+                        other.sneaking,
+                        other.sprinting,
+                    ),
+                ));
+            } else if other.sneaking || other.sprinting {
+                let _ = self_sender.send(Packet::new(
+                    play::SERVER_ENTITY_METADATA_ID,
+                    play::encode_entity_pose_metadata(
+                        other.entity_id,
+                        other.sneaking,
+                        other.sprinting,
+                    ),
+                ));
+            }
+        }
+    }
+
     /// Unregisters a player and tells everyone else to forget them.
     /// Returns false if the entity was not registered.
     pub fn leave(&self, entity_id: i32) -> bool {
@@ -320,7 +455,8 @@ impl PlayerRegistry {
         let Some(entry) = inner.players.remove(&entity_id) else {
             return false;
         };
-        inner.broadcast_raw(
+        inner.broadcast_raw_in(
+            entry.snapshot.dimension,
             play::SERVER_ENTITY_DESTROY_ID,
             play::encode_remove_entities(&[entity_id]),
             None,
@@ -405,6 +541,7 @@ impl PlayerRegistry {
                 play::encode_entity_rotation(entity_id, yaw, pitch, on_ground),
             ));
         }
+        let dim = snap.dimension;
         if turned {
             packets.push(Packet::new(
                 play::SERVER_ENTITY_HEAD_ROTATION_ID,
@@ -412,12 +549,11 @@ impl PlayerRegistry {
             ));
         }
         for packet in &packets {
-            inner.broadcast(packet, Some(entity_id));
+            inner.broadcast_in(dim, packet, Some(entity_id));
         }
     }
 
-    /// Moves a player to an absolute position for everyone else (respawn,
-    /// server-side teleport).
+    /// Moves a player to an absolute position for everyone else in the same dimension.
     pub fn teleport(&self, entity_id: i32, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) {
         let mut inner = self.lock();
         let Some(entry) = inner.players.get_mut(&entity_id) else {
@@ -431,12 +567,15 @@ impl PlayerRegistry {
         snap.pitch = pitch;
         entry.sent = (x, y, z);
         let on_ground = snap.on_ground;
-        inner.broadcast_raw(
+        let dim = snap.dimension;
+        inner.broadcast_raw_in(
+            dim,
             play::SERVER_SYNC_ENTITY_POSITION_ID,
             play::encode_entity_sync_position(entity_id, x, y, z, yaw, pitch, on_ground),
             Some(entity_id),
         );
-        inner.broadcast_raw(
+        inner.broadcast_raw_in(
+            dim,
             play::SERVER_ENTITY_HEAD_ROTATION_ID,
             play::encode_head_rotation(entity_id, yaw),
             Some(entity_id),
@@ -457,7 +596,9 @@ impl PlayerRegistry {
         if entry.snapshot.sleeping.is_some() {
             return;
         }
-        inner.broadcast_raw(
+        let dim = entry.snapshot.dimension;
+        inner.broadcast_raw_in(
+            dim,
             play::SERVER_ENTITY_METADATA_ID,
             play::encode_entity_pose_metadata(entity_id, sneaking, sprinting),
             Some(entity_id),
@@ -465,8 +606,7 @@ impl PlayerRegistry {
     }
 
     /// Updates a player's sleeping bed head position and broadcasts sleeping
-    /// pose + `sleeping_pos` metadata to all players (including the sleeper so
-    /// the client enters/leaves the bed UI).
+    /// pose + `sleeping_pos` metadata to all players in the same dimension.
     pub fn set_sleeping(&self, entity_id: i32, sleeping: Option<(i32, i32, i32)>) {
         let mut inner = self.lock();
         let Some(entry) = inner.players.get_mut(&entity_id) else {
@@ -476,30 +616,49 @@ impl PlayerRegistry {
             return;
         }
         entry.snapshot.sleeping = sleeping;
+        let dim = entry.snapshot.dimension;
         let payload = play::encode_entity_sleeping_metadata(
             entity_id,
             sleeping,
             entry.snapshot.sneaking,
             entry.snapshot.sprinting,
         );
-        inner.broadcast_raw(play::SERVER_ENTITY_METADATA_ID, payload, None);
+        inner.broadcast_raw_in(dim, play::SERVER_ENTITY_METADATA_ID, payload, None);
     }
 
-    /// Broadcasts an arm swing (`hand` 0 = main, 1 = off hand) to everyone else.
+    /// Broadcasts an arm swing (`hand` 0 = main, 1 = off hand) to everyone else in the same dimension.
     pub fn swing(&self, entity_id: i32, hand: i32) {
+        let inner = self.lock();
+        let Some(entry) = inner.players.get(&entity_id) else {
+            return;
+        };
+        let dim = entry.snapshot.dimension;
         let animation = if hand == 0 { 0 } else { 3 };
-        self.broadcast(
-            Packet::new(
-                play::SERVER_ANIMATION_ID,
-                play::encode_entity_animation(entity_id, animation),
-            ),
+        inner.broadcast_raw_in(
+            dim,
+            play::SERVER_ANIMATION_ID,
+            play::encode_entity_animation(entity_id, animation),
             Some(entity_id),
         );
     }
 
-    /// Broadcasts a Block Update packet.
+    /// Broadcasts a Block Update packet to players in the Overworld.
     pub fn broadcast_block_change(&self, x: i32, y: i32, z: i32, state: u32, except: Option<i32>) {
-        self.broadcast(
+        self.broadcast_block_change_in(Dimension::Overworld, x, y, z, state, except);
+    }
+
+    /// Broadcasts a Block Update packet to players in `dim`.
+    pub fn broadcast_block_change_in(
+        &self,
+        dim: Dimension,
+        x: i32,
+        y: i32,
+        z: i32,
+        state: u32,
+        except: Option<i32>,
+    ) {
+        self.broadcast_in_dimension(
+            dim,
             Packet::new(
                 play::SERVER_BLOCK_CHANGE_ID,
                 play::encode_block_change(x, y, z, state),
@@ -508,10 +667,20 @@ impl PlayerRegistry {
         );
     }
 
-    /// Broadcasts a batch of block changes, grouping multiple edits within the
-    /// same 16x16x16 section into a single `multi_block_change` (`0x52`) packet
-    /// and sending `block_change` (`0x08`) for single-block sections.
+    /// Broadcasts a batch of block changes to players in the Overworld.
     pub fn broadcast_block_changes(&self, changes: &[(i32, i32, i32, u32)], except: Option<i32>) {
+        self.broadcast_block_changes_in(Dimension::Overworld, changes, except);
+    }
+
+    /// Broadcasts a batch of block changes to players in `dim`, grouping
+    /// multiple edits within the same 16x16x16 section into a single
+    /// `multi_block_change` (`0x52`) packet.
+    pub fn broadcast_block_changes_in(
+        &self,
+        dim: Dimension,
+        changes: &[(i32, i32, i32, u32)],
+        except: Option<i32>,
+    ) {
         if changes.is_empty() {
             return;
         }
@@ -527,7 +696,7 @@ impl PlayerRegistry {
         for ((sx, sy, sz), entries) in by_section {
             if entries.len() == 1 {
                 let (x, y, z, state) = entries[0];
-                self.broadcast_block_change(x, y, z, state, except);
+                self.broadcast_block_change_in(dim, x, y, z, state, except);
             } else {
                 let local: Vec<(u8, u8, u8, u32)> = entries
                     .into_iter()
@@ -540,7 +709,8 @@ impl PlayerRegistry {
                         )
                     })
                     .collect();
-                self.broadcast(
+                self.broadcast_in_dimension(
+                    dim,
                     Packet::new(
                         play::SERVER_MULTI_BLOCK_CHANGE_ID,
                         play::encode_multi_block_change(sx, sy, sz, &local),
@@ -573,6 +743,21 @@ impl PlayerRegistry {
     /// Sends a packet to every online player except `except` (an entity id).
     pub fn broadcast(&self, packet: Packet, except: Option<i32>) {
         self.lock().broadcast(&packet, except);
+    }
+
+    /// Sends a packet to every online player in `dim` except `except`.
+    pub fn broadcast_in_dimension(&self, dim: Dimension, packet: Packet, except: Option<i32>) {
+        self.lock().broadcast_in(dim, &packet, except);
+    }
+
+    /// Snapshot of online players in `dim`, ordered by entity id.
+    pub fn list_in(&self, dim: Dimension) -> Vec<PlayerSnapshot> {
+        self.lock()
+            .players
+            .values()
+            .filter(|entry| entry.snapshot.dimension == dim)
+            .map(|entry| entry.snapshot.clone())
+            .collect()
     }
 
     /// Sends a packet to one player by uuid. Returns whether they are online.
@@ -958,5 +1143,62 @@ mod tests {
         );
         assert_eq!(packets[1].id, play::SERVER_BLOCK_CHANGE_ID);
         assert_eq!(packets[1].payload, play::encode_block_change(20, 65, 2, 14));
+    }
+
+    #[test]
+    fn dimension_isolation_hides_players_movement_and_block_changes_across_dimensions() {
+        let registry = PlayerRegistry::new();
+        let (alice, mut rx_alice) = join(&registry, "Alice", 1);
+        drain(&mut rx_alice);
+
+        let bob = registry.allocate_entity_id();
+        let mut rx_bob = registry
+            .join_in(
+                JoinInfo {
+                    entity_id: bob,
+                    uuid: Uuid::from_u128(2),
+                    username: "Bob".to_owned(),
+                    properties: Vec::new(),
+                    game_mode: 0,
+                    x: 0.0,
+                    y: 64.0,
+                    z: 0.0,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                },
+                Dimension::Nether,
+            )
+            .unwrap();
+
+        // Tab info is shared globally, but spawn packets are NOT sent across dimensions.
+        let to_alice = drain(&mut rx_alice);
+        assert!(to_alice.iter().any(|p| p.id == play::SERVER_PLAYER_INFO_ID));
+        assert!(!to_alice.iter().any(|p| p.id == play::SERVER_SPAWN_ENTITY_ID));
+        let to_bob = drain(&mut rx_bob);
+        assert!(to_bob.iter().any(|p| p.id == play::SERVER_PLAYER_INFO_ID));
+        assert!(!to_bob.iter().any(|p| p.id == play::SERVER_SPAWN_ENTITY_ID));
+
+        // Movement and block updates in Overworld never reach Bob in Nether, and vice versa.
+        registry.update_transform(alice, 2.0, 64.0, 0.0, 0.0, 0.0, true);
+        registry.broadcast_block_change_in(Dimension::Overworld, 1, 65, 1, 14, None);
+        assert!(drain(&mut rx_bob).is_empty());
+        assert_eq!(drain(&mut rx_alice).len(), 1); // Alice receives Overworld block change
+
+        registry.update_transform(bob, 2.0, 64.0, 0.0, 0.0, 0.0, true);
+        registry.broadcast_block_change_in(Dimension::Nether, 1, 65, 1, 6796, None);
+        assert!(drain(&mut rx_alice).is_empty());
+        assert_eq!(drain(&mut rx_bob).len(), 1); // Bob receives Nether block change
+
+        // When Alice switches to Nether, Alice and Bob spawn for each other.
+        registry.set_dimension(alice, Dimension::Nether, 0.0, 64.0, 0.0, 0.0, 0.0);
+        let to_bob = drain(&mut rx_bob);
+        assert!(to_bob.iter().any(|p| p.id == play::SERVER_SPAWN_ENTITY_ID));
+        let to_alice = drain(&mut rx_alice);
+        assert!(to_alice.iter().any(|p| p.id == play::SERVER_SPAWN_ENTITY_ID));
+
+        // Moving Alice back to Overworld destroys Alice's entity for Bob.
+        registry.set_dimension(alice, Dimension::Overworld, 0.0, 64.0, 0.0, 0.0, 0.0);
+        let to_bob = drain(&mut rx_bob);
+        assert!(to_bob.iter().any(|p| p.id == play::SERVER_ENTITY_DESTROY_ID));
     }
 }

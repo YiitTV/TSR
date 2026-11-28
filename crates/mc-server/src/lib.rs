@@ -17,7 +17,9 @@ mod game_state;
 mod interact;
 mod inventory;
 mod mobs;
+mod nether;
 mod placement;
+mod portals;
 mod projectiles;
 mod recipes;
 #[rustfmt::skip]

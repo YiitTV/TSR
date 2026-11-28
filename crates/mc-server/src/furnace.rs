@@ -396,7 +396,18 @@ impl FurnaceStore {
     }
 
     /// Starts the server-wide ticker (once per store).
+    #[allow(dead_code)]
     pub fn ensure_ticker(self: &Arc<Self>, world: Arc<World>, players: Arc<PlayerRegistry>) {
+        self.ensure_ticker_in(crate::world::Dimension::Overworld, world, players);
+    }
+
+    /// Starts the server-wide ticker for `dim` (once per store).
+    pub fn ensure_ticker_in(
+        self: &Arc<Self>,
+        dim: crate::world::Dimension,
+        world: Arc<World>,
+        players: Arc<PlayerRegistry>,
+    ) {
         if self.ticker.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -409,11 +420,11 @@ impl FurnaceStore {
                 timer.tick().await;
                 for change in store.tick_all() {
                     let (x, y, z) = change.pos;
-                    if let Ok(state) = world.block_state(x, y, z).await {
+                    if let Ok(state) = world.block_state_in(dim, x, y, z).await {
                         if kind_of_state(state).is_some() && state_is_lit(state) != change.lit {
                             let new_state = state_with_lit(state, change.lit);
-                            if world.set_block(x, y, z, new_state).await.is_ok() {
-                                players.broadcast_block_change(x, y, z, new_state, None);
+                            if world.set_block_in(dim, x, y, z, new_state).await.is_ok() {
+                                players.broadcast_block_change_in(dim, x, y, z, new_state, None);
                             }
                         }
                     }
@@ -428,14 +439,25 @@ impl FurnaceStore {
 }
 
 /// Spills the contents (and any stored XP) of a removed furnace block as entities.
+#[allow(dead_code)]
 pub fn drop_contents(store: &FurnaceStore, entities: &EntityManager, pos: BlockPos) {
+    drop_contents_in(store, entities, crate::world::Dimension::Overworld, pos);
+}
+
+pub fn drop_contents_in(
+    store: &FurnaceStore,
+    entities: &EntityManager,
+    dim: crate::world::Dimension,
+    pos: BlockPos,
+) {
     let (items, stored_xp) = store.remove_with_xp(pos);
     for stack in items {
-        entities.drop_block_item(pos.0, pos.1, pos.2, stack);
+        entities.drop_block_item_in(dim, pos.0, pos.1, pos.2, stack);
     }
     let xp = crate::experience::furnace_xp_amount(stored_xp, rand::random::<f32>());
     if xp > 0 {
-        entities.spawn_xp_orbs(
+        entities.spawn_xp_orbs_in(
+            dim,
             [f64::from(pos.0) + 0.5, f64::from(pos.1) + 0.5, f64::from(pos.2) + 0.5],
             xp,
         );

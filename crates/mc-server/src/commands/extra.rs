@@ -126,8 +126,15 @@ fn is_air_state(state: u32) -> bool {
         .is_some_and(|b| matches!(b.name, "air" | "cave_air" | "void_air"))
 }
 
-fn valid_block_coords(x: i32, y: i32, z: i32) -> bool {
-    x.abs() <= 30_000_000 && z.abs() <= 30_000_000 && (-64..320).contains(&y)
+fn valid_block_coords_in(dim: crate::world::Dimension, x: i32, y: i32, z: i32) -> bool {
+    x.abs() <= 30_000_000 && z.abs() <= 30_000_000 && (dim.min_y()..dim.max_y()).contains(&y)
+}
+
+fn sender_dim(ctx: &CommandContext, sender: &CommandSender) -> crate::world::Dimension {
+    sender
+        .entity_id()
+        .and_then(|id| ctx.players.find_by_entity(id))
+        .map_or(crate::world::Dimension::Overworld, |p| p.dimension)
 }
 
 fn sender_pos(ctx: &CommandContext, sender: &CommandSender) -> Option<[f64; 3]> {
@@ -169,9 +176,10 @@ pub fn cmd_setblock(
     if args.len() != 4 && args.len() != 5 {
         return Err("Usage: /setblock <x> <y> <z> <block> [replace|destroy|keep]".into());
     }
+    let dim = sender_dim(ctx, sender);
     let origin = sender_pos(ctx, sender);
     let (x, y, z) = parse_block_xyz(&args[0..3], origin)?;
-    if !valid_block_coords(x, y, z) {
+    if !valid_block_coords_in(dim, x, y, z) {
         return Err("That position is out of this world!".into());
     }
     let (_, new_state) = parse_block_state(&args[3].value)?;
@@ -187,7 +195,7 @@ pub fn cmd_setblock(
 
     let old_state = ctx
         .world
-        .block_state_sync(x, y, z)
+        .block_state_sync_in(dim, x, y, z)
         .map_err(|e| e.to_string())?;
 
     match mode.as_str() {
@@ -198,7 +206,7 @@ pub fn cmd_setblock(
         }
         "destroy" => {
             if !is_air_state(old_state) {
-                drop_destroyed_block(ctx, x, y, z, old_state);
+                drop_destroyed_block(ctx, dim, x, y, z, old_state);
                 sounds::play_block_break(&ctx.players, old_state, x, y, z, -1);
             }
         }
@@ -211,17 +219,24 @@ pub fn cmd_setblock(
     }
 
     ctx.world
-        .set_block_sync(x, y, z, new_state)
+        .set_block_sync_in(dim, x, y, z, new_state)
         .map_err(|e| e.to_string())?;
-    ctx.players.broadcast_block_change(x, y, z, new_state, None);
+    ctx.players.broadcast_block_change_in(dim, x, y, z, new_state, None);
     Ok(vec![Feedback::ok(format!("Changed the block at {x}, {y}, {z}"))])
 }
 
-fn drop_destroyed_block(ctx: &CommandContext, x: i32, y: i32, z: i32, old_state: u32) {
+fn drop_destroyed_block(
+    ctx: &CommandContext,
+    dim: crate::world::Dimension,
+    x: i32,
+    y: i32,
+    z: i32,
+    old_state: u32,
+) {
     if let Some(block) = blocks::by_state(old_state) {
         if block.drop_item != 0 && block.drop_count > 0 {
             ctx.entities
-                .drop_block_item(x, y, z, ItemStack::new(block.drop_item, block.drop_count));
+                .drop_block_item_in(dim, x, y, z, ItemStack::new(block.drop_item, block.drop_count));
         }
     }
 }
@@ -250,6 +265,7 @@ pub fn cmd_fill(
                 .into(),
         );
     }
+    let dim = sender_dim(ctx, sender);
     let origin = sender_pos(ctx, sender);
     let (x1, y1, z1) = parse_block_xyz(&args[0..3], origin)?;
     let (x2, y2, z2) = parse_block_xyz(&args[3..6], origin)?;
@@ -294,7 +310,9 @@ pub fn cmd_fill(
     let (min_y, max_y) = (y1.min(y2), y1.max(y2));
     let (min_z, max_z) = (z1.min(z2), z1.max(z2));
 
-    if !valid_block_coords(min_x, min_y, min_z) || !valid_block_coords(max_x, max_y, max_z) {
+    if !valid_block_coords_in(dim, min_x, min_y, min_z)
+        || !valid_block_coords_in(dim, max_x, max_y, max_z)
+    {
         return Err("That position is out of this world!".into());
     }
 
@@ -320,7 +338,7 @@ pub fn cmd_fill(
                     || z == max_z;
                 let old_state = ctx
                     .world
-                    .block_state_sync(x, y, z)
+                    .block_state_sync_in(dim, x, y, z)
                     .map_err(|e| e.to_string())?;
                 let target_state = match mode {
                     FillMode::Replace(None) => Some(new_state),
@@ -332,7 +350,7 @@ pub fn cmd_fill(
                     FillMode::Keep => is_air_state(old_state).then_some(new_state),
                     FillMode::Destroy => {
                         if !is_air_state(old_state) {
-                            drop_destroyed_block(ctx, x, y, z, old_state);
+                            drop_destroyed_block(ctx, dim, x, y, z, old_state);
                         }
                         Some(new_state)
                     }
@@ -343,7 +361,7 @@ pub fn cmd_fill(
                 if let Some(state) = target_state {
                     if old_state != state {
                         ctx.world
-                            .set_block_sync(x, y, z, state)
+                            .set_block_sync_in(dim, x, y, z, state)
                             .map_err(|e| e.to_string())?;
                         changes.push((x, y, z, state));
                     }
@@ -355,7 +373,7 @@ pub fn cmd_fill(
     if changes.is_empty() {
         return Err("No blocks were filled".into());
     }
-    ctx.players.broadcast_block_changes(&changes, None);
+    ctx.players.broadcast_block_changes_in(dim, &changes, None);
     Ok(vec![Feedback::ok(format!(
         "Successfully filled {} block(s)",
         changes.len()
@@ -594,6 +612,7 @@ pub fn cmd_spawnpoint(
         sender,
         args.first().map(|t| t.value.as_str()),
     )?;
+    let dim = sender_dim(ctx, sender);
     let origin = sender_pos(ctx, sender);
     let (x, y, z) = if args.len() >= 4 {
         parse_block_xyz(&args[1..4], origin)?
@@ -606,7 +625,7 @@ pub fn cmd_spawnpoint(
     } else {
         return Err("Console must specify coordinates: /spawnpoint <targets> <x> <y> <z> [angle]".into());
     };
-    if !valid_block_coords(x, y, z) {
+    if !valid_block_coords_in(dim, x, y, z) {
         return Err("That position is out of this world!".into());
     }
     let angle = match args.get(4) {
@@ -651,6 +670,7 @@ pub fn cmd_setworldspawn(
     if !matches!(args.len(), 0 | 3 | 4) {
         return Err("Usage: /setworldspawn [x y z] [angle]".into());
     }
+    let dim = sender_dim(ctx, sender);
     let origin = sender_pos(ctx, sender);
     let (x, y, z) = if args.len() >= 3 {
         parse_block_xyz(&args[0..3], origin)?
@@ -663,7 +683,7 @@ pub fn cmd_setworldspawn(
     } else {
         return Err("Console must specify coordinates: /setworldspawn <x> <y> <z> [angle]".into());
     };
-    if !valid_block_coords(x, y, z) {
+    if !valid_block_coords_in(dim, x, y, z) {
         return Err("That position is out of this world!".into());
     }
     let angle = match args.get(3) {

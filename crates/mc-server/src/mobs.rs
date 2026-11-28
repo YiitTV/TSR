@@ -16,7 +16,7 @@ use crate::{
     inventory::ItemStack,
     players::{Packet, PlayerCommand, PlayerRegistry, PlayerSnapshot},
     terrain,
-    world::World,
+    world::{Dimension, World},
     game_state::Difficulty,
 };
 
@@ -920,8 +920,8 @@ pub fn explosion_damage(
     scale_mob_damage(base_normal, difficulty)
 }
 
-/// Executes a creeper explosion: optionally breaks blocks, damages nearby
-/// players, and sends the Explosion (`0x24`) packet to nearby clients.
+/// Executes a creeper explosion in the Overworld.
+#[allow(dead_code)]
 pub fn explode_creeper(
     center: [f64; 3],
     creeper_id: i32,
@@ -930,22 +930,62 @@ pub fn explode_creeper(
     difficulty: Difficulty,
     mob_griefing: bool,
 ) -> usize {
-    let radius = CREEPER_EXPLOSION_RADIUS;
+    explode_in_dimension(
+        Dimension::Overworld,
+        center,
+        CREEPER_EXPLOSION_RADIUS,
+        world,
+        players,
+        difficulty,
+        mob_griefing,
+        DamageSource::Explosion,
+        Some(Attacker {
+            id: creeper_id,
+            name: "Creeper".to_owned(),
+            pos: center,
+        }),
+    )
+}
+
+/// Executes an explosion in `dim`: breaks blocks if `break_blocks` is true,
+/// damages nearby players in `dim`, and sends the Explosion (`0x24`) packet to nearby clients in `dim`.
+#[allow(clippy::too_many_arguments)]
+pub fn explode_in_dimension(
+    dim: Dimension,
+    center: [f64; 3],
+    radius: f32,
+    world: &World,
+    players: &PlayerRegistry,
+    difficulty: Difficulty,
+    break_blocks: bool,
+    source: DamageSource,
+    attacker: Option<Attacker>,
+) -> usize {
     let mut destroyed = 0_usize;
-    if mob_griefing {
+    let mut changed = Vec::new();
+    let (min_y, max_y) = (dim.min_y(), dim.max_y());
+    if break_blocks {
         for (bx, by, bz) in explosion_block_positions(center, radius) {
-            if let Ok(state) = world.block_state_sync(bx, by, bz) {
-                if is_explosion_breakable(state) && world.set_block_sync(bx, by, bz, blocks::AIR).is_ok() {
-                    players.broadcast_block_change(bx, by, bz, blocks::AIR, None);
+            if !(min_y + 1..max_y).contains(&by) {
+                continue;
+            }
+            if let Ok(state) = world.block_state_sync_in(dim, bx, by, bz) {
+                if is_explosion_breakable(state)
+                    && world.set_block_sync_in(dim, bx, by, bz, blocks::AIR).is_ok()
+                {
+                    changed.push((bx, by, bz, blocks::AIR));
                     destroyed += 1;
                 }
             }
         }
     }
+    if !changed.is_empty() {
+        players.broadcast_block_changes_in(dim, &changed, None);
+    }
 
     let diameter = f64::from(radius) * 2.0;
     let payload = play::encode_explosion(center, radius, destroyed as i32, None);
-    for player in players.list() {
+    for player in players.list_in(dim) {
         let ppos = [player.x, player.y, player.z];
         let d2 = dist2(center, ppos);
         if d2 <= 64.0 * 64.0 {
@@ -963,12 +1003,8 @@ pub fn explode_creeper(
                     player.entity_id,
                     PlayerCommand::Damage {
                         amount,
-                        source: DamageSource::Explosion,
-                        attacker: Some(Attacker {
-                            id: creeper_id,
-                            name: "Creeper".to_owned(),
-                            pos: center,
-                        }),
+                        source,
+                        attacker: attacker.clone(),
                         knockback: vec![Knockback {
                             strength,
                             dx: center[0] - player.x,
@@ -1198,6 +1234,7 @@ mod tests {
             sneaking: false,
             sprinting: false,
             sleeping: None,
+            dimension: Dimension::Overworld,
         }
     }
 

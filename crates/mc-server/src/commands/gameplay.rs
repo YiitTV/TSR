@@ -469,6 +469,9 @@ pub fn cmd_summon(
     let origin = sender
         .entity_id()
         .and_then(|id| ctx.players.find_by_entity(id));
+    let dim = origin
+        .as_ref()
+        .map_or(crate::world::Dimension::Overworld, |p| p.dimension);
     let (x, y, z) = if args.len() == 4 {
         let x = parser::parse_coord(&args[1].value, origin.as_ref().map(|p| p.x))
             .map_err(|e| e.to_string())?;
@@ -485,7 +488,7 @@ pub fn cmd_summon(
     if !valid_position(x, y, z) {
         return Err("Position is outside the supported world bounds".into());
     }
-    ctx.entities.spawn_mob(mob_kind, [x, y, z], true);
+    ctx.entities.spawn_mob_in(dim, mob_kind, [x, y, z], true);
     Ok(vec![Feedback::ok(format!(
         "Summoned new {}",
         mob_kind.display_name()

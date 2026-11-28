@@ -48,7 +48,7 @@ use crate::{
     players::{Packet, PlayerCommand, PlayerRegistry},
     projectiles::{self, ProjectileEffect, ProjectileKind, ProjectileState, TargetBox},
     sounds,
-    world::World,
+    world::{Dimension, World},
 };
 
 pub const SERVER_ENTITY_VELOCITY_ID: i32 = 0x63;
@@ -194,6 +194,7 @@ pub struct EntitySnapshot {
     pub id: i32,
     pub uuid: Uuid,
     pub kind: EntityKind,
+    pub dimension: Dimension,
     pub pos: [f64; 3],
     pub vel: [f64; 3],
     pub on_ground: bool,
@@ -204,6 +205,7 @@ struct Entity {
     id: i32,
     uuid: Uuid,
     kind: EntityKind,
+    dimension: Dimension,
     pos: [f64; 3],
     vel: [f64; 3],
     yaw: f32,
@@ -229,6 +231,7 @@ impl Entity {
             id: self.id,
             uuid: self.uuid,
             kind: self.kind.clone(),
+            dimension: self.dimension,
             pos: self.pos,
             vel: self.vel,
             on_ground: self.on_ground,
@@ -629,8 +632,13 @@ impl EntityManager {
         self.len() == 0
     }
 
-    /// Spawns an entity; clients get it on the next tick. Returns its id.
+    /// Spawns an entity in the Overworld; clients get it on the next tick. Returns its id.
     pub fn spawn(&self, kind: EntityKind, pos: [f64; 3], vel: [f64; 3]) -> i32 {
+        self.spawn_in(Dimension::Overworld, kind, pos, vel)
+    }
+
+    /// Spawns an entity in `dimension`; clients in that dimension get it on the next tick.
+    pub fn spawn_in(&self, dimension: Dimension, kind: EntityKind, pos: [f64; 3], vel: [f64; 3]) -> i32 {
         let id = self.players.allocate_entity_id();
         let health = kind.max_health();
         let mut inner = self.lock();
@@ -641,6 +649,7 @@ impl EntityManager {
                 id,
                 uuid: Uuid::from_u128(rand::random::<u128>()),
                 kind,
+                dimension,
                 pos,
                 vel,
                 yaw: 0.0,
@@ -660,14 +669,23 @@ impl EntityManager {
         id
     }
 
-    /// Spawns a mob with full vanilla max health. Returns its entity id.
+    /// Spawns a mob with full vanilla max health in the Overworld. Returns its entity id.
     pub fn spawn_mob(&self, kind: MobKind, pos: [f64; 3], persistent: bool) -> i32 {
-        self.spawn(EntityKind::Mob(MobState::new(kind, persistent)), pos, [0.0; 3])
+        self.spawn_mob_in(Dimension::Overworld, kind, pos, persistent)
     }
 
-    /// Spawns a falling block entity centered on `(x, y, z)`.
+    pub fn spawn_mob_in(&self, dim: Dimension, kind: MobKind, pos: [f64; 3], persistent: bool) -> i32 {
+        self.spawn_in(dim, EntityKind::Mob(MobState::new(kind, persistent)), pos, [0.0; 3])
+    }
+
+    /// Spawns a falling block entity centered on `(x, y, z)` in the Overworld.
     pub fn spawn_falling_block(&self, x: i32, y: i32, z: i32, block_state: u32) -> i32 {
-        self.spawn(
+        self.spawn_falling_block_in(Dimension::Overworld, x, y, z, block_state)
+    }
+
+    pub fn spawn_falling_block_in(&self, dim: Dimension, x: i32, y: i32, z: i32, block_state: u32) -> i32 {
+        self.spawn_in(
+            dim,
             EntityKind::FallingBlock { block_state, age: 0 },
             [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5],
             [0.0; 3],
@@ -676,8 +694,18 @@ impl EntityManager {
 
     /// Spawns a projectile with initial orientation derived from `vel`.
     pub fn spawn_projectile(&self, proj: ProjectileState, pos: [f64; 3], vel: [f64; 3]) -> i32 {
+        self.spawn_projectile_in(Dimension::Overworld, proj, pos, vel)
+    }
+
+    pub fn spawn_projectile_in(
+        &self,
+        dim: Dimension,
+        proj: ProjectileState,
+        pos: [f64; 3],
+        vel: [f64; 3],
+    ) -> i32 {
         let (yaw, pitch) = projectiles::projectile_rotation(vel);
-        let id = self.spawn(EntityKind::Projectile(proj), pos, vel);
+        let id = self.spawn_in(dim, EntityKind::Projectile(proj), pos, vel);
         let mut inner = self.lock();
         if let Some(entity) = inner.entities.get_mut(&id) {
             entity.yaw = yaw;
@@ -690,7 +718,12 @@ impl EntityManager {
 
     /// Spawns a single experience orb entity with `value`. Returns its entity id.
     pub fn spawn_xp_orb(&self, pos: [f64; 3], vel: [f64; 3], value: i32) -> i32 {
-        self.spawn(
+        self.spawn_xp_orb_in(Dimension::Overworld, pos, vel, value)
+    }
+
+    pub fn spawn_xp_orb_in(&self, dim: Dimension, pos: [f64; 3], vel: [f64; 3], value: i32) -> i32 {
+        self.spawn_in(
+            dim,
             EntityKind::ExperienceOrb {
                 value: value.max(1),
                 age: 0,
@@ -702,6 +735,10 @@ impl EntityManager {
 
     /// Splits `total_xp` into vanilla experience orb sizes and spawns them around `pos`.
     pub fn spawn_xp_orbs(&self, pos: [f64; 3], total_xp: i32) -> Vec<i32> {
+        self.spawn_xp_orbs_in(Dimension::Overworld, pos, total_xp)
+    }
+
+    pub fn spawn_xp_orbs_in(&self, dim: Dimension, pos: [f64; 3], total_xp: i32) -> Vec<i32> {
         let mut ids = Vec::new();
         for value in experience::split_orb_values(total_xp) {
             let vel = [
@@ -709,7 +746,7 @@ impl EntityManager {
                 rand::random::<f64>() * 0.2,
                 (rand::random::<f64>() - 0.5) * 0.2,
             ];
-            ids.push(self.spawn_xp_orb(pos, vel, value));
+            ids.push(self.spawn_xp_orb_in(dim, pos, vel, value));
         }
         ids
     }
@@ -722,10 +759,22 @@ impl EntityManager {
     }
 
     pub fn spawn_item(&self, stack: ItemStack, pos: [f64; 3], vel: [f64; 3], pickup_delay: u16) -> Option<i32> {
+        self.spawn_item_in(Dimension::Overworld, stack, pos, vel, pickup_delay)
+    }
+
+    pub fn spawn_item_in(
+        &self,
+        dim: Dimension,
+        stack: ItemStack,
+        pos: [f64; 3],
+        vel: [f64; 3],
+        pickup_delay: u16,
+    ) -> Option<i32> {
         if stack.is_empty() {
             return None;
         }
-        Some(self.spawn(
+        Some(self.spawn_in(
+            dim,
             EntityKind::Item {
                 stack,
                 pickup_delay,
@@ -739,8 +788,20 @@ impl EntityManager {
     /// A broken block's drop: spawned at the block center with a small random
     /// velocity and a 10 tick pickup delay.
     pub fn drop_block_item(&self, x: i32, y: i32, z: i32, stack: ItemStack) -> Option<i32> {
+        self.drop_block_item_in(Dimension::Overworld, x, y, z, stack)
+    }
+
+    pub fn drop_block_item_in(
+        &self,
+        dim: Dimension,
+        x: i32,
+        y: i32,
+        z: i32,
+        stack: ItemStack,
+    ) -> Option<i32> {
         let vel = [(rand::random::<f64>() - 0.5) * 0.2, 0.2, (rand::random::<f64>() - 0.5) * 0.2];
-        self.spawn_item(
+        self.spawn_item_in(
+            dim,
             stack,
             [f64::from(x) + 0.5, f64::from(y) + 0.5 - HEIGHT / 2.0, f64::from(z) + 0.5],
             vel,
@@ -751,6 +812,20 @@ impl EntityManager {
     /// A player throwing an item (Q): from the eye position along the look
     /// direction, 40 tick pickup delay.
     pub fn throw_item(&self, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, stack: ItemStack) -> Option<i32> {
+        self.throw_item_in(Dimension::Overworld, x, y, z, yaw, pitch, stack)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn throw_item_in(
+        &self,
+        dim: Dimension,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+        stack: ItemStack,
+    ) -> Option<i32> {
         let (yaw, pitch) = (f64::from(yaw).to_radians(), f64::from(pitch).to_radians());
         let jitter = || (rand::random::<f64>() - 0.5) * 0.04;
         let vel = [
@@ -758,14 +833,26 @@ impl EntityManager {
             -pitch.sin() * 0.3 + 0.1 + jitter(),
             yaw.cos() * pitch.cos() * 0.3 + jitter(),
         ];
-        self.spawn_item(stack, [x, y + 1.62 - 0.3, z], vel, 40)
+        self.spawn_item_in(dim, stack, [x, y + 1.62 - 0.3, z], vel, 40)
     }
 
     /// Drops a stack in a random direction (death drops).
     pub fn scatter_item(&self, x: f64, y: f64, z: f64, stack: ItemStack) -> Option<i32> {
+        self.scatter_item_in(Dimension::Overworld, x, y, z, stack)
+    }
+
+    pub fn scatter_item_in(
+        &self,
+        dim: Dimension,
+        x: f64,
+        y: f64,
+        z: f64,
+        stack: ItemStack,
+    ) -> Option<i32> {
         let angle = rand::random::<f64>() * std::f64::consts::TAU;
         let speed = rand::random::<f64>() * 0.5;
-        self.spawn_item(
+        self.spawn_item_in(
+            dim,
             stack,
             [x, y + 1.62 - 0.3, z],
             [-angle.sin() * speed, 0.2, angle.cos() * speed],
@@ -776,13 +863,24 @@ impl EntityManager {
     /// Empties the inventory (armor, offhand, grid included, craft output
     /// excluded) as scattered item entities. Returns how many were spawned.
     pub fn scatter_inventory(&self, x: f64, y: f64, z: f64, inventory: &mut Inventory) -> usize {
+        self.scatter_inventory_in(Dimension::Overworld, x, y, z, inventory)
+    }
+
+    pub fn scatter_inventory_in(
+        &self,
+        dim: Dimension,
+        x: f64,
+        y: f64,
+        z: f64,
+        inventory: &mut Inventory,
+    ) -> usize {
         let mut count = 0;
         for (index, slot) in inventory.slots.iter_mut().enumerate() {
             let stack = std::mem::take(slot);
             if index == crate::inventory::CRAFT_OUTPUT || stack.is_empty() {
                 continue;
             }
-            if self.scatter_item(x, y, z, stack).is_some() {
+            if self.scatter_item_in(dim, x, y, z, stack).is_some() {
                 count += 1;
             }
         }
@@ -908,13 +1006,21 @@ impl EntityManager {
         true
     }
 
-    /// Entities within `radius` blocks of `pos`, nearest first.
+    /// Entities within `radius` blocks of `pos` in the Overworld, nearest first.
     pub fn nearby(&self, pos: [f64; 3], radius: f64) -> Vec<EntitySnapshot> {
+        self.nearby_in(Dimension::Overworld, pos, radius)
+    }
+
+    /// Entities within `radius` blocks of `pos` in `dim`, nearest first.
+    pub fn nearby_in(&self, dim: Dimension, pos: [f64; 3], radius: f64) -> Vec<EntitySnapshot> {
         let mut found: Vec<(f64, EntitySnapshot)> = self
             .lock()
             .entities
             .values()
             .filter_map(|entity| {
+                if entity.dimension != dim {
+                    return None;
+                }
                 let distance = dist2(entity.pos, pos);
                 (distance <= radius * radius).then(|| (distance, entity.snapshot()))
             })
@@ -928,8 +1034,8 @@ impl EntityManager {
     /// drop their loot as item entities.
     pub fn damage(&self, id: i32, amount: f32) -> bool {
         let (mob_sound, loot_spawn): (
-            Option<(MobKind, [f64; 3], bool)>,
-            Option<([f64; 3], Vec<ItemStack>, i32)>,
+            Option<(Dimension, MobKind, [f64; 3], bool)>,
+            Option<(Dimension, [f64; 3], Vec<ItemStack>, i32)>,
         ) = {
             let mut inner = self.lock();
             let Some(entity) = inner.entities.get_mut(&id) else {
@@ -938,6 +1044,7 @@ impl EntityManager {
             if entity.dying_ticks.is_some() {
                 return false;
             }
+            let dim = entity.dimension;
             entity.health -= amount;
             match &mut entity.kind {
                 EntityKind::Item { .. } => {
@@ -952,13 +1059,13 @@ impl EntityManager {
                     let meta = mobs::encode_health_metadata(id, entity.health);
                     let viewers: Vec<i32> = entity.viewers.iter().copied().collect();
                     let died = entity.health <= 0.0;
-                    let sound = Some((mob.kind, entity.pos, died));
+                    let sound = Some((dim, mob.kind, entity.pos, died));
                     let result = if died {
                         entity.dying_ticks = Some(mobs::DEATH_REMOVE_TICKS);
                         let mut rng = rand::thread_rng();
                         let drops = mobs::roll_loot(mob.kind, &mut rng);
                         let xp = experience::mob_xp(mob.kind, &mut rng);
-                        Some((entity.pos, drops, xp))
+                        Some((dim, entity.pos, drops, xp))
                     } else {
                         mob.on_hurt(&mut rand::thread_rng());
                         None
@@ -976,25 +1083,45 @@ impl EntityManager {
                 | EntityKind::ExperienceOrb { .. } => return false,
             }
         };
-        if let Some((kind, pos, died)) = mob_sound {
+        if let Some((dim, kind, pos, died)) = mob_sound {
             if died {
-                sounds::play_mob_death(&self.players, kind, pos);
+                let pitch = rand::Rng::gen_range(&mut rand::thread_rng(), 0.8..=1.2);
+                sounds::play_at_in(
+                    &self.players,
+                    dim,
+                    sounds::mob_death_sound(kind),
+                    if kind.is_hostile() { sounds::SoundCategory::Hostile } else { sounds::SoundCategory::Neutral },
+                    pos,
+                    1.0,
+                    pitch,
+                    None,
+                );
             } else {
-                sounds::play_mob_hurt(&self.players, kind, pos);
+                let pitch = rand::Rng::gen_range(&mut rand::thread_rng(), 0.8..=1.2);
+                sounds::play_at_in(
+                    &self.players,
+                    dim,
+                    sounds::mob_hurt_sound(kind),
+                    if kind.is_hostile() { sounds::SoundCategory::Hostile } else { sounds::SoundCategory::Neutral },
+                    pos,
+                    1.0,
+                    pitch,
+                    None,
+                );
                 return false;
             }
         }
-        if let Some((pos, drops, xp)) = loot_spawn {
+        if let Some((dim, pos, drops, xp)) = loot_spawn {
             for stack in drops {
                 let vel = [
                     (rand::random::<f64>() - 0.5) * 0.2,
                     0.2,
                     (rand::random::<f64>() - 0.5) * 0.2,
                 ];
-                self.spawn_item(stack, [pos[0], pos[1] + 0.3, pos[2]], vel, 10);
+                self.spawn_item_in(dim, stack, [pos[0], pos[1] + 0.3, pos[2]], vel, 10);
             }
             if xp > 0 {
-                self.spawn_xp_orbs([pos[0], pos[1] + 0.3, pos[2]], xp);
+                self.spawn_xp_orbs_in(dim, [pos[0], pos[1] + 0.3, pos[2]], xp);
             }
         }
         true
@@ -1043,6 +1170,20 @@ impl EntityManager {
     /// Lets a player collect nearby items (and stuck arrows) into `inventory`.
     /// Returns the window slots that changed (the caller resyncs them to the client).
     pub fn pickup(&self, collector: i32, pos: [f64; 3], inventory: &mut Inventory) -> Vec<usize> {
+        let dim = self
+            .players
+            .find_by_entity(collector)
+            .map_or(Dimension::Overworld, |p| p.dimension);
+        self.pickup_in(dim, collector, pos, inventory)
+    }
+
+    pub fn pickup_in(
+        &self,
+        dim: Dimension,
+        collector: i32,
+        pos: [f64; 3],
+        inventory: &mut Inventory,
+    ) -> Vec<usize> {
         let mut changed_slots = Vec::new();
         let mut picked_any = false;
         {
@@ -1051,6 +1192,9 @@ impl EntityManager {
                 .entities
                 .values()
                 .filter(|entity| {
+                    if entity.dimension != dim {
+                        return false;
+                    }
                     let pickable = match &entity.kind {
                         EntityKind::Item { pickup_delay: 0, .. } => true,
                         EntityKind::Projectile(proj) => {
@@ -1075,7 +1219,17 @@ impl EntityManager {
                         }
                         if !picked_any {
                             picked_any = true;
-                            sounds::play_item_pickup(&self.players, pos);
+                            let pitch = rand::Rng::gen_range(&mut rand::thread_rng(), 1.0..=2.0);
+                            sounds::play_at_in(
+                                &self.players,
+                                dim,
+                                "minecraft:entity.item.pickup",
+                                sounds::SoundCategory::Players,
+                                pos,
+                                0.2,
+                                pitch,
+                                None,
+                            );
                         }
                         for slot in changed {
                             if !changed_slots.contains(&slot) {
@@ -1105,7 +1259,17 @@ impl EntityManager {
                         }
                         if !picked_any {
                             picked_any = true;
-                            sounds::play_item_pickup(&self.players, pos);
+                            let pitch = rand::Rng::gen_range(&mut rand::thread_rng(), 1.0..=2.0);
+                            sounds::play_at_in(
+                                &self.players,
+                                dim,
+                                "minecraft:entity.item.pickup",
+                                sounds::SoundCategory::Players,
+                                pos,
+                                0.2,
+                                pitch,
+                                None,
+                            );
                         }
                         for slot in changed {
                             if !changed_slots.contains(&slot) {
@@ -1128,13 +1292,22 @@ impl EntityManager {
 
     /// Collects nearby experience orb entities for `collector`, returning total XP gained.
     pub fn pickup_xp(&self, collector: i32, pos: [f64; 3]) -> i32 {
+        let dim = self
+            .players
+            .find_by_entity(collector)
+            .map_or(Dimension::Overworld, |p| p.dimension);
+        self.pickup_xp_in(dim, collector, pos)
+    }
+
+    pub fn pickup_xp_in(&self, dim: Dimension, collector: i32, pos: [f64; 3]) -> i32 {
         let mut total_xp = 0_i32;
         let mut inner = self.lock();
         let candidates: Vec<i32> = inner
             .entities
             .values()
             .filter(|entity| {
-                matches!(entity.kind, EntityKind::ExperienceOrb { .. })
+                entity.dimension == dim
+                    && matches!(entity.kind, EntityKind::ExperienceOrb { .. })
                     && in_xp_pickup_range(pos, entity.pos)
             })
             .map(|entity| entity.id)
@@ -1161,24 +1334,45 @@ impl EntityManager {
     /// movement broadcasts, and natural spawning.
     pub fn tick(&self) {
         let players = self.players.list();
+        let overworld_players: Vec<_> = players
+            .iter()
+            .filter(|p| p.dimension == Dimension::Overworld)
+            .cloned()
+            .collect();
+        let nether_players: Vec<_> = players
+            .iter()
+            .filter(|p| p.dimension == Dimension::Nether)
+            .cloned()
+            .collect();
+        let players_for = |dim: Dimension| -> &[crate::players::PlayerSnapshot] {
+            match dim {
+                Dimension::Overworld => &overworld_players,
+                Dimension::Nether => &nether_players,
+            }
+        };
         let level = self.game.snapshot();
         let day_time = level.day_time();
         let difficulty = level.difficulty;
         let world = &self.world;
-        let solid = |x: i32, y: i32, z: i32| {
+        let solid_overworld = |x: i32, y: i32, z: i32| {
             world
-                .block_state_sync(x, y, z)
+                .block_state_sync_in(Dimension::Overworld, x, y, z)
+                .is_ok_and(crate::blocks::is_solid)
+        };
+        let solid_nether = |x: i32, y: i32, z: i32| {
+            world
+                .block_state_sync_in(Dimension::Nether, x, y, z)
                 .is_ok_and(crate::blocks::is_solid)
         };
 
         let mut melee_hits: Vec<mobs::MeleeHit> = Vec::new();
-        let mut ranged_shots: Vec<mobs::RangedShot> = Vec::new();
-        let mut projectile_effects: Vec<ProjectileEffect> = Vec::new();
-        let mut explosions: Vec<(i32, [f64; 3])> = Vec::new();
-        let mut landed_blocks: Vec<([f64; 3], u32, bool)> = Vec::new();
-        let mut ambient_sounds: Vec<(MobKind, [f64; 3])> = Vec::new();
-        let mut creeper_fuses: Vec<[f64; 3]> = Vec::new();
-        let mut arrow_hits: Vec<[f64; 3]> = Vec::new();
+        let mut ranged_shots: Vec<(Dimension, mobs::RangedShot)> = Vec::new();
+        let mut projectile_effects: Vec<(Dimension, ProjectileEffect)> = Vec::new();
+        let mut explosions: Vec<(Dimension, i32, [f64; 3])> = Vec::new();
+        let mut landed_blocks: Vec<(Dimension, [f64; 3], u32, bool)> = Vec::new();
+        let mut ambient_sounds: Vec<(Dimension, MobKind, [f64; 3])> = Vec::new();
+        let mut creeper_fuses: Vec<(Dimension, [f64; 3])> = Vec::new();
+        let mut arrow_hits: Vec<(Dimension, [f64; 3])> = Vec::new();
         let mut passive_count = 0_usize;
         let mut hostile_count = 0_usize;
         let now: u64;
@@ -1189,33 +1383,42 @@ impl EntityManager {
             now = inner.tick;
             let mut rng = rand::thread_rng();
 
-            // Snapshot living target hitboxes once when any flying projectile exists.
+            // Snapshot living target hitboxes per dimension when any flying projectile exists.
             let has_flying_projectile = inner.entities.values().any(|e| {
                 matches!(&e.kind, EntityKind::Projectile(p) if !p.in_ground)
             });
-            let mut targets: Vec<TargetBox> = Vec::new();
+            let mut overworld_targets: Vec<TargetBox> = Vec::new();
+            let mut nether_targets: Vec<TargetBox> = Vec::new();
             if has_flying_projectile {
                 for p in &players {
                     if p.game_mode != 3 {
-                        targets.push(TargetBox {
+                        let target = TargetBox {
                             id: p.entity_id,
                             is_player: true,
                             pos: [p.x, p.y, p.z],
                             half_width: 0.3,
                             height: 1.8,
-                        });
+                        };
+                        match p.dimension {
+                            Dimension::Overworld => overworld_targets.push(target),
+                            Dimension::Nether => nether_targets.push(target),
+                        }
                     }
                 }
                 for e in inner.entities.values() {
                     if e.dying_ticks.is_none() {
                         if let EntityKind::Mob(mob) = &e.kind {
-                            targets.push(TargetBox {
+                            let target = TargetBox {
                                 id: e.id,
                                 is_player: false,
                                 pos: e.pos,
                                 half_width: mob.kind.half_width(),
                                 height: mob.kind.height(),
-                            });
+                            };
+                            match e.dimension {
+                                Dimension::Overworld => overworld_targets.push(target),
+                                Dimension::Nether => nether_targets.push(target),
+                            }
                         }
                     }
                 }
@@ -1232,6 +1435,12 @@ impl EntityManager {
                     }
                     continue;
                 }
+                let dim = entity.dimension;
+                let dim_players = players_for(dim);
+                let solid: &dyn Fn(i32, i32, i32) -> bool = match dim {
+                    Dimension::Overworld => &solid_overworld,
+                    Dimension::Nether => &solid_nether,
+                };
                 match &mut entity.kind {
                     EntityKind::Item { pickup_delay, age, .. } => {
                         *pickup_delay = pickup_delay.saturating_sub(1);
@@ -1245,7 +1454,7 @@ impl EntityManager {
                             &mut entity.vel,
                             &mut entity.on_ground,
                             now.wrapping_add(entity.id as u64),
-                            &solid,
+                            solid,
                         );
                     }
                     EntityKind::Mob(mob) => {
@@ -1253,7 +1462,7 @@ impl EntityManager {
                             removals.push(entity.id);
                             continue;
                         }
-                        let nearest_player_d2 = players
+                        let nearest_player_d2 = dim_players
                             .iter()
                             .map(|p| dist2(entity.pos, [p.x, p.y, p.z]))
                             .min_by(|a, b| a.total_cmp(b));
@@ -1267,10 +1476,12 @@ impl EntityManager {
                             removals.push(entity.id);
                             continue;
                         }
-                        if mob.kind.is_passive() {
-                            passive_count += 1;
-                        } else {
-                            hostile_count += 1;
+                        if dim == Dimension::Overworld {
+                            if mob.kind.is_passive() {
+                                passive_count += 1;
+                            } else {
+                                hostile_count += 1;
+                            }
                         }
 
                         let outcome = mobs::step_mob_ai_with_world(
@@ -1278,17 +1489,17 @@ impl EntityManager {
                             entity.id,
                             entity.pos,
                             entity.yaw,
-                            &players,
+                            dim_players,
                             difficulty,
                             entity.blocked_horizontally,
-                            &solid,
+                            solid,
                             &mut rng,
                         );
                         entity.yaw = outcome.yaw;
                         entity.pitch = outcome.pitch;
                         if let Some(swelling) = outcome.swell_changed {
                             if swelling {
-                                creeper_fuses.push(entity.pos);
+                                creeper_fuses.push((dim, entity.pos));
                             }
                             let meta = mobs::encode_creeper_swell_metadata(entity.id, swelling);
                             for viewer in &entity.viewers {
@@ -1299,10 +1510,10 @@ impl EntityManager {
                             }
                         }
                         if !entity.viewers.is_empty() && rand::Rng::gen_ratio(&mut rng, 1, 160) {
-                            ambient_sounds.push((mob.kind, entity.pos));
+                            ambient_sounds.push((dim, mob.kind, entity.pos));
                         }
                         if outcome.explode {
-                            explosions.push((entity.id, entity.pos));
+                            explosions.push((dim, entity.id, entity.pos));
                             removals.push(entity.id);
                             continue;
                         }
@@ -1319,7 +1530,7 @@ impl EntityManager {
                             melee_hits.push(hit);
                         }
                         if let Some(shot) = outcome.ranged_attack {
-                            ranged_shots.push(shot);
+                            ranged_shots.push((dim, shot));
                         }
                         let hw = mob.kind.half_width();
                         let h = mob.kind.height();
@@ -1330,7 +1541,7 @@ impl EntityManager {
                             outcome.desired_move,
                             hw,
                             h,
-                            &solid,
+                            solid,
                         );
                     }
                     EntityKind::FallingBlock { block_state, age } => {
@@ -1342,7 +1553,7 @@ impl EntityManager {
                             entity.vel[1],
                             FALLING_BLOCK_HALF_WIDTH,
                             FALLING_BLOCK_HEIGHT,
-                            &solid,
+                            solid,
                         );
                         let landed = blocked && entity.vel[1] < 0.0;
                         if landed {
@@ -1351,14 +1562,18 @@ impl EntityManager {
                         } else {
                             entity.vel[1] *= DRAG;
                         }
-                        if entity.pos[1] < -64.0 {
+                        if entity.pos[1] < f64::from(dim.min_y()) {
                             removals.push(entity.id);
                         } else if landed || *age > FALLING_BLOCK_MAX_AGE {
-                            landed_blocks.push((entity.pos, *block_state, !landed));
+                            landed_blocks.push((dim, entity.pos, *block_state, !landed));
                             removals.push(entity.id);
                         }
                     }
                     EntityKind::Projectile(proj) => {
+                        let targets = match dim {
+                            Dimension::Overworld => &overworld_targets,
+                            Dimension::Nether => &nether_targets,
+                        };
                         let outcome = projectiles::step_projectile(
                             proj,
                             &mut entity.pos,
@@ -1366,13 +1581,15 @@ impl EntityManager {
                             &mut entity.yaw,
                             &mut entity.pitch,
                             &mut entity.on_ground,
-                            &targets,
-                            &solid,
+                            targets,
+                            solid,
                             &mut rng,
                         );
-                        projectile_effects.extend(outcome.effects);
+                        for eff in outcome.effects {
+                            projectile_effects.push((dim, eff));
+                        }
                         if outcome.just_stuck {
-                            arrow_hits.push(entity.pos);
+                            arrow_hits.push((dim, entity.pos));
                         }
                         if outcome.just_stuck && !entity.viewers.is_empty() {
                             let sync = encode_sync_position_rotated(
@@ -1407,9 +1624,9 @@ impl EntityManager {
                             removals.push(entity.id);
                             continue;
                         }
-                        // Drift toward nearest non-spectator player within 8 blocks.
+                        // Drift toward nearest non-spectator player within 8 blocks in same dimension.
                         let follow_d2 = experience::ORB_FOLLOW_RANGE * experience::ORB_FOLLOW_RANGE;
-                        let nearest = players
+                        let nearest = dim_players
                             .iter()
                             .filter(|p| p.game_mode != 3)
                             .map(|p| {
@@ -1431,7 +1648,7 @@ impl EntityManager {
                             &mut entity.pos,
                             &mut entity.vel,
                             &mut entity.on_ground,
-                            &solid,
+                            solid,
                         );
                     }
                 }
@@ -1447,10 +1664,10 @@ impl EntityManager {
                 self.merge_xp_orbs(&mut inner);
             }
 
-            // Visibility and movement.
+            // Visibility and movement (strictly per dimension).
             let online: HashSet<i32> = players.iter().map(|player| player.entity_id).collect();
             for entity in inner.entities.values_mut() {
-                let in_range: HashSet<i32> = players
+                let in_range: HashSet<i32> = players_for(entity.dimension)
                     .iter()
                     .filter(|player| {
                         let dx = player.x - entity.pos[0];
@@ -1565,32 +1782,41 @@ impl EntityManager {
 
         // Place or drop landed falling blocks outside the entity lock.
         if !landed_blocks.is_empty() {
-            let mut placed = Vec::new();
-            for (pos, block_state, timed_out) in landed_blocks {
+            let mut placed_overworld = Vec::new();
+            let mut placed_nether = Vec::new();
+            for (dim, pos, block_state, timed_out) in landed_blocks {
                 let bx = pos[0].floor() as i32;
                 let by = (pos[1] + 0.01).floor() as i32;
                 let bz = pos[2].floor() as i32;
                 let can_place = !timed_out
-                    && (-64..320).contains(&by)
+                    && (dim.min_y()..dim.max_y()).contains(&by)
                     && self
                         .world
-                        .block_state_sync(bx, by, bz)
+                        .block_state_sync_in(dim, bx, by, bz)
                         .is_ok_and(crate::block_ticks::can_falling_block_land_in)
-                    && (by == -64
+                    && (by == dim.min_y()
                         || self
                             .world
-                            .block_state_sync(bx, by - 1, bz)
+                            .block_state_sync_in(dim, bx, by - 1, bz)
                             .is_ok_and(crate::block_ticks::is_full_supporting_block));
                 if can_place {
-                    if self.world.set_block_sync(bx, by, bz, block_state).is_ok() {
-                        placed.push((bx, by, bz, block_state));
+                    if self.world.set_block_sync_in(dim, bx, by, bz, block_state).is_ok() {
+                        match dim {
+                            Dimension::Overworld => placed_overworld.push((bx, by, bz, block_state)),
+                            Dimension::Nether => placed_nether.push((bx, by, bz, block_state)),
+                        }
                     }
                 } else if let Some(item_id) = crate::block_ticks::falling_block_drop_item(block_state) {
-                    self.drop_block_item(bx, by, bz, ItemStack::new(item_id, 1));
+                    self.drop_block_item_in(dim, bx, by, bz, ItemStack::new(item_id, 1));
                 }
             }
-            if !placed.is_empty() {
-                self.players.broadcast_block_changes(&placed, None);
+            if !placed_overworld.is_empty() {
+                self.players
+                    .broadcast_block_changes_in(Dimension::Overworld, &placed_overworld, None);
+            }
+            if !placed_nether.is_empty() {
+                self.players
+                    .broadcast_block_changes_in(Dimension::Nether, &placed_nether, None);
             }
         }
 
@@ -1606,18 +1832,57 @@ impl EntityManager {
                 },
             );
         }
-        for (kind, pos) in ambient_sounds {
-            sounds::play_mob_ambient(&self.players, kind, pos);
+        for (dim, kind, pos) in ambient_sounds {
+            if let Some(sound) = sounds::mob_ambient_sound(kind) {
+                let pitch = rand::Rng::gen_range(&mut rand::thread_rng(), 0.8..=1.2);
+                let cat = if kind.is_hostile() {
+                    sounds::SoundCategory::Hostile
+                } else {
+                    sounds::SoundCategory::Neutral
+                };
+                sounds::play_at_in(&self.players, dim, sound, cat, pos, 1.0, pitch, None);
+            }
         }
-        for pos in creeper_fuses {
-            sounds::play_creeper_fuse(&self.players, pos);
+        for (dim, pos) in creeper_fuses {
+            sounds::play_at_in(
+                &self.players,
+                dim,
+                "minecraft:entity.creeper.primed",
+                sounds::SoundCategory::Hostile,
+                pos,
+                1.0,
+                0.5,
+                None,
+            );
         }
-        for pos in arrow_hits {
-            sounds::play_arrow_hit(&self.players, pos);
+        for (dim, pos) in arrow_hits {
+            let pitch = rand::Rng::gen_range(&mut rand::thread_rng(), 1.0..=1.4);
+            sounds::play_at_in(
+                &self.players,
+                dim,
+                "minecraft:entity.arrow.hit",
+                sounds::SoundCategory::Neutral,
+                pos,
+                1.0,
+                pitch,
+                None,
+            );
         }
-        for shot in ranged_shots {
-            sounds::play_skeleton_shoot(&self.players, shot.origin);
-            self.spawn_projectile(
+        for (dim, shot) in ranged_shots {
+            let r: f32 = rand::Rng::gen_range(&mut rand::thread_rng(), 0.0..1.0);
+            let pitch = 1.0 / (r * 0.4 + 0.8);
+            sounds::play_at_in(
+                &self.players,
+                dim,
+                "minecraft:entity.skeleton.shoot",
+                sounds::SoundCategory::Hostile,
+                shot.origin,
+                1.0,
+                pitch,
+                None,
+            );
+            self.spawn_projectile_in(
+                dim,
                 ProjectileState::arrow(
                     shot.shooter_id,
                     shot.shooter_name,
@@ -1631,7 +1896,7 @@ impl EntityManager {
             );
         }
         let combat_now = crate::combat::now_tick();
-        for effect in projectile_effects {
+        for (dim, effect) in projectile_effects {
             match effect {
                 ProjectileEffect::HitPlayer {
                     target_id,
@@ -1642,8 +1907,21 @@ impl EntityManager {
                     critical,
                 } => {
                     if let Some(victim) = self.players.find_by_entity(target_id) {
+                        if victim.dimension != dim {
+                            continue;
+                        }
                         if source == DamageSource::Arrow {
-                            sounds::play_arrow_hit(&self.players, [victim.x, victim.y + 1.0, victim.z]);
+                            let pitch = rand::Rng::gen_range(&mut rand::thread_rng(), 1.0..=1.4);
+                            sounds::play_at_in(
+                                &self.players,
+                                dim,
+                                "minecraft:entity.arrow.hit",
+                                sounds::SoundCategory::Neutral,
+                                [victim.x, victim.y + 1.0, victim.z],
+                                1.0,
+                                pitch,
+                                None,
+                            );
                         }
                         if matches!(victim.game_mode, 0 | 2) {
                             self.players.send_command(
@@ -1656,7 +1934,8 @@ impl EntityManager {
                                 },
                             );
                             if critical {
-                                self.players.broadcast(
+                                self.players.broadcast_in_dimension(
+                                    dim,
                                     Packet::new(
                                         play::SERVER_ANIMATION_ID,
                                         play::encode_entity_animation(
@@ -1681,8 +1960,21 @@ impl EntityManager {
                     let Some(target) = self.get(target_id) else {
                         continue;
                     };
+                    if target.dimension != dim {
+                        continue;
+                    }
                     if source == DamageSource::Arrow {
-                        sounds::play_arrow_hit(&self.players, target.pos);
+                        let pitch = rand::Rng::gen_range(&mut rand::thread_rng(), 1.0..=1.4);
+                        sounds::play_at_in(
+                            &self.players,
+                            dim,
+                            "minecraft:entity.arrow.hit",
+                            sounds::SoundCategory::Neutral,
+                            target.pos,
+                            1.0,
+                            pitch,
+                            None,
+                        );
                     }
                     let viewers = self.viewers_of(target_id);
                     if let Some(hit) = crate::combat::hurt_entity(self, target_id, amount, combat_now) {
@@ -1725,47 +2017,57 @@ impl EntityManager {
                     }
                 }
                 ProjectileEffect::EnderPearlTeleport { thrower_id, pos } => {
-                    if self.players.find_by_entity(thrower_id).is_some() {
-                        self.players.send_command(
-                            thrower_id,
-                            PlayerCommand::Teleport {
-                                x: pos[0],
-                                y: pos[1],
-                                z: pos[2],
-                                yaw: None,
-                                pitch: None,
-                            },
-                        );
-                        self.players.send_command(
-                            thrower_id,
-                            PlayerCommand::Damage {
-                                amount: projectiles::ENDER_PEARL_DAMAGE,
-                                source: DamageSource::EnderPearl,
-                                attacker: None,
-                                knockback: Vec::new(),
-                            },
-                        );
+                    if let Some(thrower) = self.players.find_by_entity(thrower_id) {
+                        if thrower.dimension == dim {
+                            self.players.send_command(
+                                thrower_id,
+                                PlayerCommand::Teleport {
+                                    x: pos[0],
+                                    y: pos[1],
+                                    z: pos[2],
+                                    yaw: None,
+                                    pitch: None,
+                                },
+                            );
+                            self.players.send_command(
+                                thrower_id,
+                                PlayerCommand::Damage {
+                                    amount: projectiles::ENDER_PEARL_DAMAGE,
+                                    source: DamageSource::EnderPearl,
+                                    attacker: None,
+                                    knockback: Vec::new(),
+                                },
+                            );
+                        }
                     }
                 }
                 ProjectileEffect::SpawnChicken { pos } => {
-                    self.spawn_mob(MobKind::Chicken, pos, false);
+                    self.spawn_mob_in(dim, MobKind::Chicken, pos, false);
                 }
             }
         }
         let mob_griefing = level.rules.mob_griefing();
-        for (creeper_id, pos) in explosions {
-            mobs::explode_creeper(
+        for (dim, creeper_id, pos) in explosions {
+            mobs::explode_in_dimension(
+                dim,
                 pos,
-                creeper_id,
+                mobs::CREEPER_EXPLOSION_RADIUS,
                 &self.world,
                 &self.players,
                 difficulty,
                 mob_griefing,
+                DamageSource::Explosion,
+                Some(crate::combat::Attacker {
+                    id: creeper_id,
+                    name: "Creeper".to_owned(),
+                    pos,
+                }),
             );
         }
+        // Natural overworld mob spawning only runs for players in the Overworld.
         let spawns = mobs::plan_natural_spawns(
             now,
-            &players,
+            &overworld_players,
             &self.world,
             difficulty,
             day_time,
@@ -1775,7 +2077,7 @@ impl EntityManager {
             &mut rand::thread_rng(),
         );
         for (kind, pos) in spawns {
-            self.spawn_mob(kind, pos, false);
+            self.spawn_mob_in(Dimension::Overworld, kind, pos, false);
         }
     }
 
@@ -1786,6 +2088,9 @@ impl EntityManager {
                 let (Some(first), Some(second)) = (inner.entities.get(&a), inner.entities.get(&b)) else {
                     continue;
                 };
+                if first.dimension != second.dimension {
+                    continue;
+                }
                 let (EntityKind::Item { stack: sa, .. }, EntityKind::Item { stack: sb, .. }) =
                     (&first.kind, &second.kind)
                 else {
@@ -1841,6 +2146,9 @@ impl EntityManager {
                 let (Some(first), Some(second)) = (inner.entities.get(&a), inner.entities.get(&b)) else {
                     continue;
                 };
+                if first.dimension != second.dimension {
+                    continue;
+                }
                 let (
                     EntityKind::ExperienceOrb { value: va, .. },
                     EntityKind::ExperienceOrb { value: vb, .. },
@@ -2630,6 +2938,92 @@ mod tests {
         let pickup_pkts: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert!(pickup_pkts.iter().any(|p| p.id == SERVER_TAKE_ITEM_ENTITY_ID));
         assert!(pickup_pkts.iter().any(|p| p.id == play::SERVER_ENTITY_DESTROY_ID));
+    }
+
+    #[test]
+    fn entities_and_natural_spawns_are_isolated_per_dimension() {
+        let dir = std::env::temp_dir().join(format!("rustmc-ent-dim-{}", rand::random::<u64>()));
+        let world = Arc::new(
+            World::open(WorldConfig {
+                path: dir.clone(),
+                ..WorldConfig::default()
+            })
+            .unwrap(),
+        );
+        let players = Arc::new(PlayerRegistry::new());
+        let game = GameState::in_memory(LevelState {
+            time_of_day: 14_000, // night
+            ..LevelState::default()
+        });
+        let entities = EntityManager::with_game(players.clone(), world, game);
+
+        let ow_pid = players.allocate_entity_id();
+        let mut ow_rx = players
+            .join_in(
+                JoinInfo {
+                    entity_id: ow_pid,
+                    uuid: Uuid::from_u128(901),
+                    username: "Overworlder".into(),
+                    properties: Vec::new(),
+                    game_mode: 0,
+                    x: 0.5,
+                    y: 65.0,
+                    z: 0.5,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                },
+                Dimension::Overworld,
+            )
+            .unwrap();
+        let n_pid = players.allocate_entity_id();
+        let mut n_rx = players
+            .join_in(
+                JoinInfo {
+                    entity_id: n_pid,
+                    uuid: Uuid::from_u128(902),
+                    username: "Netherer".into(),
+                    properties: Vec::new(),
+                    game_mode: 0,
+                    x: 0.5,
+                    y: 65.0,
+                    z: 0.5,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                },
+                Dimension::Nether,
+            )
+            .unwrap();
+        while ow_rx.try_recv().is_ok() {}
+        while n_rx.try_recv().is_ok() {}
+
+        let ow_item = entities
+            .spawn_item_in(Dimension::Overworld, ItemStack::new(28, 1), [0.5, 65.0, 0.5], [0.0; 3], 0)
+            .unwrap();
+        let n_item = entities
+            .spawn_item_in(Dimension::Nether, ItemStack::new(28, 1), [0.5, 65.0, 0.5], [0.0; 3], 0)
+            .unwrap();
+
+        entities.tick();
+        assert_eq!(entities.viewers_of(ow_item), vec![ow_pid]);
+        assert_eq!(entities.viewers_of(n_item), vec![n_pid]);
+
+        // Cross-dimension pickup is impossible.
+        let mut inv = Inventory::default();
+        assert!(entities.pickup_in(Dimension::Nether, n_pid, [0.5, 65.0, 0.5], &mut inv).len() == 1);
+        assert!(entities.get(n_item).is_none());
+        assert!(entities.get(ow_item).is_some(), "overworld item untouched by nether pickup");
+
+        // Remove Overworld player; leave only Nether player and run 200 ticks at night:
+        // NO overworld mobs should spawn in the Nether.
+        players.leave(ow_pid);
+        for _ in 0..200 {
+            entities.tick();
+        }
+        assert!(
+            entities.list().iter().all(|e| e.dimension != Dimension::Nether),
+            "overworld mobs must not spawn in the nether"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

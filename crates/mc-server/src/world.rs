@@ -12,9 +12,9 @@ use mc_protocol::{
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{config::WorldConfig, inventory::Inventory, terrain};
+use crate::{config::WorldConfig, inventory::Inventory, nether, terrain};
 
-const PLAYER_VERSION: u8 = 6;
+const PLAYER_VERSION: u8 = 7;
 const CHUNK_VERSION: u8 = 1;
 const COMMIT_MARKER: u32 = 0x524d_4331;
 const MAX_RECORD_SIZE: usize = 2 * 1024 * 1024;
@@ -24,7 +24,80 @@ type ChunkPos = (i32, i32);
 type BlockPos = (i32, i32, i32);
 type ChunkChanges = BTreeMap<BlockPos, u32>;
 type WorldChanges = HashMap<ChunkPos, ChunkChanges>;
-pub type BlockChangeHook = Arc<dyn Fn(i32, i32, i32, u32, u32) + Send + Sync>;
+pub type BlockChangeHook = Arc<dyn Fn(Dimension, i32, i32, i32, u32, u32) + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum Dimension {
+    #[default]
+    Overworld,
+    Nether,
+}
+
+impl Dimension {
+    pub const fn id(self) -> u8 {
+        match self {
+            Self::Overworld => 0,
+            Self::Nether => 1,
+        }
+    }
+
+    pub const fn from_id(id: u8) -> Option<Self> {
+        match id {
+            0 => Some(Self::Overworld),
+            1 => Some(Self::Nether),
+            _ => None,
+        }
+    }
+
+    /// Registry index in `minecraft:dimension_type`.
+    pub const fn type_id(self) -> i32 {
+        match self {
+            Self::Overworld => mc_protocol::registries::OVERWORLD_DIMENSION_TYPE_ID,
+            Self::Nether => mc_protocol::registries::NETHER_DIMENSION_TYPE_ID,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Overworld => "minecraft:overworld",
+            Self::Nether => "minecraft:the_nether",
+        }
+    }
+
+    pub const fn min_y(self) -> i32 {
+        match self {
+            Self::Overworld => terrain::MIN_Y,
+            Self::Nether => nether::MIN_Y,
+        }
+    }
+
+    /// Exclusive upper Y bound.
+    pub const fn max_y(self) -> i32 {
+        match self {
+            Self::Overworld => 320,
+            Self::Nether => nether::MAX_Y,
+        }
+    }
+
+    pub const fn sea_level(self) -> i32 {
+        match self {
+            Self::Overworld => terrain::SEA_LEVEL,
+            Self::Nether => nether::LAVA_SEA_Y + 1,
+        }
+    }
+
+    pub const fn is_nether(self) -> bool {
+        matches!(self, Self::Nether)
+    }
+
+    #[allow(dead_code)]
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Overworld => Self::Nether,
+            Self::Nether => Self::Overworld,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayerState {
@@ -48,6 +121,7 @@ pub struct PlayerState {
     /// True when respawn point was set by `/spawnpoint` (no bed required).
     pub respawn_forced: bool,
     pub respawn_angle: f32,
+    pub dimension: Dimension,
 }
 
 impl PlayerState {
@@ -72,6 +146,7 @@ impl PlayerState {
             respawn_pos: None,
             respawn_forced: false,
             respawn_angle: 0.0,
+            dimension: Dimension::Overworld,
         }
     }
 
@@ -109,6 +184,7 @@ impl PlayerState {
         }
         writer.put_bool(self.respawn_forced);
         writer.put_f32(self.respawn_angle);
+        writer.put_u8(self.dimension.id());
         writer.into_inner()
     }
 
@@ -138,6 +214,7 @@ impl PlayerState {
             respawn_pos: None,
             respawn_forced: false,
             respawn_angle: 0.0,
+            dimension: Dimension::Overworld,
         };
         if version >= 3 {
             state.exhaustion = reader.read_f32()?;
@@ -179,6 +256,11 @@ impl PlayerState {
         if version >= 6 {
             state.respawn_forced = reader.read_bool()?;
             state.respawn_angle = reader.read_f32()?;
+        }
+        if version >= 7 {
+            let dim_id = reader.read_u8()?;
+            state.dimension = Dimension::from_id(dim_id)
+                .ok_or(WorldError::InvalidData("invalid player dimension"))?;
         }
         reader.finish()?;
         state.validate()?;
@@ -232,6 +314,7 @@ pub struct World {
     root: PathBuf,
     spawn: RwLock<PlayerState>,
     changes: RwLock<WorldChanges>,
+    nether_changes: RwLock<WorldChanges>,
     storage_lock: Mutex<()>,
     on_block_change: RwLock<Option<BlockChangeHook>>,
 }
@@ -242,14 +325,33 @@ impl World {
         spawn.validate()?;
         fs::create_dir_all(config.path.join("players"))?;
         fs::create_dir_all(config.path.join("chunks"))?;
-        let changes = load_all_changes(&config.path)?;
+        let nether_root = config.path.join("DIM-1");
+        fs::create_dir_all(nether_root.join("chunks"))?;
+        let changes = load_all_changes(&config.path, Dimension::Overworld)?;
+        let nether_changes = load_all_changes(&nether_root, Dimension::Nether)?;
         Ok(Self {
             root: config.path,
             spawn: RwLock::new(spawn),
             changes: RwLock::new(changes),
+            nether_changes: RwLock::new(nether_changes),
             storage_lock: Mutex::new(()),
             on_block_change: RwLock::new(None),
         })
+    }
+
+    /// Root storage folder for a dimension (`<root>` for Overworld, `<root>/DIM-1` for Nether).
+    pub fn dim_root(&self, dim: Dimension) -> PathBuf {
+        match dim {
+            Dimension::Overworld => self.root.clone(),
+            Dimension::Nether => self.root.join("DIM-1"),
+        }
+    }
+
+    fn changes_for(&self, dim: Dimension) -> &RwLock<WorldChanges> {
+        match dim {
+            Dimension::Overworld => &self.changes,
+            Dimension::Nether => &self.nether_changes,
+        }
     }
 
     pub fn set_block_change_hook(&self, hook: BlockChangeHook) {
@@ -259,14 +361,27 @@ impl World {
             .unwrap_or_else(|error| error.into_inner()) = Some(hook);
     }
 
+    #[allow(dead_code)]
     pub fn notify_block_change(&self, x: i32, y: i32, z: i32, old_state: u32, new_state: u32) {
+        self.notify_block_change_in(Dimension::Overworld, x, y, z, old_state, new_state);
+    }
+
+    pub fn notify_block_change_in(
+        &self,
+        dim: Dimension,
+        x: i32,
+        y: i32,
+        z: i32,
+        old_state: u32,
+        new_state: u32,
+    ) {
         let hook = self
             .on_block_change
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         if let Some(hook) = hook {
-            hook(x, y, z, old_state, new_state);
+            hook(dim, x, y, z, old_state, new_state);
         }
     }
 
@@ -303,16 +418,38 @@ impl World {
         tokio::task::spawn_blocking(move || world.save_player_sync(uuid, &state)).await?
     }
 
+    #[allow(dead_code)]
     pub async fn chunk_packet(self: &Arc<Self>, x: i32, z: i32) -> Result<Vec<u8>, WorldError> {
-        let world = self.clone();
-        tokio::task::spawn_blocking(move || world.chunk_packet_sync(x, z)).await?
+        self.chunk_packet_in(Dimension::Overworld, x, z).await
     }
 
+    pub async fn chunk_packet_in(
+        self: &Arc<Self>,
+        dim: Dimension,
+        x: i32,
+        z: i32,
+    ) -> Result<Vec<u8>, WorldError> {
+        let world = self.clone();
+        tokio::task::spawn_blocking(move || world.chunk_packet_sync_in(dim, x, z)).await?
+    }
+
+    #[allow(dead_code)]
     pub async fn block_state(self: &Arc<Self>, x: i32, y: i32, z: i32) -> Result<u32, WorldError> {
-        let world = self.clone();
-        tokio::task::spawn_blocking(move || world.block_state_sync(x, y, z)).await?
+        self.block_state_in(Dimension::Overworld, x, y, z).await
     }
 
+    pub async fn block_state_in(
+        self: &Arc<Self>,
+        dim: Dimension,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> Result<u32, WorldError> {
+        let world = self.clone();
+        tokio::task::spawn_blocking(move || world.block_state_sync_in(dim, x, y, z)).await?
+    }
+
+    #[allow(dead_code)]
     pub async fn set_block(
         self: &Arc<Self>,
         x: i32,
@@ -320,36 +457,83 @@ impl World {
         z: i32,
         state: u32,
     ) -> Result<u32, WorldError> {
-        let world = self.clone();
-        tokio::task::spawn_blocking(move || world.set_block_sync(x, y, z, state)).await?
+        self.set_block_in(Dimension::Overworld, x, y, z, state).await
     }
 
+    pub async fn set_block_in(
+        self: &Arc<Self>,
+        dim: Dimension,
+        x: i32,
+        y: i32,
+        z: i32,
+        state: u32,
+    ) -> Result<u32, WorldError> {
+        let world = self.clone();
+        tokio::task::spawn_blocking(move || world.set_block_sync_in(dim, x, y, z, state)).await?
+    }
+
+    #[allow(dead_code)]
     pub async fn player_collides(
         self: &Arc<Self>,
         x: f64,
         y: f64,
         z: f64,
     ) -> Result<bool, WorldError> {
-        let world = self.clone();
-        tokio::task::spawn_blocking(move || world.player_collides_sync(x, y, z)).await?
+        self.player_collides_in(Dimension::Overworld, x, y, z).await
     }
 
+    pub async fn player_collides_in(
+        self: &Arc<Self>,
+        dim: Dimension,
+        x: f64,
+        y: f64,
+        z: f64,
+    ) -> Result<bool, WorldError> {
+        let world = self.clone();
+        tokio::task::spawn_blocking(move || world.player_collides_sync_in(dim, x, y, z)).await?
+    }
+
+    #[allow(dead_code)]
     pub async fn is_supported(
         self: &Arc<Self>,
         x: f64,
         y: f64,
         z: f64,
     ) -> Result<bool, WorldError> {
-        let world = self.clone();
-        tokio::task::spawn_blocking(move || world.is_supported_sync(x, y, z)).await?
+        self.is_supported_in(Dimension::Overworld, x, y, z).await
     }
 
+    pub async fn is_supported_in(
+        self: &Arc<Self>,
+        dim: Dimension,
+        x: f64,
+        y: f64,
+        z: f64,
+    ) -> Result<bool, WorldError> {
+        let world = self.clone();
+        tokio::task::spawn_blocking(move || world.is_supported_sync_in(dim, x, y, z)).await?
+    }
+
+    #[cfg(test)]
     fn player_collides_sync(&self, x: f64, y: f64, z: f64) -> Result<bool, WorldError> {
+        self.player_collides_sync_in(Dimension::Overworld, x, y, z)
+    }
+
+    fn player_collides_sync_in(
+        &self,
+        dim: Dimension,
+        x: f64,
+        y: f64,
+        z: f64,
+    ) -> Result<bool, WorldError> {
+        let (min_y, max_y) = (dim.min_y(), dim.max_y());
         for block_y in (y + 0.0001).floor() as i32..=(y + 1.7999).floor() as i32 {
             for block_z in (z - 0.2999).floor() as i32..=(z + 0.2999).floor() as i32 {
                 for block_x in (x - 0.2999).floor() as i32..=(x + 0.2999).floor() as i32 {
-                    if (-64..320).contains(&block_y)
-                        && crate::blocks::is_solid(self.block_state_sync(block_x, block_y, block_z)?)
+                    if (min_y..max_y).contains(&block_y)
+                        && crate::blocks::is_solid(
+                            self.block_state_sync_in(dim, block_x, block_y, block_z)?,
+                        )
                     {
                         return Ok(true);
                     }
@@ -359,13 +543,25 @@ impl World {
         Ok(false)
     }
 
+    #[cfg(test)]
     fn is_supported_sync(&self, x: f64, y: f64, z: f64) -> Result<bool, WorldError> {
+        self.is_supported_sync_in(Dimension::Overworld, x, y, z)
+    }
+
+    fn is_supported_sync_in(
+        &self,
+        dim: Dimension,
+        x: f64,
+        y: f64,
+        z: f64,
+    ) -> Result<bool, WorldError> {
         let block_y = (y - 0.001).floor() as i32;
-        if !(-64..320).contains(&block_y) {
+        if !(dim.min_y()..dim.max_y()).contains(&block_y) {
             return Ok(false);
         }
         for (offset_x, offset_z) in [(-0.29, -0.29), (-0.29, 0.29), (0.29, -0.29), (0.29, 0.29)] {
-            if crate::blocks::is_solid(self.block_state_sync(
+            if crate::blocks::is_solid(self.block_state_sync_in(
+                dim,
                 (x + offset_x).floor() as i32,
                 block_y,
                 (z + offset_z).floor() as i32,
@@ -376,64 +572,106 @@ impl World {
         Ok(false)
     }
 
+    #[cfg(test)]
     fn chunk_packet_sync(&self, chunk_x: i32, chunk_z: i32) -> Result<Vec<u8>, WorldError> {
-        let mut sections = terrain::generate_sections(chunk_x, chunk_z);
+        self.chunk_packet_sync_in(Dimension::Overworld, chunk_x, chunk_z)
+    }
+
+    pub(crate) fn chunk_packet_sync_in(
+        &self,
+        dim: Dimension,
+        chunk_x: i32,
+        chunk_z: i32,
+    ) -> Result<Vec<u8>, WorldError> {
+        let mut sections = match dim {
+            Dimension::Overworld => terrain::generate_sections(chunk_x, chunk_z),
+            Dimension::Nether => nether::generate_sections(chunk_x, chunk_z),
+        };
+        let min_y = dim.min_y();
         let changes = self
-            .changes
+            .changes_for(dim)
             .read()
             .unwrap_or_else(|error| error.into_inner());
         if let Some(chunk) = changes.get(&(chunk_x, chunk_z)) {
             for (&(x, y, z), &state) in chunk {
-                let section = (y + 64) as usize >> 4;
-                sections[section].set_block(x as usize, (y + 64) as usize & 15, z as usize, state);
+                let rel_y = (y - min_y) as usize;
+                let section = rel_y >> 4;
+                if section < sections.len() {
+                    sections[section].set_block(x as usize, rel_y & 15, z as usize, state);
+                }
             }
         }
-        Ok(terrain::encode_chunk(chunk_x, chunk_z, &sections))
+        Ok(match dim {
+            Dimension::Overworld => terrain::encode_chunk(chunk_x, chunk_z, &sections),
+            Dimension::Nether => nether::encode_chunk(chunk_x, chunk_z, &sections),
+        })
     }
 
     pub(crate) fn block_state_sync(&self, x: i32, y: i32, z: i32) -> Result<u32, WorldError> {
-        validate_block_position(x, y, z)?;
+        self.block_state_sync_in(Dimension::Overworld, x, y, z)
+    }
+
+    pub(crate) fn block_state_sync_in(
+        &self,
+        dim: Dimension,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> Result<u32, WorldError> {
+        validate_block_position_in(dim, x, y, z)?;
         let chunk = (x.div_euclid(16), z.div_euclid(16));
         let local = (x.rem_euclid(16), y, z.rem_euclid(16));
         let changes = self
-            .changes
+            .changes_for(dim)
             .read()
             .unwrap_or_else(|error| error.into_inner());
         Ok(changes
             .get(&chunk)
             .and_then(|blocks| blocks.get(&local))
             .copied()
-            .unwrap_or_else(|| terrain::block_at(x, y, z)))
+            .unwrap_or_else(|| generated_block_at(dim, x, y, z)))
     }
 
     pub(crate) fn set_block_sync(&self, x: i32, y: i32, z: i32, state: u32) -> Result<u32, WorldError> {
-        validate_block_position(x, y, z)?;
+        self.set_block_sync_in(Dimension::Overworld, x, y, z, state)
+    }
+
+    pub(crate) fn set_block_sync_in(
+        &self,
+        dim: Dimension,
+        x: i32,
+        y: i32,
+        z: i32,
+        state: u32,
+    ) -> Result<u32, WorldError> {
+        validate_block_position_in(dim, x, y, z)?;
         let previous = {
             let chunk_key = (x.div_euclid(16), z.div_euclid(16));
             let local = (x.rem_euclid(16), y, z.rem_euclid(16));
+            let base = generated_block_at(dim, x, y, z);
             let _storage = self
                 .storage_lock
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             let mut changes = self
-                .changes
+                .changes_for(dim)
                 .write()
                 .unwrap_or_else(|error| error.into_inner());
             let previous = changes
                 .get(&chunk_key)
                 .and_then(|blocks| blocks.get(&local))
                 .copied()
-                .unwrap_or_else(|| terrain::block_at(x, y, z));
+                .unwrap_or(base);
             if previous == state {
                 return Ok(previous);
             }
             let mut updated = changes.get(&chunk_key).cloned().unwrap_or_default();
-            if state == terrain::block_at(x, y, z) {
+            if state == base {
                 updated.remove(&local);
             } else {
                 updated.insert(local, state);
             }
-            append_record(&self.chunk_path(chunk_key), &encode_chunk_changes(&updated))?;
+            append_record(&self.chunk_path_in(dim, chunk_key), &encode_chunk_changes(&updated))?;
             if updated.is_empty() {
                 changes.remove(&chunk_key);
             } else {
@@ -441,12 +679,51 @@ impl World {
             }
             previous
         };
-        self.notify_block_change(x, y, z, previous, state);
+        self.notify_block_change_in(dim, x, y, z, previous, state);
         Ok(previous)
     }
 
-    fn chunk_path(&self, chunk: (i32, i32)) -> PathBuf {
-        self.root
+    /// Scans modified blocks in `dim` within horizontal Chebyshev `radius` of
+    /// `(center_x, center_z)` matching `predicate`. Fast even for 128-block portal searches.
+    pub(crate) fn find_modified_blocks_in_radius(
+        &self,
+        dim: Dimension,
+        center_x: i32,
+        center_z: i32,
+        radius: i32,
+        predicate: impl Fn(u32) -> bool,
+    ) -> Vec<(i32, i32, i32, u32)> {
+        let min_cx = (center_x - radius).div_euclid(16);
+        let max_cx = (center_x + radius).div_euclid(16);
+        let min_cz = (center_z - radius).div_euclid(16);
+        let max_cz = (center_z + radius).div_euclid(16);
+        let changes = self
+            .changes_for(dim)
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut found = Vec::new();
+        for (&(cx, cz), blocks) in changes.iter() {
+            if cx < min_cx || cx > max_cx || cz < min_cz || cz > max_cz {
+                continue;
+            }
+            let base_x = cx * 16;
+            let base_z = cz * 16;
+            for (&(lx, y, lz), &state) in blocks {
+                if !predicate(state) {
+                    continue;
+                }
+                let wx = base_x + lx;
+                let wz = base_z + lz;
+                if (wx - center_x).abs() <= radius && (wz - center_z).abs() <= radius {
+                    found.push((wx, y, wz, state));
+                }
+            }
+        }
+        found
+    }
+
+    fn chunk_path_in(&self, dim: Dimension, chunk: (i32, i32)) -> PathBuf {
+        self.dim_root(dim)
             .join("chunks")
             .join(format!("{}.{}.rmc", chunk.0, chunk.1))
     }
@@ -481,8 +758,15 @@ impl World {
     }
 }
 
-fn validate_block_position(x: i32, y: i32, z: i32) -> Result<(), WorldError> {
-    if x.abs() > 30_000_000 || z.abs() > 30_000_000 || !(-64..320).contains(&y) {
+fn generated_block_at(dim: Dimension, x: i32, y: i32, z: i32) -> u32 {
+    match dim {
+        Dimension::Overworld => terrain::block_at(x, y, z),
+        Dimension::Nether => nether::block_at(x, y, z),
+    }
+}
+
+fn validate_block_position_in(dim: Dimension, x: i32, y: i32, z: i32) -> Result<(), WorldError> {
+    if x.abs() > 30_000_000 || z.abs() > 30_000_000 || !(dim.min_y()..dim.max_y()).contains(&y) {
         return Err(WorldError::InvalidData(
             "block position is outside world bounds",
         ));
@@ -490,7 +774,7 @@ fn validate_block_position(x: i32, y: i32, z: i32) -> Result<(), WorldError> {
     Ok(())
 }
 
-fn load_all_changes(root: &Path) -> Result<WorldChanges, WorldError> {
+fn load_all_changes(root: &Path, dim: Dimension) -> Result<WorldChanges, WorldError> {
     let mut all_changes = HashMap::new();
     for entry in fs::read_dir(root.join("chunks"))? {
         let entry = entry?;
@@ -515,7 +799,7 @@ fn load_all_changes(root: &Path) -> Result<WorldChanges, WorldError> {
         let Some((record, _)) = read_last_record(&path)? else {
             continue;
         };
-        let blocks = decode_chunk_changes(&record)?;
+        let blocks = decode_chunk_changes(&record, dim)?;
         if !blocks.is_empty() {
             all_changes.insert(chunk, blocks);
         }
@@ -536,7 +820,7 @@ fn encode_chunk_changes(changes: &ChunkChanges) -> Vec<u8> {
     writer.into_inner()
 }
 
-fn decode_chunk_changes(bytes: &[u8]) -> Result<ChunkChanges, WorldError> {
+fn decode_chunk_changes(bytes: &[u8], dim: Dimension) -> Result<ChunkChanges, WorldError> {
     let mut reader = PacketReader::new(bytes);
     if reader.read_u8()? != CHUNK_VERSION {
         return Err(WorldError::InvalidData("unsupported chunk record version"));
@@ -555,7 +839,8 @@ fn decode_chunk_changes(bytes: &[u8]) -> Result<ChunkChanges, WorldError> {
             return Err(WorldError::InvalidData("negative block state"));
         }
         let state = state as u32;
-        if !(0..16).contains(&x) || !(0..16).contains(&z) || !(-64..320).contains(&y) {
+        if !(0..16).contains(&x) || !(0..16).contains(&z) || !(dim.min_y()..dim.max_y()).contains(&y)
+        {
             return Err(WorldError::InvalidData("invalid local block position"));
         }
         if changes.insert((x, y, z), state).is_some() {
@@ -821,5 +1106,80 @@ mod tests {
         assert!(!valid_position(f64::NAN, 65.0, 0.0));
         assert!(!valid_position(0.0, f64::INFINITY, 0.0));
         assert!(valid_position(0.5, 65.0, 0.5));
+    }
+
+    #[test]
+    fn nether_dimension_storage_and_player_dimension_persist() {
+        let world = test_world();
+        let root = world.root().to_path_buf();
+        let uuid = Uuid::from_bytes([11; 16]);
+
+        // Save player in Nether and verify round-trip.
+        let mut state = world.load_player_sync(uuid).unwrap();
+        state.dimension = Dimension::Nether;
+        state.y = 64.0;
+        world.save_player_sync(uuid, &state).unwrap();
+        assert_eq!(world.load_player_sync(uuid).unwrap().dimension, Dimension::Nether);
+
+        // Nether block edits live in DIM-1 and do not affect Overworld at same coords.
+        world
+            .set_block_sync_in(Dimension::Nether, 3, 64, 3, crate::blocks::OBSIDIAN)
+            .unwrap();
+        assert_eq!(
+            world.block_state_sync_in(Dimension::Nether, 3, 64, 3).unwrap(),
+            crate::blocks::OBSIDIAN
+        );
+        assert_eq!(
+            world.block_state_sync_in(Dimension::Overworld, 3, 64, 3).unwrap(),
+            terrain::GRASS
+        );
+        assert!(root.join("DIM-1").join("chunks").join("0.0.rmc").exists());
+
+        // Reopen world and verify Nether edits persisted.
+        drop(world);
+        let reopened = World::open(WorldConfig {
+            path: root.clone(),
+            ..WorldConfig::default()
+        })
+        .unwrap();
+        assert_eq!(
+            reopened.block_state_sync_in(Dimension::Nether, 3, 64, 3).unwrap(),
+            crate::blocks::OBSIDIAN
+        );
+        assert_eq!(
+            reopened.load_player_sync(uuid).unwrap().dimension,
+            Dimension::Nether
+        );
+
+        // Version 6 record (no dimension byte) loads as Overworld.
+        let mut v6 = PacketWriter::new();
+        v6.put_u8(6);
+        v6.put_f64(1.5);
+        v6.put_f64(70.0);
+        v6.put_f64(-3.5);
+        v6.put_f32(0.0);
+        v6.put_f32(0.0);
+        v6.put_f32(20.0);
+        v6.put_varint(20);
+        v6.put_f32(5.0);
+        v6.put_u8(0);
+        v6.put_bool(true);
+        v6.put_f32(0.0);
+        v6.put_varint(0);
+        for _ in 0..crate::inventory::SLOT_COUNT {
+            v6.put_varint(0);
+            v6.put_varint(0);
+        }
+        v6.put_u8(0);
+        v6.put_varint(0);
+        v6.put_f32(0.0);
+        v6.put_varint(0);
+        v6.put_bool(false);
+        v6.put_bool(false);
+        v6.put_f32(0.0);
+        let decoded_v6 = PlayerState::decode(&v6.into_inner()).unwrap();
+        assert_eq!(decoded_v6.dimension, Dimension::Overworld);
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

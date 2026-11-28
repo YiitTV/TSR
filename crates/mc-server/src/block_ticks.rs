@@ -22,7 +22,7 @@ use crate::{
     entities::EntityManager,
     inventory::ItemStack,
     players::PlayerRegistry,
-    world::World,
+    world::{Dimension, World},
 };
 
 pub type BlockPos = (i32, i32, i32);
@@ -31,6 +31,8 @@ pub type BlockPos = (i32, i32, i32);
 pub const WATER_TICK_DELAY: u64 = 5;
 /// Ticks between lava spread/drain steps in the overworld (vanilla = 30 ticks).
 pub const LAVA_TICK_DELAY: u64 = 30;
+/// Ticks between lava spread/drain steps in the nether (vanilla = 10 ticks).
+pub const NETHER_LAVA_TICK_DELAY: u64 = 10;
 /// Ticks before an unsupported gravity block turns into a falling entity (vanilla = 2 ticks).
 pub const FALLING_BLOCK_DELAY: u64 = 2;
 /// Fast reaction delay when lava is directly adjacent to water.
@@ -64,26 +66,41 @@ pub enum FluidKind {
 }
 
 impl FluidKind {
-    /// Flow amount lost per horizontal step (water = 1 -> 7 blocks, overworld lava = 2 -> 3 blocks).
+    /// Flow amount lost per horizontal step (water = 1 -> 7 blocks, overworld lava = 2 -> 3 blocks, nether lava = 1 -> 7 blocks).
     pub const fn drop_off(self) -> u8 {
-        match self {
-            FluidKind::Water => 1,
-            FluidKind::Lava => 2,
+        self.drop_off_in(Dimension::Overworld)
+    }
+
+    pub const fn drop_off_in(self, dim: Dimension) -> u8 {
+        match (self, dim) {
+            (FluidKind::Water, _) => 1,
+            (FluidKind::Lava, Dimension::Nether) => 1,
+            (FluidKind::Lava, Dimension::Overworld) => 2,
         }
     }
 
     pub const fn tick_delay(self) -> u64 {
-        match self {
-            FluidKind::Water => WATER_TICK_DELAY,
-            FluidKind::Lava => LAVA_TICK_DELAY,
+        self.tick_delay_in(Dimension::Overworld)
+    }
+
+    pub const fn tick_delay_in(self, dim: Dimension) -> u64 {
+        match (self, dim) {
+            (FluidKind::Water, _) => WATER_TICK_DELAY,
+            (FluidKind::Lava, Dimension::Nether) => NETHER_LAVA_TICK_DELAY,
+            (FluidKind::Lava, Dimension::Overworld) => LAVA_TICK_DELAY,
         }
     }
 
     /// Distance searched for a nearest drop when spreading horizontally.
     pub const fn slope_find_distance(self) -> usize {
-        match self {
-            FluidKind::Water => 4,
-            FluidKind::Lava => 2,
+        self.slope_find_distance_in(Dimension::Overworld)
+    }
+
+    pub const fn slope_find_distance_in(self, dim: Dimension) -> usize {
+        match (self, dim) {
+            (FluidKind::Water, _) => 4,
+            (FluidKind::Lava, Dimension::Nether) => 4,
+            (FluidKind::Lava, Dimension::Overworld) => 2,
         }
     }
 
@@ -284,8 +301,8 @@ fn wash_drop(state: u32) -> Option<ItemStack> {
 struct QueueState {
     tick: u64,
     next_order: u64,
-    heap: BinaryHeap<Reverse<(u64, u64, BlockPos)>>,
-    pending: HashSet<(BlockPos, u64)>,
+    heap: BinaryHeap<Reverse<(u64, u64, u8, BlockPos)>>,
+    pending: HashSet<(u8, BlockPos, u64)>,
 }
 
 pub struct BlockTickManager {
@@ -309,9 +326,9 @@ impl BlockTickManager {
             queue: Mutex::new(QueueState::default()),
         });
         let weak: Weak<Self> = Arc::downgrade(&manager);
-        world.set_block_change_hook(Arc::new(move |x, y, z, old_state, new_state| {
+        world.set_block_change_hook(Arc::new(move |dim, x, y, z, old_state, new_state| {
             if let Some(mgr) = weak.upgrade() {
-                mgr.on_block_change(x, y, z, old_state, new_state);
+                mgr.on_block_change_in(dim, x, y, z, old_state, new_state);
             }
         }));
         manager
@@ -327,53 +344,72 @@ impl BlockTickManager {
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).pending.len()
     }
 
-    /// Schedules a block tick at `(x, y, z)` to execute after `delay_ticks`.
+    /// Schedules a block tick at `(x, y, z)` in the Overworld.
     pub fn schedule(&self, x: i32, y: i32, z: i32, delay_ticks: u64) {
-        if !(-64..320).contains(&y) {
+        self.schedule_in(Dimension::Overworld, x, y, z, delay_ticks);
+    }
+
+    /// Schedules a block tick at `(x, y, z)` in `dim` to execute after `delay_ticks`.
+    pub fn schedule_in(&self, dim: Dimension, x: i32, y: i32, z: i32, delay_ticks: u64) {
+        if !(dim.min_y()..dim.max_y()).contains(&y) {
             return;
         }
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let due = q.tick.saturating_add(delay_ticks.max(1));
         let pos = (x, y, z);
-        if q.pending.insert((pos, due)) {
+        let dim_id = dim.id();
+        if q.pending.insert((dim_id, pos, due)) {
             let order = q.next_order;
             q.next_order = q.next_order.wrapping_add(1);
-            q.heap.push(Reverse((due, order, pos)));
+            q.heap.push(Reverse((due, order, dim_id, pos)));
         }
     }
 
-    /// Neighbor-update notification triggered whenever any block changes in the world.
-    pub fn on_block_change(&self, x: i32, y: i32, z: i32, _old_state: u32, _new_state: u32) {
-        self.inspect_and_schedule(x, y, z);
+    /// Neighbor-update notification triggered whenever any block changes in the Overworld.
+    pub fn on_block_change(&self, x: i32, y: i32, z: i32, old_state: u32, new_state: u32) {
+        self.on_block_change_in(Dimension::Overworld, x, y, z, old_state, new_state);
+    }
+
+    /// Neighbor-update notification triggered whenever any block changes in `dim`.
+    pub fn on_block_change_in(
+        &self,
+        dim: Dimension,
+        x: i32,
+        y: i32,
+        z: i32,
+        _old_state: u32,
+        _new_state: u32,
+    ) {
+        self.inspect_and_schedule(dim, x, y, z);
         for (dx, dy, dz) in SIX_NEIGHBORS {
-            self.inspect_and_schedule(x + dx, y + dy, z + dz);
+            self.inspect_and_schedule(dim, x + dx, y + dy, z + dz);
         }
     }
 
-    fn inspect_and_schedule(&self, x: i32, y: i32, z: i32) {
-        if !(-64..320).contains(&y) {
+    fn inspect_and_schedule(&self, dim: Dimension, x: i32, y: i32, z: i32) {
+        if !(dim.min_y()..dim.max_y()).contains(&y) {
             return;
         }
-        let Ok(state) = self.world.block_state_sync(x, y, z) else {
+        let Ok(state) = self.world.block_state_sync_in(dim, x, y, z) else {
             return;
         };
         if let Some((kind, _)) = fluid_of(state) {
-            if kind == FluidKind::Lava && self.touches_water_for_hardening(x, y, z) {
-                self.schedule(x, y, z, LAVA_WATER_REACTION_DELAY);
+            if kind == FluidKind::Lava && self.touches_water_for_hardening(dim, x, y, z) {
+                self.schedule_in(dim, x, y, z, LAVA_WATER_REACTION_DELAY);
             } else {
-                self.schedule(x, y, z, kind.tick_delay());
+                self.schedule_in(dim, x, y, z, kind.tick_delay_in(dim));
             }
-        } else if is_gravity_block(state) && y > -64 {
-            if let Ok(below) = self.world.block_state_sync(x, y - 1, z) {
+        } else if is_gravity_block(state) && y > dim.min_y() {
+            if let Ok(below) = self.world.block_state_sync_in(dim, x, y - 1, z) {
                 if is_free_for_falling(below) {
-                    self.schedule(x, y, z, FALLING_BLOCK_DELAY);
+                    self.schedule_in(dim, x, y, z, FALLING_BLOCK_DELAY);
                 }
             }
         }
     }
 
     /// Advances the block-tick scheduler by one 50 ms tick, processing all due
-    /// ticks and broadcasting any resulting block changes (batched per section).
+    /// ticks and broadcasting any resulting block changes (batched per section & dimension).
     pub fn tick(&self) {
         let mut due_positions = Vec::new();
         {
@@ -381,15 +417,16 @@ impl BlockTickManager {
             q.tick += 1;
             let now = q.tick;
             while due_positions.len() < MAX_TICKS_PER_STEP {
-                let Some(&Reverse((due, _, _))) = q.heap.peek() else {
+                let Some(&Reverse((due, _, _, _))) = q.heap.peek() else {
                     break;
                 };
                 if due > now {
                     break;
                 }
-                let Reverse((due, _, pos)) = q.heap.pop().expect("peeked element");
-                q.pending.remove(&(pos, due));
-                due_positions.push(pos);
+                let Reverse((due, _, dim_id, pos)) = q.heap.pop().expect("peeked element");
+                q.pending.remove(&(dim_id, pos, due));
+                let dim = Dimension::from_id(dim_id).unwrap_or(Dimension::Overworld);
+                due_positions.push((dim, pos));
             }
         }
 
@@ -397,12 +434,22 @@ impl BlockTickManager {
             return;
         }
 
-        let mut changed_blocks: Vec<(i32, i32, i32, u32)> = Vec::new();
-        for (x, y, z) in due_positions {
-            self.process_position(x, y, z, &mut changed_blocks);
+        let mut changed_overworld: Vec<(i32, i32, i32, u32)> = Vec::new();
+        let mut changed_nether: Vec<(i32, i32, i32, u32)> = Vec::new();
+        for (dim, (x, y, z)) in due_positions {
+            let buf = match dim {
+                Dimension::Overworld => &mut changed_overworld,
+                Dimension::Nether => &mut changed_nether,
+            };
+            self.process_position(dim, x, y, z, buf);
         }
-        if !changed_blocks.is_empty() {
-            self.players.broadcast_block_changes(&changed_blocks, None);
+        if !changed_overworld.is_empty() {
+            self.players
+                .broadcast_block_changes_in(Dimension::Overworld, &changed_overworld, None);
+        }
+        if !changed_nether.is_empty() {
+            self.players
+                .broadcast_block_changes_in(Dimension::Nether, &changed_nether, None);
         }
     }
 
@@ -422,13 +469,14 @@ impl BlockTickManager {
 
     fn set_and_record(
         &self,
+        dim: Dimension,
         x: i32,
         y: i32,
         z: i32,
         new_state: u32,
         changed: &mut Vec<(i32, i32, i32, u32)>,
     ) {
-        if let Ok(prev) = self.world.set_block_sync(x, y, z, new_state) {
+        if let Ok(prev) = self.world.set_block_sync_in(dim, x, y, z, new_state) {
             if prev != new_state {
                 changed.push((x, y, z, new_state));
             }
@@ -437,18 +485,19 @@ impl BlockTickManager {
 
     fn process_position(
         &self,
+        dim: Dimension,
         x: i32,
         y: i32,
         z: i32,
         changed: &mut Vec<(i32, i32, i32, u32)>,
     ) {
-        let Ok(state) = self.world.block_state_sync(x, y, z) else {
+        let Ok(state) = self.world.block_state_sync_in(dim, x, y, z) else {
             return;
         };
         if let Some((kind, level)) = fluid_of(state) {
-            self.tick_fluid(x, y, z, kind, level, changed);
+            self.tick_fluid(dim, x, y, z, kind, level, changed);
         } else if is_gravity_block(state) {
-            self.tick_gravity_block(x, y, z, state, changed);
+            self.tick_gravity_block(dim, x, y, z, state, changed);
         }
     }
 
@@ -458,32 +507,33 @@ impl BlockTickManager {
 
     fn tick_gravity_block(
         &self,
+        dim: Dimension,
         x: i32,
         y: i32,
         z: i32,
         state: u32,
         changed: &mut Vec<(i32, i32, i32, u32)>,
     ) {
-        if y <= -64 {
+        if y <= dim.min_y() {
             return;
         }
-        let Ok(below) = self.world.block_state_sync(x, y - 1, z) else {
+        let Ok(below) = self.world.block_state_sync_in(dim, x, y - 1, z) else {
             return;
         };
         if !is_free_for_falling(below) {
             return;
         }
-        self.set_and_record(x, y, z, blocks::AIR, changed);
-        self.entities.spawn_falling_block(x, y, z, state);
+        self.set_and_record(dim, x, y, z, blocks::AIR, changed);
+        self.entities.spawn_falling_block_in(dim, x, y, z, state);
     }
 
     // -----------------------------------------------------------------------
     // Fluid simulation (water & lava)
     // -----------------------------------------------------------------------
 
-    fn touches_water_for_hardening(&self, x: i32, y: i32, z: i32) -> bool {
+    fn touches_water_for_hardening(&self, dim: Dimension, x: i32, y: i32, z: i32) -> bool {
         for (dx, dy, dz) in LAVA_WATER_CONTACT_DIRS {
-            if let Ok(neighbor) = self.world.block_state_sync(x + dx, y + dy, z + dz) {
+            if let Ok(neighbor) = self.world.block_state_sync_in(dim, x + dx, y + dy, z + dz) {
                 if matches!(fluid_of(neighbor), Some((FluidKind::Water, _))) {
                     return true;
                 }
@@ -492,8 +542,10 @@ impl BlockTickManager {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn tick_fluid(
         &self,
+        dim: Dimension,
         x: i32,
         y: i32,
         z: i32,
@@ -502,13 +554,13 @@ impl BlockTickManager {
         changed: &mut Vec<(i32, i32, i32, u32)>,
     ) {
         // 1. Lava touching water on UP/N/S/E/W -> obsidian (source) or cobblestone (flowing).
-        if kind == FluidKind::Lava && self.touches_water_for_hardening(x, y, z) {
+        if kind == FluidKind::Lava && self.touches_water_for_hardening(dim, x, y, z) {
             let hardened = if level == 0 {
                 blocks::OBSIDIAN
             } else {
                 blocks::COBBLESTONE
             };
-            self.set_and_record(x, y, z, hardened, changed);
+            self.set_and_record(dim, x, y, z, hardened, changed);
             return;
         }
 
@@ -516,16 +568,16 @@ impl BlockTickManager {
         let current_state = fluid_state(kind, level);
         let mut active_level = level;
         if level != 0 {
-            let recomputed = self.recompute_flowing_state(x, y, z, kind);
+            let recomputed = self.recompute_flowing_state(dim, x, y, z, kind);
             if recomputed == blocks::AIR {
-                self.set_and_record(x, y, z, blocks::AIR, changed);
+                self.set_and_record(dim, x, y, z, blocks::AIR, changed);
                 return;
             }
             if recomputed != current_state {
                 let new_level = fluid_of(recomputed).map_or(level, |(_, l)| l);
                 let draining = fluid_amount(new_level) < fluid_amount(level)
                     || (level >= 8 && new_level < 8 && new_level != 0);
-                self.set_and_record(x, y, z, recomputed, changed);
+                self.set_and_record(dim, x, y, z, recomputed, changed);
                 if draining {
                     // Draining block updated; its neighbors were scheduled by set_block_sync.
                     return;
@@ -535,15 +587,15 @@ impl BlockTickManager {
         }
 
         // 3. Spread downward first, then horizontally.
-        self.spread_fluid(x, y, z, kind, active_level, changed);
+        self.spread_fluid(dim, x, y, z, kind, active_level, changed);
     }
 
     /// Computes the target block state for a non-source fluid at `(x, y, z)`.
-    fn recompute_flowing_state(&self, x: i32, y: i32, z: i32, kind: FluidKind) -> u32 {
+    fn recompute_flowing_state(&self, dim: Dimension, x: i32, y: i32, z: i32, kind: FluidKind) -> u32 {
         let mut max_neighbor_amount: u8 = 0;
         let mut adjacent_sources: u8 = 0;
         for (dx, _, dz) in HORIZONTAL_DIRS {
-            if let Ok(ns) = self.world.block_state_sync(x + dx, y, z + dz) {
+            if let Ok(ns) = self.world.block_state_sync_in(dim, x + dx, y, z + dz) {
                 if let Some((nkind, nlevel)) = fluid_of(ns) {
                     if nkind == kind {
                         if nlevel == 0 {
@@ -557,8 +609,8 @@ impl BlockTickManager {
 
         // Infinite water source: 2+ adjacent water sources with solid or water source below.
         if kind.can_convert_to_source() && adjacent_sources >= 2 {
-            let supported = if y > -64 {
-                self.world.block_state_sync(x, y - 1, z).is_ok_and(|below| {
+            let supported = if y > dim.min_y() {
+                self.world.block_state_sync_in(dim, x, y - 1, z).is_ok_and(|below| {
                     blocks::is_solid(below) || below == blocks::WATER
                 })
             } else {
@@ -570,15 +622,15 @@ impl BlockTickManager {
         }
 
         // Fed from directly above -> falling fluid (level 8).
-        if y + 1 < 320 {
-            if let Ok(above) = self.world.block_state_sync(x, y + 1, z) {
+        if y + 1 < dim.max_y() {
+            if let Ok(above) = self.world.block_state_sync_in(dim, x, y + 1, z) {
                 if matches!(fluid_of(above), Some((akind, _)) if akind == kind) {
                     return fluid_state(kind, 8);
                 }
             }
         }
 
-        let new_amount = max_neighbor_amount.saturating_sub(kind.drop_off());
+        let new_amount = max_neighbor_amount.saturating_sub(kind.drop_off_in(dim));
         if new_amount == 0 {
             blocks::AIR
         } else {
@@ -586,8 +638,10 @@ impl BlockTickManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spread_fluid(
         &self,
+        dim: Dimension,
         x: i32,
         y: i32,
         z: i32,
@@ -596,12 +650,12 @@ impl BlockTickManager {
         changed: &mut Vec<(i32, i32, i32, u32)>,
     ) {
         // Downward flow check.
-        if y > -64 {
-            if let Ok(below) = self.world.block_state_sync(x, y - 1, z) {
+        if y > dim.min_y() {
+            if let Ok(below) = self.world.block_state_sync_in(dim, x, y - 1, z) {
                 // Lava flowing down onto water -> stone.
                 if kind == FluidKind::Lava && matches!(fluid_of(below), Some((FluidKind::Water, _)))
                 {
-                    self.set_and_record(x, y - 1, z, blocks::STONE, changed);
+                    self.set_and_record(dim, x, y - 1, z, blocks::STONE, changed);
                     return;
                 }
                 // Water flowing down onto lava -> obsidian (source) or cobblestone (flowing).
@@ -612,7 +666,7 @@ impl BlockTickManager {
                         } else {
                             blocks::COBBLESTONE
                         };
-                        self.set_and_record(x, y - 1, z, hardened, changed);
+                        self.set_and_record(dim, x, y - 1, z, hardened, changed);
                         return;
                     }
                 }
@@ -620,11 +674,11 @@ impl BlockTickManager {
                     let already_falling_or_source =
                         matches!(fluid_of(below), Some((k, l)) if k == kind && (l == 0 || l >= 8));
                     if !already_falling_or_source {
-                        self.flow_into(x, y - 1, z, below, kind, 8, changed);
+                        self.flow_into(dim, x, y - 1, z, below, kind, 8, changed);
                     }
                     // Vanilla: a column falling through air does not spread sideways in midair
                     // unless it is a source surrounded by >= 3 sources (e.g. ocean edge).
-                    if level != 0 || self.horizontal_source_count(x, y, z, kind) < 3 {
+                    if level != 0 || self.horizontal_source_count(dim, x, y, z, kind) < 3 {
                         return;
                     }
                 } else {
@@ -641,25 +695,25 @@ impl BlockTickManager {
 
         // Horizontal spread.
         let amount = fluid_amount(level);
-        let next_amount = amount.saturating_sub(kind.drop_off());
+        let next_amount = amount.saturating_sub(kind.drop_off_in(dim));
         if next_amount == 0 {
             return;
         }
         let next_level = 8 - next_amount;
 
-        // Vanilla nearest-drop search within slope_find_distance (4 for water, 2 for lava).
-        let max_dist = kind.slope_find_distance();
+        // Vanilla nearest-drop search within slope_find_distance (4 for water / nether lava, 2 for overworld lava).
+        let max_dist = kind.slope_find_distance_in(dim);
         let mut distances = [usize::MAX; 4];
         let mut min_dist = usize::MAX;
         for (idx, &(dx, _, dz)) in HORIZONTAL_DIRS.iter().enumerate() {
             let (nx, nz) = (x + dx, z + dz);
-            let Ok(ns) = self.world.block_state_sync(nx, y, nz) else {
+            let Ok(ns) = self.world.block_state_sync_in(dim, nx, y, nz) else {
                 continue;
             };
             if !self.can_pass_horizontally(ns, kind) {
                 continue;
             }
-            let d = self.distance_to_drop((nx, y, nz), (x, y, z), kind, max_dist);
+            let d = self.distance_to_drop(dim, (nx, y, nz), (x, y, z), kind, max_dist);
             distances[idx] = d;
             min_dist = min_dist.min(d);
         }
@@ -669,7 +723,7 @@ impl BlockTickManager {
                 continue;
             }
             let (nx, nz) = (x + dx, z + dz);
-            let Ok(ns) = self.world.block_state_sync(nx, y, nz) else {
+            let Ok(ns) = self.world.block_state_sync_in(dim, nx, y, nz) else {
                 continue;
             };
             // Water spreading horizontally against lava hardens the lava.
@@ -680,20 +734,20 @@ impl BlockTickManager {
                     } else {
                         blocks::COBBLESTONE
                     };
-                    self.set_and_record(nx, y, nz, hardened, changed);
+                    self.set_and_record(dim, nx, y, nz, hardened, changed);
                     continue;
                 }
             }
             if self.can_spread_horizontally_to(ns, kind, next_level) {
-                self.flow_into(nx, y, nz, ns, kind, next_level, changed);
+                self.flow_into(dim, nx, y, nz, ns, kind, next_level, changed);
             }
         }
     }
 
-    fn horizontal_source_count(&self, x: i32, y: i32, z: i32, kind: FluidKind) -> u8 {
+    fn horizontal_source_count(&self, dim: Dimension, x: i32, y: i32, z: i32, kind: FluidKind) -> u8 {
         let mut count = 0;
         for (dx, _, dz) in HORIZONTAL_DIRS {
-            if let Ok(ns) = self.world.block_state_sync(x + dx, y, z + dz) {
+            if let Ok(ns) = self.world.block_state_sync_in(dim, x + dx, y, z + dz) {
                 if matches!(fluid_of(ns), Some((k, 0)) if k == kind) {
                     count += 1;
                 }
@@ -730,11 +784,11 @@ impl BlockTickManager {
         }
     }
 
-    fn is_drop_hole(&self, pos: BlockPos, kind: FluidKind) -> bool {
-        if pos.1 <= -64 {
+    fn is_drop_hole(&self, dim: Dimension, pos: BlockPos, kind: FluidKind) -> bool {
+        if pos.1 <= dim.min_y() {
             return false;
         }
-        let Ok(below) = self.world.block_state_sync(pos.0, pos.1 - 1, pos.2) else {
+        let Ok(below) = self.world.block_state_sync_in(dim, pos.0, pos.1 - 1, pos.2) else {
             return false;
         };
         is_air(below)
@@ -747,12 +801,13 @@ impl BlockTickManager {
     /// Returns `1000` when no drop exists within `max_dist`.
     fn distance_to_drop(
         &self,
+        dim: Dimension,
         start: BlockPos,
         origin: BlockPos,
         kind: FluidKind,
         max_dist: usize,
     ) -> usize {
-        if self.is_drop_hole(start, kind) {
+        if self.is_drop_hole(dim, start, kind) {
             return 0;
         }
         let mut visited: HashSet<BlockPos> = HashSet::new();
@@ -771,13 +826,13 @@ impl BlockTickManager {
                 if !visited.insert(next) {
                     continue;
                 }
-                let Ok(state) = self.world.block_state_sync(next.0, next.1, next.2) else {
+                let Ok(state) = self.world.block_state_sync_in(dim, next.0, next.1, next.2) else {
                     continue;
                 };
                 if !self.can_pass_horizontally(state, kind) {
                     continue;
                 }
-                if self.is_drop_hole(next, kind) {
+                if self.is_drop_hole(dim, next, kind) {
                     return next_dist;
                 }
                 if next_dist < max_dist {
@@ -793,6 +848,7 @@ impl BlockTickManager {
     #[allow(clippy::too_many_arguments)]
     fn flow_into(
         &self,
+        dim: Dimension,
         x: i32,
         y: i32,
         z: i32,
@@ -803,10 +859,10 @@ impl BlockTickManager {
     ) {
         if is_washable_non_solid(target) {
             if let Some(stack) = wash_drop(target) {
-                self.entities.drop_block_item(x, y, z, stack);
+                self.entities.drop_block_item_in(dim, x, y, z, stack);
             }
         }
-        self.set_and_record(x, y, z, fluid_state(kind, level), changed);
+        self.set_and_record(dim, x, y, z, fluid_state(kind, level), changed);
     }
 }
 
@@ -1269,6 +1325,85 @@ mod tests {
             packets.iter().any(|p| p.id == play::SERVER_MULTI_BLOCK_CHANGE_ID),
             "expected batched multi_block_change packet, got ids: {:?}",
             packets.iter().map(|p| p.id).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn nether_lava_flows_faster_and_farther_and_broadcasts_only_to_nether() {
+        let h = Harness::new();
+        // Flat netherrack floor at y=150 (above nether ceiling air) in Nether.
+        for x in -8..=8 {
+            for z in -8..=8 {
+                h.world
+                    .set_block_sync_in(Dimension::Nether, x, 150, z, blocks::NETHERRACK)
+                    .unwrap();
+                h.world
+                    .set_block_sync_in(Dimension::Nether, x, 151, z, blocks::AIR)
+                    .unwrap();
+            }
+        }
+        let ow_id = h.players.allocate_entity_id();
+        let mut ow_rx = h
+            .players
+            .join_in(
+                JoinInfo {
+                    entity_id: ow_id,
+                    uuid: Uuid::from_u128(101),
+                    username: "Ow".into(),
+                    properties: Vec::new(),
+                    game_mode: 0,
+                    x: 0.5,
+                    y: 152.0,
+                    z: 0.5,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                },
+                Dimension::Overworld,
+            )
+            .unwrap();
+        let n_id = h.players.allocate_entity_id();
+        let mut n_rx = h
+            .players
+            .join_in(
+                JoinInfo {
+                    entity_id: n_id,
+                    uuid: Uuid::from_u128(102),
+                    username: "Ne".into(),
+                    properties: Vec::new(),
+                    game_mode: 0,
+                    x: 0.5,
+                    y: 152.0,
+                    z: 0.5,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                },
+                Dimension::Nether,
+            )
+            .unwrap();
+        while ow_rx.try_recv().is_ok() {}
+        while n_rx.try_recv().is_ok() {}
+
+        h.world
+            .set_block_sync_in(Dimension::Nether, 0, 151, 0, blocks::LAVA)
+            .unwrap();
+        // After 10 ticks (faster than overworld's 30 ticks), lava has already spread 1 block!
+        h.step(NETHER_LAVA_TICK_DELAY as usize);
+        assert_eq!(
+            h.world.block_state_sync_in(Dimension::Nether, 1, 151, 0).unwrap(),
+            fluid_state(FluidKind::Lava, 1)
+        );
+        assert!(ow_rx.try_recv().is_err(), "overworld player must not receive nether lava updates");
+        assert!(n_rx.try_recv().is_ok(), "nether player receives nether lava updates");
+
+        // After 70 more ticks, lava reaches 7 blocks (drop_off = 1 in Nether).
+        h.step(70);
+        assert_eq!(
+            h.world.block_state_sync_in(Dimension::Nether, 7, 151, 0).unwrap(),
+            fluid_state(FluidKind::Lava, 7)
+        );
+        assert_eq!(
+            h.world.block_state_sync_in(Dimension::Nether, 8, 151, 0).unwrap(),
+            blocks::AIR
         );
     }
 }

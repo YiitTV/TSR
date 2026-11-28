@@ -5,18 +5,22 @@ use mc_protocol::play;
 
 use crate::{
     blocks,
+    combat::DamageSource,
     entities::{EntityKind, EntityManager},
     game_state::{GameState, LevelState, TICKS_PER_DAY, WeatherKind},
+    mobs,
     placement,
     players::{Packet, PlayerCommand, PlayerRegistry, PlayerSnapshot},
     text::Text,
-    world::World,
+    world::{Dimension, World},
 };
 
 /// Ticks a player sleeps before night skips (vanilla = 100 ticks / 5 s).
 pub const SLEEP_SKIP_TICKS: u16 = 100;
 /// Radius in blocks around the bed head checked for hostile mobs.
 pub const MONSTER_CHECK_RADIUS: f64 = 8.0;
+/// Explosion radius when a player tries to use a bed in the Nether (vanilla = 5.0).
+pub const BED_EXPLOSION_RADIUS: f32 = 5.0;
 
 pub const MSG_NOT_SAFE: &str = "block.minecraft.bed.not_safe";
 pub const MSG_NO_SLEEP: &str = "block.minecraft.bed.no_sleep";
@@ -33,6 +37,10 @@ pub struct BedParts {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SleepAttempt {
     NotABed,
+    Exploded {
+        head: (i32, i32, i32),
+        foot: (i32, i32, i32),
+    },
     Blocked {
         reason_key: &'static str,
         head: (i32, i32, i32),
@@ -49,9 +57,14 @@ pub fn is_bed_state(state: u32) -> bool {
     blocks::by_state(state).is_some_and(|b| b.name.ends_with("_bed"))
 }
 
-/// Resolves the head and foot block positions for a bed block at `(x, y, z)`.
+/// Resolves the head and foot block positions for a bed block at `(x, y, z)` in the Overworld.
 pub fn bed_parts(world: &World, x: i32, y: i32, z: i32) -> Option<BedParts> {
-    let state = world.block_state_sync(x, y, z).ok()?;
+    bed_parts_in(world, Dimension::Overworld, x, y, z)
+}
+
+/// Resolves the head and foot block positions for a bed block at `(x, y, z)` in `dim`.
+pub fn bed_parts_in(world: &World, dim: Dimension, x: i32, y: i32, z: i32) -> Option<BedParts> {
+    let state = world.block_state_sync_in(dim, x, y, z).ok()?;
     let block = blocks::by_state(state)?;
     if !block.name.ends_with("_bed") {
         return None;
@@ -152,8 +165,8 @@ pub fn set_bed_occupied(
     }
 }
 
-/// Handles a player right-clicking `(x, y, z)` to check if it is a bed,
-/// update their respawn point, and validate sleep conditions.
+/// Handles a player right-clicking `(x, y, z)` in the Overworld.
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn try_use_bed(
     world: &World,
     players: &PlayerRegistry,
@@ -164,15 +177,74 @@ pub fn try_use_bed(
     y: i32,
     z: i32,
 ) -> SleepAttempt {
-    let Some(parts) = bed_parts(world, x, y, z) else {
+    try_use_bed_in(
+        world,
+        Dimension::Overworld,
+        players,
+        entities,
+        game,
+        current_respawn,
+        x,
+        y,
+        z,
+    )
+}
+
+/// Handles a player right-clicking `(x, y, z)` in `dim`.
+/// In the Nether, using a bed removes it and causes a radius-5 explosion!
+#[allow(clippy::too_many_arguments)]
+pub fn try_use_bed_in(
+    world: &World,
+    dim: Dimension,
+    players: &PlayerRegistry,
+    entities: &EntityManager,
+    game: &GameState,
+    current_respawn: Option<(i32, i32, i32)>,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> SleepAttempt {
+    let Some(parts) = bed_parts_in(world, dim, x, y, z) else {
         return SleepAttempt::NotABed;
     };
     let head = parts.head;
+    if dim.is_nether() {
+        let mut removed = Vec::new();
+        for pos in [parts.head, parts.foot] {
+            if world.set_block_sync_in(dim, pos.0, pos.1, pos.2, blocks::AIR).is_ok() {
+                removed.push((pos.0, pos.1, pos.2, blocks::AIR));
+            }
+        }
+        if !removed.is_empty() {
+            players.broadcast_block_changes_in(dim, &removed, None);
+        }
+        let center = [
+            f64::from(head.0) + 0.5,
+            f64::from(head.1) + 0.5,
+            f64::from(head.2) + 0.5,
+        ];
+        mobs::explode_in_dimension(
+            dim,
+            center,
+            BED_EXPLOSION_RADIUS,
+            world,
+            players,
+            game.difficulty(),
+            true,
+            DamageSource::BadRespawnPoint,
+            None,
+        );
+        return SleepAttempt::Exploded {
+            head: parts.head,
+            foot: parts.foot,
+        };
+    }
+
     let respawn_updated = current_respawn != Some(head);
     let level = game.snapshot();
 
     let occupied_by_other = players
-        .list()
+        .list_in(dim)
         .iter()
         .any(|p| p.sleeping == Some(head));
     if occupied_by_other {
@@ -202,14 +274,14 @@ pub fn try_use_bed(
     }
 }
 
-/// If enough online non-spectator players are sleeping during night/thunder,
-/// skips time to next morning, clears weather, and wakes all sleeping players.
+/// If enough online non-spectator players in the Overworld are sleeping during
+/// night/thunder, skips time to next morning, clears weather, and wakes all sleeping players.
 pub fn try_skip_night(players: &PlayerRegistry, game: &GameState) -> bool {
     let level = game.snapshot();
     if !can_sleep_now(&level) {
         return false;
     }
-    let list = players.list();
+    let list = players.list_in(Dimension::Overworld);
     if !enough_players_sleeping(&list, level.rules.players_sleeping_percentage()) {
         return false;
     }
@@ -432,6 +504,100 @@ mod tests {
         assert!((pos[1] - 65.0).abs() <= 1.0);
         world.set_block_sync(head.0, head.1, head.2, blocks::AIR).unwrap();
         assert!(find_respawn_position(&world, head).is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn using_a_bed_in_the_nether_explodes_and_damages_nether_players_only() {
+        let (world, dir) = test_world();
+        let reg = Arc::new(PlayerRegistry::new());
+        let game = GameState::in_memory(LevelState::default());
+        let entities = EntityManager::with_game(reg.clone(), world.clone(), game.clone());
+
+        // Place a bed on netherrack in the Nether.
+        world
+            .set_block_sync_in(Dimension::Nether, 0, 150, 0, blocks::NETHERRACK)
+            .unwrap();
+        world
+            .set_block_sync_in(Dimension::Nether, 0, 150, -1, blocks::NETHERRACK)
+            .unwrap();
+        let bed = blocks::by_name("red_bed").unwrap();
+        let foot = bed.state_with(&[("facing", "north"), ("part", "foot"), ("occupied", "false")]);
+        let head = bed.state_with(&[("facing", "north"), ("part", "head"), ("occupied", "false")]);
+        world.set_block_sync_in(Dimension::Nether, 0, 151, 0, foot).unwrap();
+        world.set_block_sync_in(Dimension::Nether, 0, 151, -1, head).unwrap();
+
+        let n_id = reg.allocate_entity_id();
+        let (mut n_pkt, mut n_cmd) = reg
+            .join_with_commands_in(
+                JoinInfo {
+                    entity_id: n_id,
+                    uuid: Uuid::from_u128(501),
+                    username: "NetherPlayer".into(),
+                    properties: Vec::new(),
+                    game_mode: 0,
+                    x: 1.5,
+                    y: 151.0,
+                    z: 0.5,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                },
+                Dimension::Nether,
+                None,
+            )
+            .unwrap();
+        let ow_id = reg.allocate_entity_id();
+        let (mut ow_pkt, mut ow_cmd) = reg
+            .join_with_commands_in(
+                JoinInfo {
+                    entity_id: ow_id,
+                    uuid: Uuid::from_u128(502),
+                    username: "OverworldPlayer".into(),
+                    properties: Vec::new(),
+                    game_mode: 0,
+                    x: 1.5,
+                    y: 151.0,
+                    z: 0.5,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                },
+                Dimension::Overworld,
+                None,
+            )
+            .unwrap();
+        while n_pkt.try_recv().is_ok() {}
+        while ow_pkt.try_recv().is_ok() {}
+
+        let result = try_use_bed_in(&world, Dimension::Nether, &reg, &entities, &game, None, 0, 151, 0);
+        assert_eq!(
+            result,
+            SleepAttempt::Exploded {
+                head: (0, 151, -1),
+                foot: (0, 151, 0),
+            }
+        );
+        // Bed and nearby netherrack destroyed.
+        assert_eq!(world.block_state_sync_in(Dimension::Nether, 0, 151, 0).unwrap(), blocks::AIR);
+        assert_eq!(world.block_state_sync_in(Dimension::Nether, 0, 150, 0).unwrap(), blocks::AIR);
+
+        // Nether player receives explosion packet & damage; Overworld player gets neither.
+        let mut saw_explosion = false;
+        while let Ok(p) = n_pkt.try_recv() {
+            if p.id == play::SERVER_EXPLOSION_ID {
+                saw_explosion = true;
+            }
+        }
+        assert!(saw_explosion);
+        assert!(matches!(
+            n_cmd.try_recv().unwrap(),
+            PlayerCommand::Damage {
+                source: DamageSource::BadRespawnPoint,
+                ..
+            }
+        ));
+        assert!(ow_pkt.try_recv().is_err());
+        assert!(ow_cmd.try_recv().is_err());
 
         let _ = std::fs::remove_dir_all(dir);
     }
