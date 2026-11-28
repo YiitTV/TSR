@@ -508,6 +508,7 @@ async fn handle_play(
     let mut sent_pose = (false, false);
     let mut sleeping_bed: Option<(i32, i32, i32)> = None;
     let mut sleep_ticks: u16 = 0;
+    let mut active_effects = crate::effects::ActiveEffects::default();
     let mut spam_limiter = chat::SpamLimiter::default();
     let (mut outbound, mut control_rx) = players.join_with_commands(
         JoinInfo {
@@ -527,6 +528,7 @@ async fn handle_play(
     let mut shutdown_rx = shutdown.subscribe();
     let cmd_ctx = commands::CommandContext {
         config: config.clone(),
+        world: world.clone(),
         players: players.clone(),
         entities: entities.clone(),
         game: game.clone(),
@@ -713,6 +715,7 @@ async fn handle_play(
                                     } else {
                                         crate::combat::reduce_damage(extra, armor, toughness)
                                     };
+                                    let dealt = active_effects.reduce_damage(dealt);
                                     state.health = (state.health - dealt).max(0.0);
                                     survival::add_exhaustion(&mut state, crate::combat::HURT_EXHAUSTION);
                                     players.broadcast(
@@ -823,6 +826,128 @@ async fn handle_play(
                             if leveled {
                                 crate::sounds::play_level_up(&players, [state.x, state.y, state.z]);
                             }
+                        }
+                        PlayerCommand::Effect(effect_cmd) => {
+                            match effect_cmd {
+                                crate::effects::EffectCommand::Clear(opt) => {
+                                    let pkts = match opt {
+                                        Some(eff) => active_effects.remove(entity_id, eff).1,
+                                        None => active_effects.clear(entity_id).1,
+                                    };
+                                    for pkt in pkts {
+                                        transport.write_frame(pkt.id, &pkt.payload).await?;
+                                    }
+                                }
+                                crate::effects::EffectCommand::Give {
+                                    effect: crate::effects::EffectType::InstantHealth,
+                                    amplifier,
+                                    ..
+                                } => {
+                                    if state.health > 0.0 {
+                                        let heal = crate::effects::instant_health_amount(amplifier);
+                                        state.health = (state.health + heal).min(20.0);
+                                        transport
+                                            .write_frame(
+                                                play::SERVER_UPDATE_HEALTH_ID,
+                                                &play::encode_health(state.health, state.food, state.saturation),
+                                            )
+                                            .await?;
+                                    }
+                                }
+                                crate::effects::EffectCommand::Give {
+                                    effect: crate::effects::EffectType::InstantDamage,
+                                    amplifier,
+                                    ..
+                                } => {
+                                    if state.health > 0.0 && matches!(state.game_mode, 0 | 2) {
+                                        let raw_dmg = crate::effects::instant_damage_amount(amplifier);
+                                        let dealt = active_effects.reduce_damage(raw_dmg);
+                                        state.health = (state.health - dealt).max(0.0);
+                                        players.broadcast(
+                                            players::Packet::new(
+                                                crate::combat::SERVER_DAMAGE_EVENT_ID,
+                                                crate::combat::encode_damage_event(
+                                                    entity_id,
+                                                    crate::combat::DamageSource::Generic,
+                                                    None,
+                                                ),
+                                            ),
+                                            None,
+                                        );
+                                        transport
+                                            .write_frame(
+                                                play::SERVER_UPDATE_HEALTH_ID,
+                                                &play::encode_health(state.health, state.food, state.saturation),
+                                            )
+                                            .await?;
+                                        if state.health <= 0.0 {
+                                            if let Some(head) = sleeping_bed.take() {
+                                                sleep_ticks = 0;
+                                                crate::beds::set_bed_occupied(&world, &players, head, false);
+                                                players.set_sleeping(entity_id, None);
+                                            }
+                                            let sound = crate::sounds::player_death_packet_and_broadcast(
+                                                &players,
+                                                [state.x, state.y, state.z],
+                                                entity_id,
+                                            );
+                                            transport.write_frame(sound.id, &sound.payload).await?;
+                                            handle_death_xp(
+                                                transport,
+                                                &entities,
+                                                &mut state,
+                                                game.snapshot().rules.keep_inventory(),
+                                            )
+                                            .await?;
+                                            let death_nbt = chat::death_component(
+                                                &profile.username,
+                                                "death.attack.magic",
+                                            )
+                                            .to_nbt();
+                                            transport
+                                                .write_frame(
+                                                    play::SERVER_DEATH_COMBAT_EVENT_ID,
+                                                    &play::encode_death_nbt(login.entity_id, &death_nbt),
+                                                )
+                                                .await?;
+                                            if game.snapshot().rules.show_death_messages() {
+                                                let chat_payload = play::encode_system_chat_nbt(&death_nbt, false);
+                                                transport
+                                                    .write_frame(play::SERVER_SYSTEM_CHAT_ID, &chat_payload)
+                                                    .await?;
+                                                players.broadcast(
+                                                    players::Packet::new(play::SERVER_SYSTEM_CHAT_ID, chat_payload),
+                                                    Some(entity_id),
+                                                );
+                                            }
+                                            active_dig = None;
+                                        } else {
+                                            crate::sounds::play_player_hurt(&players, [state.x, state.y, state.z]);
+                                        }
+                                    }
+                                }
+                                crate::effects::EffectCommand::Give {
+                                    effect,
+                                    duration_ticks,
+                                    amplifier,
+                                    hide_particles,
+                                } => {
+                                    let active = crate::effects::ActiveEffect::new(
+                                        effect,
+                                        duration_ticks,
+                                        amplifier,
+                                        hide_particles,
+                                    );
+                                    for pkt in active_effects.apply(entity_id, active) {
+                                        transport.write_frame(pkt.id, &pkt.payload).await?;
+                                    }
+                                }
+                            }
+                        }
+                        PlayerCommand::SetSpawnPoint { pos, angle } => {
+                            state.respawn_pos = Some(pos);
+                            state.respawn_forced = true;
+                            state.respawn_angle = angle;
                         }
                         PlayerCommand::WakeUp => {
                             if let Some(head) = sleeping_bed.take() {
@@ -958,6 +1083,19 @@ async fn handle_play(
                                 crate::beds::try_skip_night(&players, &game);
                             }
                         }
+                    }
+                    let alive_now = state.health > 0.0;
+                    let eff_tick = active_effects.tick(entity_id, &mut state.health, alive_now);
+                    for pkt in eff_tick.packets {
+                        transport.write_frame(pkt.id, &pkt.payload).await?;
+                    }
+                    if eff_tick.health_changed {
+                        transport
+                            .write_frame(
+                                play::SERVER_UPDATE_HEALTH_ID,
+                                &play::encode_health(state.health, state.food, state.saturation),
+                            )
+                            .await?;
                     }
                     let health_before_tick = state.health;
                     let update = survival::tick(&mut state, survival::SurvivalRules::from(&game.snapshot()));
@@ -1158,6 +1296,9 @@ async fn handle_play(
                                 next_teleport,
                                 game.snapshot().rules.keep_inventory(),
                             ).await?;
+                            for pkt in active_effects.clear(entity_id).1 {
+                                transport.write_frame(pkt.id, &pkt.payload).await?;
+                            }
                             players.teleport(entity_id, state.x, state.y, state.z, state.yaw, state.pitch);
                             pending_teleport = Some(next_teleport);
                             next_teleport = next_teleport.wrapping_add(1).max(1);
@@ -1229,7 +1370,16 @@ async fn handle_play(
                             } else {
                                 0
                             };
-                            handle_block_dig(transport, &world, &entities, &mut state, &mut active_dig, dig).await?;
+                            handle_block_dig(
+                                transport,
+                                &world,
+                                &entities,
+                                &mut state,
+                                &mut active_dig,
+                                dig,
+                                active_effects.dig_speed_multiplier(),
+                            )
+                            .await?;
                             let broke_block = removed_state != terrain::AIR
                                 && world
                                     .block_state(dig.x, dig.y, dig.z)
@@ -1337,6 +1487,8 @@ async fn handle_play(
                                         .await?;
                                     if respawn_updated {
                                         state.respawn_pos = Some(head);
+                                        state.respawn_forced = false;
+                                        state.respawn_angle = 0.0;
                                         let pkt = crate::beds::chat_translate(crate::beds::MSG_SET_SPAWN);
                                         transport.write_frame(pkt.id, &pkt.payload).await?;
                                     }
@@ -1359,6 +1511,8 @@ async fn handle_play(
                                         .await?;
                                     if respawn_updated {
                                         state.respawn_pos = Some(head);
+                                        state.respawn_forced = false;
+                                        state.respawn_angle = 0.0;
                                         let pkt = crate::beds::chat_translate(crate::beds::MSG_SET_SPAWN);
                                         transport.write_frame(pkt.id, &pkt.payload).await?;
                                     }
@@ -1432,7 +1586,15 @@ async fn handle_play(
                             (state.z.floor() as i32).div_euclid(16),
                         );
                         let health_before_move = state.health;
-                        let mut update = apply_movement(&world, &mut state, movement, &mut fall_distance, sprinting).await?;
+                        let mut update = apply_movement(
+                            &world,
+                            &mut state,
+                            movement,
+                            &mut fall_distance,
+                            sprinting,
+                            &active_effects,
+                        )
+                        .await?;
                         if !game.snapshot().rules.fall_damage() && (update.health_changed || update.died) {
                             state.health = health_before_move;
                             update.health_changed = false;
@@ -1586,6 +1748,7 @@ async fn handle_play(
                                     sprinting: &mut sprinting,
                                     fall_distance,
                                     last_attack_tick: &mut last_attack_tick,
+                                    damage_bonus: active_effects.melee_damage_bonus(),
                                 },
                                 use_entity.target,
                                 crate::combat::now_tick(),
@@ -1693,7 +1856,15 @@ async fn handle_respawn(
     state.game_mode = previous.game_mode;
     let mut missing_bed = false;
     if let Some(head) = previous.respawn_pos {
-        if let Some(pos) = crate::beds::find_respawn_position(world, head) {
+        if previous.respawn_forced {
+            state.x = f64::from(head.0) + 0.5;
+            state.y = f64::from(head.1);
+            state.z = f64::from(head.2) + 0.5;
+            state.yaw = previous.respawn_angle;
+            state.respawn_pos = Some(head);
+            state.respawn_forced = true;
+            state.respawn_angle = previous.respawn_angle;
+        } else if let Some(pos) = crate::beds::find_respawn_position(world, head) {
             state.x = pos[0];
             state.y = pos[1];
             state.z = pos[2];
@@ -1805,6 +1976,7 @@ async fn handle_block_dig(
     player: &mut PlayerState,
     active: &mut Option<ActiveDig>,
     dig: play::BlockDig,
+    dig_speed_multiplier: f32,
 ) -> Result<(), ConnectionError> {
     let distance_squared = (f64::from(dig.x) + 0.5 - player.x).powi(2)
         + (f64::from(dig.y) + 0.5 - player.y).powi(2)
@@ -1824,7 +1996,9 @@ async fn handle_block_dig(
                 .map_or(Some(std::time::Duration::ZERO), |block| {
                     crate::blocks::dig_duration(block, held)
                 });
-            let minimum_duration = dig_time.map_or(std::time::Duration::MAX, |time| time.mul_f32(0.8));
+            let speed_scale = dig_speed_multiplier.max(1.0);
+            let minimum_duration = dig_time
+                .map_or(std::time::Duration::MAX, |time| time.mul_f32(0.8 / speed_scale));
             let creative = player.game_mode == 1 && dig_time.is_some();
             if creative && state != terrain::AIR {
                 world.set_block(dig.x, dig.y, dig.z, terrain::AIR).await?;
@@ -2076,6 +2250,7 @@ async fn apply_movement(
     movement: play::PlayerMovement,
     fall_distance: &mut f64,
     sprinting: bool,
+    effects: &crate::effects::ActiveEffects,
 ) -> Result<MovementUpdate, ConnectionError> {
     let x = movement.x.unwrap_or(state.x);
     let y = movement.y.unwrap_or(state.y);
@@ -2104,9 +2279,12 @@ async fn apply_movement(
         *fall_distance += state.y - y;
     }
     if on_ground {
-        if state.game_mode == 0 && *fall_distance > 3.0 && state.health > 0.0 {
+        let effective_fall = (*fall_distance - effects.fall_distance_reduction()).max(0.0);
+        if state.game_mode == 0 && effective_fall > 3.0 && state.health > 0.0 {
             let previous_health = state.health;
-            state.health = (state.health - fall_damage(*fall_distance)).max(0.0);
+            let raw_damage = fall_damage(effective_fall);
+            let reduced = effects.reduce_damage(raw_damage);
+            state.health = (state.health - reduced).max(0.0);
             health_changed = state.health != previous_health;
             died = state.health == 0.0;
         }
@@ -2310,7 +2488,14 @@ mod tests {
             on_ground: true,
             ..play::PlayerMovement::default()
         };
-        let update = apply_movement(&world, &mut state, collision, &mut distance, false)
+        let update = apply_movement(
+            &world,
+            &mut state,
+            collision,
+            &mut distance,
+            false,
+            &crate::effects::ActiveEffects::default(),
+        )
             .await
             .unwrap();
         assert!(update.corrected);
@@ -2325,7 +2510,14 @@ mod tests {
             on_ground: true,
             ..play::PlayerMovement::default()
         };
-        let update = apply_movement(&world, &mut state, landing, &mut distance, false)
+        let update = apply_movement(
+            &world,
+            &mut state,
+            landing,
+            &mut distance,
+            false,
+            &crate::effects::ActiveEffects::default(),
+        )
             .await
             .unwrap();
         assert!(!update.corrected);

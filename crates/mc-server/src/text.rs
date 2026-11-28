@@ -69,6 +69,9 @@ pub struct Text {
     color: Option<String>,
     bold: Option<bool>,
     italic: Option<bool>,
+    underlined: Option<bool>,
+    strikethrough: Option<bool>,
+    obfuscated: Option<bool>,
     extra: Vec<Text>,
 }
 
@@ -79,6 +82,9 @@ impl Text {
             color: None,
             bold: None,
             italic: None,
+            underlined: None,
+            strikethrough: None,
+            obfuscated: None,
             extra: Vec::new(),
         }
     }
@@ -92,6 +98,9 @@ impl Text {
             color: None,
             bold: None,
             italic: None,
+            underlined: None,
+            strikethrough: None,
+            obfuscated: None,
             extra: Vec::new(),
         }
     }
@@ -116,6 +125,21 @@ impl Text {
         self
     }
 
+    pub fn underlined(mut self, underlined: bool) -> Self {
+        self.underlined = Some(underlined);
+        self
+    }
+
+    pub fn strikethrough(mut self, strikethrough: bool) -> Self {
+        self.strikethrough = Some(strikethrough);
+        self
+    }
+
+    pub fn obfuscated(mut self, obfuscated: bool) -> Self {
+        self.obfuscated = Some(obfuscated);
+        self
+    }
+
     pub fn extra(mut self, child: Text) -> Self {
         self.extra.push(child);
         self
@@ -124,6 +148,97 @@ impl Text {
     pub fn with_extra(mut self, children: impl IntoIterator<Item = Text>) -> Self {
         self.extra.extend(children);
         self
+    }
+
+    /// Parses a Minecraft JSON text component (`"hi"`, `{"text":"hi","color":"gold"}`,
+    /// `[{"text":"a"},{"text":"b"}]`, etc.) into a [`Text`] ready for `to_nbt()`.
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(raw.trim()).map_err(|e| format!("Invalid JSON text: {e}"))?;
+        Self::from_json_value(&value, 0)
+    }
+
+    fn from_json_value(value: &serde_json::Value, depth: usize) -> Result<Self, String> {
+        if depth > 32 {
+            return Err("Text component nesting is too deep".into());
+        }
+        match value {
+            serde_json::Value::String(s) => Ok(Self::plain(s)),
+            serde_json::Value::Bool(b) => Ok(Self::plain(b.to_string())),
+            serde_json::Value::Number(n) => Ok(Self::plain(n.to_string())),
+            serde_json::Value::Array(items) => {
+                if items.is_empty() {
+                    return Err("Empty text component array".into());
+                }
+                let mut first = Self::from_json_value(&items[0], depth + 1)?;
+                for item in &items[1..] {
+                    first.extra.push(Self::from_json_value(item, depth + 1)?);
+                }
+                Ok(first)
+            }
+            serde_json::Value::Object(map) => {
+                let mut component = if let Some(text_val) = map.get("text") {
+                    let s = match text_val {
+                        serde_json::Value::String(s) => s.clone(),
+                        serde_json::Value::Bool(b) => b.to_string(),
+                        serde_json::Value::Number(n) => n.to_string(),
+                        _ => return Err("'text' field must be a string or primitive".into()),
+                    };
+                    Self::plain(s)
+                } else if let Some(key_val) = map.get("translate") {
+                    let key = key_val
+                        .as_str()
+                        .ok_or_else(|| "'translate' field must be a string".to_owned())?;
+                    let mut with = Vec::new();
+                    if let Some(with_val) = map.get("with") {
+                        let arr = with_val
+                            .as_array()
+                            .ok_or_else(|| "'with' field must be an array".to_owned())?;
+                        for item in arr {
+                            with.push(Self::from_json_value(item, depth + 1)?);
+                        }
+                    }
+                    Self::translate(key, with)
+                } else if map.contains_key("extra") {
+                    Self::plain("")
+                } else {
+                    return Err("Text component object must contain 'text' or 'translate'".into());
+                };
+
+                if let Some(c) = map.get("color") {
+                    let cs = c
+                        .as_str()
+                        .ok_or_else(|| "'color' field must be a string".to_owned())?;
+                    component.color = Some(cs.to_owned());
+                }
+                for (field, target) in [
+                    ("bold", &mut component.bold),
+                    ("italic", &mut component.italic),
+                    ("underlined", &mut component.underlined),
+                    ("strikethrough", &mut component.strikethrough),
+                    ("obfuscated", &mut component.obfuscated),
+                ] {
+                    if let Some(val) = map.get(field) {
+                        let b = val
+                            .as_bool()
+                            .ok_or_else(|| format!("'{field}' field must be a boolean"))?;
+                        *target = Some(b);
+                    }
+                }
+                if let Some(extra_val) = map.get("extra") {
+                    let arr = extra_val
+                        .as_array()
+                        .ok_or_else(|| "'extra' field must be an array".to_owned())?;
+                    for item in arr {
+                        component
+                            .extra
+                            .push(Self::from_json_value(item, depth + 1)?);
+                    }
+                }
+                Ok(component)
+            }
+            serde_json::Value::Null => Err("Text component cannot be null".into()),
+        }
     }
 
     /// Encodes this component as network NBT (anonymous `TAG_Compound`).
@@ -152,6 +267,15 @@ impl Text {
         }
         if let Some(italic) = self.italic {
             write_named_bool(out, "italic", italic);
+        }
+        if let Some(underlined) = self.underlined {
+            write_named_bool(out, "underlined", underlined);
+        }
+        if let Some(strikethrough) = self.strikethrough {
+            write_named_bool(out, "strikethrough", strikethrough);
+        }
+        if let Some(obfuscated) = self.obfuscated {
+            write_named_bool(out, "obfuscated", obfuscated);
         }
         if !self.extra.is_empty() {
             write_named_component_list(out, "extra", &self.extra);
@@ -317,5 +441,35 @@ mod tests {
             modified_utf8("😀"),
             vec![0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80]
         );
+    }
+
+    #[test]
+    fn parses_json_text_components_to_nbt() {
+        assert_eq!(Text::from_json("\"hello\"").unwrap(), Text::plain("hello"));
+        let rich = Text::from_json(
+            r##"{"text":"Hi ","color":"#ffaa00","bold":true,"underlined":true,"extra":[{"text":"there","italic":true}]}"##,
+        )
+        .unwrap();
+        assert_eq!(
+            rich,
+            Text::plain("Hi ")
+                .color_str("#ffaa00")
+                .bold(true)
+                .underlined(true)
+                .extra(Text::plain("there").italic(true))
+        );
+        let nbt = rich.to_nbt();
+        assert_eq!(nbt[0], TAG_COMPOUND);
+        assert!(nbt.windows(b"underlined".len()).any(|w| w == b"underlined"));
+
+        let arr = Text::from_json(r#"["a",{"translate":"k","with":["b"]}]"#).unwrap();
+        assert_eq!(
+            arr,
+            Text::plain("a").extra(Text::translate("k", vec![Text::plain("b")]))
+        );
+
+        assert!(Text::from_json("not json").is_err());
+        assert!(Text::from_json("[]").is_err());
+        assert!(Text::from_json("{}").is_err());
     }
 }

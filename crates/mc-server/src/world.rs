@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{config::WorldConfig, inventory::Inventory, terrain};
 
-const PLAYER_VERSION: u8 = 5;
+const PLAYER_VERSION: u8 = 6;
 const CHUNK_VERSION: u8 = 1;
 const COMMIT_MARKER: u32 = 0x524d_4331;
 const MAX_RECORD_SIZE: usize = 2 * 1024 * 1024;
@@ -45,6 +45,9 @@ pub struct PlayerState {
     pub xp_progress: f32,
     pub xp_total: i32,
     pub respawn_pos: Option<(i32, i32, i32)>,
+    /// True when respawn point was set by `/spawnpoint` (no bed required).
+    pub respawn_forced: bool,
+    pub respawn_angle: f32,
 }
 
 impl PlayerState {
@@ -67,6 +70,8 @@ impl PlayerState {
             xp_progress: 0.0,
             xp_total: 0,
             respawn_pos: None,
+            respawn_forced: false,
+            respawn_angle: 0.0,
         }
     }
 
@@ -102,6 +107,8 @@ impl PlayerState {
             }
             None => writer.put_bool(false),
         }
+        writer.put_bool(self.respawn_forced);
+        writer.put_f32(self.respawn_angle);
         writer.into_inner()
     }
 
@@ -129,6 +136,8 @@ impl PlayerState {
             xp_progress: 0.0,
             xp_total: 0,
             respawn_pos: None,
+            respawn_forced: false,
+            respawn_angle: 0.0,
         };
         if version >= 3 {
             state.exhaustion = reader.read_f32()?;
@@ -167,6 +176,10 @@ impl PlayerState {
                 state.respawn_pos = Some((rx, ry, rz));
             }
         }
+        if version >= 6 {
+            state.respawn_forced = reader.read_bool()?;
+            state.respawn_angle = reader.read_f32()?;
+        }
         reader.finish()?;
         state.validate()?;
         Ok(state)
@@ -176,6 +189,7 @@ impl PlayerState {
         if !valid_position(self.x, self.y, self.z)
             || !self.yaw.is_finite()
             || !self.pitch.is_finite()
+            || !self.respawn_angle.is_finite()
             || !self.health.is_finite()
             || !(0.0..=20.0).contains(&self.health)
             || !(0..=20).contains(&self.food)
@@ -216,7 +230,7 @@ pub fn valid_position(x: f64, y: f64, z: f64) -> bool {
 
 pub struct World {
     root: PathBuf,
-    spawn: PlayerState,
+    spawn: RwLock<PlayerState>,
     changes: RwLock<WorldChanges>,
     storage_lock: Mutex<()>,
     on_block_change: RwLock<Option<BlockChangeHook>>,
@@ -231,7 +245,7 @@ impl World {
         let changes = load_all_changes(&config.path)?;
         Ok(Self {
             root: config.path,
-            spawn,
+            spawn: RwLock::new(spawn),
             changes: RwLock::new(changes),
             storage_lock: Mutex::new(()),
             on_block_change: RwLock::new(None),
@@ -257,7 +271,22 @@ impl World {
     }
 
     pub fn spawn_state(&self) -> PlayerState {
-        self.spawn.clone()
+        self.spawn
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Updates the world spawn position and yaw (used by `/setworldspawn`).
+    pub fn set_world_spawn(&self, x: i32, y: i32, z: i32, yaw: f32) {
+        let mut spawn = self
+            .spawn
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        spawn.x = f64::from(x) + 0.5;
+        spawn.y = f64::from(y);
+        spawn.z = f64::from(z) + 0.5;
+        spawn.yaw = yaw;
     }
 
     pub async fn load_player(self: &Arc<Self>, uuid: Uuid) -> Result<PlayerState, WorldError> {
@@ -432,7 +461,7 @@ impl World {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let Some((record, _)) = read_last_record(&self.player_path(uuid))? else {
-            return Ok(self.spawn.clone());
+            return Ok(self.spawn_state());
         };
         PlayerState::decode(&record)
     }

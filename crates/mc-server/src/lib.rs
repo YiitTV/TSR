@@ -8,6 +8,7 @@ mod combat;
 mod commands;
 mod config;
 mod container;
+mod effects;
 mod entities;
 mod experience;
 mod furnace;

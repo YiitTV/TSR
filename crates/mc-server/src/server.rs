@@ -94,6 +94,7 @@ impl Server {
 
         let console_ctx = CommandContext {
             config: self.config.clone(),
+            world: self.world.clone(),
             players: self.players.clone(),
             entities: self.entities.clone(),
             game: self.game.clone(),

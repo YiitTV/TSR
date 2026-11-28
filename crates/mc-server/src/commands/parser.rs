@@ -86,9 +86,30 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
                 end: i,
             });
         } else {
-            while i < len && !bytes[i].is_ascii_whitespace() {
+            let mut bracket_depth: usize = 0;
+            let mut in_quotes = false;
+            while i < len {
+                let b = bytes[i];
+                if bracket_depth == 0 && b.is_ascii_whitespace() {
+                    break;
+                }
                 let ch = input[i..].chars().next().unwrap();
                 i += ch.len_utf8();
+                if in_quotes {
+                    if ch == '\\' && i < len {
+                        let next = input[i..].chars().next().unwrap();
+                        i += next.len_utf8();
+                    } else if ch == '"' {
+                        in_quotes = false;
+                    }
+                } else {
+                    match ch {
+                        '[' => bracket_depth += 1,
+                        ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                        '"' if bracket_depth > 0 => in_quotes = true,
+                        _ => {}
+                    }
+                }
             }
             tokens.push(Token {
                 value: input[start..i].to_owned(),
@@ -195,6 +216,31 @@ pub fn parse_weather_duration_ticks(token: &str) -> Result<u32, ParseError> {
         return Err(ParseError::InvalidDuration(token.to_owned()));
     }
     Ok(ticks as u32)
+}
+
+/// Parses an absolute (`12`, `-5`) or relative (`~`, `~5`, `~-2`) integer block coordinate.
+pub fn parse_block_coord(token: &str, origin: Option<f64>) -> Result<i32, ParseError> {
+    if let Some(rest) = token.strip_prefix('~') {
+        let base = origin.ok_or(ParseError::RelativeRequiresPosition)?;
+        if rest.is_empty() {
+            return Ok(base.floor() as i32);
+        }
+        let offset: f64 = rest
+            .parse()
+            .map_err(|_| ParseError::InvalidCoordinate(token.to_owned()))?;
+        if !offset.is_finite() {
+            return Err(ParseError::InvalidCoordinate(token.to_owned()));
+        }
+        let result = (base + offset).floor();
+        if result < f64::from(i32::MIN) || result > f64::from(i32::MAX) {
+            return Err(ParseError::InvalidCoordinate(token.to_owned()));
+        }
+        Ok(result as i32)
+    } else {
+        token
+            .parse::<i32>()
+            .map_err(|_| ParseError::InvalidCoordinate(token.to_owned()))
+    }
 }
 
 /// Checks if a string looks like a coordinate (`~...` or parseable `f64`).

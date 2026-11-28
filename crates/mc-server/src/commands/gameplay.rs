@@ -6,7 +6,8 @@ use tracing::info;
 use crate::{
     chat,
     commands::{
-        CommandContext, CommandOutput, CommandSender, Feedback, items, parser, resolve_target,
+        CommandContext, CommandOutput, CommandSender, Feedback, items, parser,
+        selector::{self, ResolvedTarget},
     },
     game_state::{Difficulty, GameMode, GameRules, WeatherKind},
     players::PlayerCommand,
@@ -28,31 +29,46 @@ pub fn cmd_gamemode(
     args: &[parser::Token],
 ) -> CommandOutput {
     if args.is_empty() || args.len() > 2 {
-        return Err("Usage: /gamemode <survival|creative|adventure|spectator> [player]".into());
+        return Err("Usage: /gamemode <survival|creative|adventure|spectator> [targets]".into());
     }
     let Some(mode) = GameMode::parse(&args[0].value) else {
         return Err(format!("Unknown game mode '{}'", args[0].value));
     };
-    let target = resolve_target(ctx, sender, args.get(1).map(|t| t.value.as_str()))?;
-    if !ctx
-        .players
-        .send_command(target.entity_id, PlayerCommand::SetGameMode(mode))
-    {
+    let targets = selector::resolve_players(ctx, sender, args.get(1).map(|t| t.value.as_str()))?;
+    let mode_label = title_case(mode.name());
+    let mut updated = 0_usize;
+    for target in &targets {
+        if ctx
+            .players
+            .send_command(target.entity_id, PlayerCommand::SetGameMode(mode))
+        {
+            updated += 1;
+            if sender.entity_id() != Some(target.entity_id) {
+                let notice = Text::plain(format!(
+                    "Your game mode has been updated to {mode_label} Mode"
+                ));
+                chat::send_component(&ctx.players, target.entity_id, &notice);
+            }
+        }
+    }
+    if updated == 0 {
         return Err("No player was found".into());
     }
-    let mode_label = title_case(mode.name());
-    if sender.entity_id() == Some(target.entity_id) {
-        Ok(vec![Feedback::ok(format!(
-            "Set own game mode to {mode_label} Mode"
-        ))])
+    if targets.len() == 1 {
+        let target = &targets[0];
+        if sender.entity_id() == Some(target.entity_id) {
+            Ok(vec![Feedback::ok(format!(
+                "Set own game mode to {mode_label} Mode"
+            ))])
+        } else {
+            Ok(vec![Feedback::ok(format!(
+                "Set {}'s game mode to {mode_label} Mode",
+                target.username
+            ))])
+        }
     } else {
-        let notice = Text::plain(format!(
-            "Your game mode has been updated to {mode_label} Mode"
-        ));
-        chat::send_component(&ctx.players, target.entity_id, &notice);
         Ok(vec![Feedback::ok(format!(
-            "Set {}'s game mode to {mode_label} Mode",
-            target.username
+            "Set game mode to {mode_label} Mode for {updated} players"
         ))])
     }
 }
@@ -67,82 +83,101 @@ pub fn cmd_tp(
         .and_then(|id| ctx.players.find_by_entity(id));
 
     match args.len() {
-        // /tp <destination_player>
+        // /tp <destination_entity>
         1 => {
-            let mover = resolve_target(ctx, sender, None)?;
-            let dest = resolve_target(ctx, sender, Some(&args[0].value))?;
-            send_teleport(
-                ctx,
-                &mover.username,
-                mover.entity_id,
-                dest.x,
-                dest.y,
-                dest.z,
-                Some(dest.yaw),
-                Some(dest.pitch),
-            )?;
+            let mover = ResolvedTarget::Player(selector::resolve_player(ctx, sender, None)?);
+            let dest = selector::resolve_entity(ctx, sender, &args[0].value)?;
+            let pos = dest.pos();
+            let (yaw, pitch) = dest.rot();
+            teleport_target(ctx, &mover, pos[0], pos[1], pos[2], Some(yaw), Some(pitch))?;
             Ok(vec![Feedback::ok(format!(
                 "Teleported {} to {}",
-                mover.username, dest.username
+                mover.name(),
+                dest.name()
             ))])
         }
-        // /tp <target> <destination_player>
+        // /tp <targets> <destination_entity>
         2 => {
-            let mover = resolve_target(ctx, sender, Some(&args[0].value))?;
-            let dest = resolve_target(ctx, sender, Some(&args[1].value))?;
-            send_teleport(
-                ctx,
-                &mover.username,
-                mover.entity_id,
-                dest.x,
-                dest.y,
-                dest.z,
-                Some(dest.yaw),
-                Some(dest.pitch),
-            )?;
-            Ok(vec![Feedback::ok(format!(
-                "Teleported {} to {}",
-                mover.username, dest.username
-            ))])
+            let targets = selector::resolve_entities(ctx, sender, &args[0].value)?;
+            let dest = selector::resolve_entity(ctx, sender, &args[1].value)?;
+            let pos = dest.pos();
+            let (yaw, pitch) = dest.rot();
+            let mut moved = 0_usize;
+            for target in &targets {
+                teleport_target(ctx, target, pos[0], pos[1], pos[2], Some(yaw), Some(pitch))?;
+                moved += 1;
+            }
+            if targets.len() == 1 {
+                Ok(vec![Feedback::ok(format!(
+                    "Teleported {} to {}",
+                    targets[0].name(),
+                    dest.name()
+                ))])
+            } else {
+                Ok(vec![Feedback::ok(format!(
+                    "Teleported {moved} entities to {}",
+                    dest.name()
+                ))])
+            }
         }
         // /tp <x> <y> <z>
         3 => {
-            let mover = resolve_target(ctx, sender, None)?;
+            let mover = selector::resolve_player(ctx, sender, None)?;
             let base = origin.as_ref().unwrap_or(&mover);
             let x = parser::parse_coord(&args[0].value, Some(base.x)).map_err(|e| e.to_string())?;
             let y = parser::parse_coord(&args[1].value, Some(base.y)).map_err(|e| e.to_string())?;
             let z = parser::parse_coord(&args[2].value, Some(base.z)).map_err(|e| e.to_string())?;
-            send_teleport(ctx, &mover.username, mover.entity_id, x, y, z, None, None)?;
+            teleport_target(ctx, &ResolvedTarget::Player(mover.clone()), x, y, z, None, None)?;
             Ok(vec![Feedback::ok(format!(
                 "Teleported {} to {x:.2}, {y:.2}, {z:.2}",
                 mover.username
             ))])
         }
-        // /tp <target> <x> <y> <z> [yaw pitch]
+        // /tp <targets> <x> <y> <z> [yaw pitch]
         4 | 6 => {
-            let mover = resolve_target(ctx, sender, Some(&args[0].value))?;
-            let base = origin.as_ref().unwrap_or(&mover);
-            let x = parser::parse_coord(&args[1].value, Some(base.x)).map_err(|e| e.to_string())?;
-            let y = parser::parse_coord(&args[2].value, Some(base.y)).map_err(|e| e.to_string())?;
-            let z = parser::parse_coord(&args[3].value, Some(base.z)).map_err(|e| e.to_string())?;
+            let targets = selector::resolve_entities(ctx, sender, &args[0].value)?;
+            let base_pos = origin
+                .as_ref()
+                .map(|p| [p.x, p.y, p.z])
+                .or_else(|| (targets.len() == 1).then(|| targets[0].pos()));
+            let base_rot = origin
+                .as_ref()
+                .map(|p| (p.yaw, p.pitch))
+                .or_else(|| (targets.len() == 1).then(|| targets[0].rot()));
+            let x = parser::parse_coord(&args[1].value, base_pos.map(|p| p[0]))
+                .map_err(|e| e.to_string())?;
+            let y = parser::parse_coord(&args[2].value, base_pos.map(|p| p[1]))
+                .map_err(|e| e.to_string())?;
+            let z = parser::parse_coord(&args[3].value, base_pos.map(|p| p[2]))
+                .map_err(|e| e.to_string())?;
             let (yaw, pitch) = if args.len() == 6 {
-                let yaw = parser::parse_angle(&args[4].value, Some(base.yaw))
+                let yaw = parser::parse_angle(&args[4].value, base_rot.map(|r| r.0))
                     .map_err(|e| e.to_string())?;
-                let pitch = parser::parse_angle(&args[5].value, Some(base.pitch))
+                let pitch = parser::parse_angle(&args[5].value, base_rot.map(|r| r.1))
                     .map_err(|e| e.to_string())?;
                 (Some(yaw), Some(pitch))
             } else {
                 (None, None)
             };
-            send_teleport(ctx, &mover.username, mover.entity_id, x, y, z, yaw, pitch)?;
-            Ok(vec![Feedback::ok(format!(
-                "Teleported {} to {x:.2}, {y:.2}, {z:.2}",
-                mover.username
-            ))])
+            let mut moved = 0_usize;
+            for target in &targets {
+                teleport_target(ctx, target, x, y, z, yaw, pitch)?;
+                moved += 1;
+            }
+            if targets.len() == 1 {
+                Ok(vec![Feedback::ok(format!(
+                    "Teleported {} to {x:.2}, {y:.2}, {z:.2}",
+                    targets[0].name()
+                ))])
+            } else {
+                Ok(vec![Feedback::ok(format!(
+                    "Teleported {moved} entities to {x:.2}, {y:.2}, {z:.2}"
+                ))])
+            }
         }
         // /tp <x> <y> <z> <yaw> <pitch>
         5 if parser::looks_like_coord(&args[0].value) => {
-            let mover = resolve_target(ctx, sender, None)?;
+            let mover = selector::resolve_player(ctx, sender, None)?;
             let base = origin.as_ref().unwrap_or(&mover);
             let x = parser::parse_coord(&args[0].value, Some(base.x)).map_err(|e| e.to_string())?;
             let y = parser::parse_coord(&args[1].value, Some(base.y)).map_err(|e| e.to_string())?;
@@ -151,10 +186,9 @@ pub fn cmd_tp(
                 parser::parse_angle(&args[3].value, Some(base.yaw)).map_err(|e| e.to_string())?;
             let pitch =
                 parser::parse_angle(&args[4].value, Some(base.pitch)).map_err(|e| e.to_string())?;
-            send_teleport(
+            teleport_target(
                 ctx,
-                &mover.username,
-                mover.entity_id,
+                &ResolvedTarget::Player(mover.clone()),
                 x,
                 y,
                 z,
@@ -166,15 +200,14 @@ pub fn cmd_tp(
                 mover.username
             ))])
         }
-        _ => Err("Usage: /tp <player> | /tp <x> <y> <z> | /tp <player> <player|x y z>".into()),
+        _ => Err("Usage: /tp <destination> | /tp <x> <y> <z> | /tp <targets> <destination|x y z>".into()),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn send_teleport(
+fn teleport_target(
     ctx: &CommandContext,
-    _name: &str,
-    entity_id: i32,
+    target: &ResolvedTarget,
     x: f64,
     y: f64,
     z: f64,
@@ -184,17 +217,21 @@ fn send_teleport(
     if !valid_position(x, y, z) {
         return Err("Position is outside the supported world bounds".into());
     }
-    if !ctx.players.send_command(
-        entity_id,
-        PlayerCommand::Teleport {
-            x,
-            y,
-            z,
-            yaw,
-            pitch,
-        },
-    ) {
-        return Err("No player was found".into());
+    let ok = match target {
+        ResolvedTarget::Player(p) => ctx.players.send_command(
+            p.entity_id,
+            PlayerCommand::Teleport {
+                x,
+                y,
+                z,
+                yaw,
+                pitch,
+            },
+        ),
+        ResolvedTarget::Entity(e) => ctx.entities.teleport(e.id, [x, y, z], yaw, pitch),
+    };
+    if !ok {
+        return Err("No entity was found".into());
     }
     Ok(())
 }
@@ -205,9 +242,9 @@ pub fn cmd_give(
     args: &[parser::Token],
 ) -> CommandOutput {
     if args.len() < 2 || args.len() > 3 {
-        return Err("Usage: /give <player> <item> [count]".into());
+        return Err("Usage: /give <targets> <item> [count]".into());
     }
-    let target = resolve_target(ctx, sender, Some(&args[0].value))?;
+    let targets = selector::resolve_players(ctx, sender, Some(&args[0].value))?;
     let Some((item_id, canonical)) = items::resolve_item(&args[1].value) else {
         return Err(format!("Unknown item '{}'", args[1].value));
     };
@@ -221,16 +258,28 @@ pub fn cmd_give(
             parsed as u32
         }
     };
-    if !ctx
-        .players
-        .send_command(target.entity_id, PlayerCommand::Give { item_id, count })
-    {
+    let mut given = 0_usize;
+    for target in &targets {
+        if ctx
+            .players
+            .send_command(target.entity_id, PlayerCommand::Give { item_id, count })
+        {
+            given += 1;
+        }
+    }
+    if given == 0 {
         return Err("No player was found".into());
     }
-    Ok(vec![Feedback::ok(format!(
-        "Gave {count} [minecraft:{canonical}] to {}",
-        target.username
-    ))])
+    if targets.len() == 1 {
+        Ok(vec![Feedback::ok(format!(
+            "Gave {count} [minecraft:{canonical}] to {}",
+            targets[0].username
+        ))])
+    } else {
+        Ok(vec![Feedback::ok(format!(
+            "Gave {count} [minecraft:{canonical}] to {given} players"
+        ))])
+    }
 }
 
 pub fn cmd_time(ctx: &CommandContext, args: &[parser::Token]) -> CommandOutput {
@@ -379,19 +428,31 @@ pub fn cmd_clear(
     args: &[parser::Token],
 ) -> CommandOutput {
     if args.len() > 1 {
-        return Err("Usage: /clear [player]".into());
+        return Err("Usage: /clear [targets]".into());
     }
-    let target = resolve_target(ctx, sender, args.first().map(|t| t.value.as_str()))?;
-    if !ctx
-        .players
-        .send_command(target.entity_id, PlayerCommand::ClearInventory)
-    {
+    let targets = selector::resolve_players(ctx, sender, args.first().map(|t| t.value.as_str()))?;
+    let mut cleared = 0_usize;
+    for target in &targets {
+        if ctx
+            .players
+            .send_command(target.entity_id, PlayerCommand::ClearInventory)
+        {
+            cleared += 1;
+        }
+    }
+    if cleared == 0 {
         return Err("No player was found".into());
     }
-    Ok(vec![Feedback::ok(format!(
-        "Cleared the inventory of {}",
-        target.username
-    ))])
+    if targets.len() == 1 {
+        Ok(vec![Feedback::ok(format!(
+            "Cleared the inventory of {}",
+            targets[0].username
+        ))])
+    } else {
+        Ok(vec![Feedback::ok(format!(
+            "Cleared the inventory of {cleared} players"
+        ))])
+    }
 }
 
 pub fn cmd_summon(
@@ -437,7 +498,7 @@ pub fn cmd_experience(
     args: &[parser::Token],
 ) -> CommandOutput {
     if args.len() != 3 && args.len() != 4 {
-        return Err("Usage: /experience <add|set> <player> <amount> [points|levels]".into());
+        return Err("Usage: /experience <add|set> <targets> <amount> [points|levels]".into());
     }
     let sub = args[0].value.to_ascii_lowercase();
     if !matches!(sub.as_str(), "add" | "set") {
@@ -446,7 +507,7 @@ pub fn cmd_experience(
             args[0].value
         ));
     }
-    let target = resolve_target(ctx, sender, Some(&args[1].value))?;
+    let targets = selector::resolve_players(ctx, sender, Some(&args[1].value))?;
     let amount = parser::parse_i32(&args[2].value).map_err(|e| e.to_string())?;
     let unit = match args.get(3).map(|t| t.value.to_ascii_lowercase()) {
         None => "points".to_owned(),
@@ -466,16 +527,28 @@ pub fn cmd_experience(
         ("set", "points") => crate::experience::XpAction::SetPoints(amount),
         _ => crate::experience::XpAction::SetLevels(amount),
     };
-    if !ctx
-        .players
-        .send_command(target.entity_id, PlayerCommand::Experience(action))
-    {
+    let mut updated = 0_usize;
+    for target in &targets {
+        if ctx
+            .players
+            .send_command(target.entity_id, PlayerCommand::Experience(action))
+        {
+            updated += 1;
+        }
+    }
+    if updated == 0 {
         return Err("No player was found".into());
     }
-    let msg = if sub == "add" {
-        format!("Gave {amount} experience {unit} to {}", target.username)
+    let msg = if targets.len() == 1 {
+        if sub == "add" {
+            format!("Gave {amount} experience {unit} to {}", targets[0].username)
+        } else {
+            format!("Set {amount} experience {unit} on {}", targets[0].username)
+        }
+    } else if sub == "add" {
+        format!("Gave {amount} experience {unit} to {updated} players")
     } else {
-        format!("Set {amount} experience {unit} on {}", target.username)
+        format!("Set {amount} experience {unit} on {updated} players")
     };
     Ok(vec![Feedback::ok(msg)])
 }

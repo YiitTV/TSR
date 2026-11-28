@@ -14,25 +14,34 @@ use crate::{
     text::Text,
 };
 
-pub fn cmd_kick(ctx: &CommandContext, raw: &str, tokens: &[parser::Token]) -> CommandOutput {
+pub fn cmd_kick(
+    ctx: &CommandContext,
+    sender: &CommandSender,
+    raw: &str,
+    tokens: &[parser::Token],
+) -> CommandOutput {
     if tokens.len() < 2 {
-        return Err("Usage: /kick <player> [reason]".into());
+        return Err("Usage: /kick <targets> [reason]".into());
     }
-    let Some(target) = ctx.players.find_by_name(&tokens[1].value) else {
-        return Err("No player was found".into());
-    };
+    let targets = crate::commands::selector::resolve_players(ctx, sender, Some(&tokens[1].value))?;
     let reason = parser::remainder(raw, tokens, 2).unwrap_or("Kicked by an operator.");
     let disconnect = Text::plain(reason);
-    if !ctx
-        .players
-        .send_command(target.entity_id, PlayerCommand::Kick(disconnect))
-    {
+    let mut kicked = Vec::new();
+    for target in &targets {
+        if ctx
+            .players
+            .send_command(target.entity_id, PlayerCommand::Kick(disconnect.clone()))
+        {
+            kicked.push(target.username.clone());
+        }
+    }
+    if kicked.is_empty() {
         return Err("No player was found".into());
     }
-    Ok(vec![Feedback::ok(format!(
-        "Kicked {}: {reason}",
-        target.username
-    ))])
+    Ok(kicked
+        .into_iter()
+        .map(|name| Feedback::ok(format!("Kicked {name}: {reason}")))
+        .collect())
 }
 
 pub fn cmd_ban(

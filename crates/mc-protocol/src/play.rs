@@ -1555,9 +1555,104 @@ pub const CLIENT_CHAT_COMMAND_ID: i32 = 0x06;
 pub const CLIENT_CHAT_COMMAND_SIGNED_ID: i32 = 0x07;
 pub const CLIENT_TAB_COMPLETE_ID: i32 = 0x0e;
 
+pub const SERVER_CLEAR_TITLES_ID: i32 = 0x0e;
 pub const SERVER_TAB_COMPLETE_ID: i32 = 0x0f;
 pub const SERVER_DECLARE_COMMANDS_ID: i32 = 0x10;
 pub const SERVER_ENTITY_STATUS_ID: i32 = 0x22;
+pub const SERVER_REMOVE_ENTITY_EFFECT_ID: i32 = 0x4c;
+pub const SERVER_ACTION_BAR_ID: i32 = 0x55;
+pub const SERVER_SET_TITLE_SUBTITLE_ID: i32 = 0x6e;
+pub const SERVER_SET_TITLE_TEXT_ID: i32 = 0x70;
+pub const SERVER_SET_TITLE_TIME_ID: i32 = 0x71;
+pub const SERVER_ENTITY_UPDATE_ATTRIBUTES_ID: i32 = 0x81;
+pub const SERVER_ENTITY_EFFECT_ID: i32 = 0x82;
+
+pub const EFFECT_FLAG_AMBIENT: u8 = 0x01;
+pub const EFFECT_FLAG_SHOW_PARTICLES: u8 = 0x02;
+pub const EFFECT_FLAG_SHOW_ICON: u8 = 0x04;
+
+/// Attribute registry id for `generic.movement_speed` (protocol 774).
+pub const ATTRIBUTE_MOVEMENT_SPEED: i32 = 22;
+
+/// Entity Effect (`0x82`, protocol 774): applies/updates a mob effect on an entity.
+/// `effect_id` is the 0-based `minecraft:mob_effect` registry id.
+pub fn encode_entity_effect(
+    entity_id: i32,
+    effect_id: i32,
+    amplifier: i32,
+    duration: i32,
+    flags: u8,
+) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_varint(entity_id);
+    writer.put_varint(effect_id);
+    writer.put_varint(amplifier);
+    writer.put_varint(duration);
+    writer.put_u8(flags);
+    writer.into_inner()
+}
+
+/// Remove Entity Effect (`0x4c`, protocol 774).
+pub fn encode_remove_entity_effect(entity_id: i32, effect_id: i32) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_varint(entity_id);
+    writer.put_varint(effect_id);
+    writer.into_inner()
+}
+
+/// Update Attributes (`0x81`, protocol 774).
+/// Each attribute is `(key, base_value, modifiers)` where each modifier is
+/// `(id_resource_location, amount, operation)`.
+pub fn encode_entity_attributes(
+    entity_id: i32,
+    attributes: &[(i32, f64, &[(&str, f64, i8)])],
+) -> Result<Vec<u8>, CodecError> {
+    let mut writer = PacketWriter::new();
+    writer.put_varint(entity_id);
+    writer.put_varint(attributes.len() as i32);
+    for &(key, base_value, modifiers) in attributes {
+        writer.put_varint(key);
+        writer.put_f64(base_value);
+        writer.put_varint(modifiers.len() as i32);
+        for &(id, amount, operation) in modifiers {
+            writer.put_string(id, crate::MAX_STRING_CHARS)?;
+            writer.put_f64(amount);
+            writer.put_i8(operation);
+        }
+    }
+    Ok(writer.into_inner())
+}
+
+/// Clear Titles (`0x0e`, protocol 774): `reset = true` also resets fade/stay timings.
+pub fn encode_clear_titles(reset: bool) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_bool(reset);
+    writer.into_inner()
+}
+
+/// Set Title Text (`0x70`, protocol 774): anonymous NBT text component.
+pub fn encode_set_title_text(component_nbt: &[u8]) -> Vec<u8> {
+    component_nbt.to_vec()
+}
+
+/// Set Subtitle Text (`0x6e`, protocol 774): anonymous NBT text component.
+pub fn encode_set_title_subtitle(component_nbt: &[u8]) -> Vec<u8> {
+    component_nbt.to_vec()
+}
+
+/// Set Action Bar Text (`0x55`, protocol 774): anonymous NBT text component.
+pub fn encode_action_bar(component_nbt: &[u8]) -> Vec<u8> {
+    component_nbt.to_vec()
+}
+
+/// Set Titles Animation Times (`0x71`, protocol 774): fadeIn, stay, fadeOut in ticks.
+pub fn encode_set_title_time(fade_in: i32, stay: i32, fade_out: i32) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_i32(fade_in);
+    writer.put_i32(stay);
+    writer.put_i32(fade_out);
+    writer.into_inner()
+}
 
 pub const ENTITY_STATUS_OP_LEVEL_0: i8 = 24;
 
@@ -1745,12 +1840,17 @@ pub enum ArgumentParser {
     String(StringBehavior),
     Entity { single: bool, players_only: bool },
     GameProfile,
+    BlockPos,
     Vec3,
+    BlockState,
     ItemStack,
+    Component,
     Message,
+    Angle,
     ResourceLocation,
     GameMode,
     Time { min: i32 },
+    Resource(&'static str),
 }
 
 impl ArgumentParser {
@@ -1764,12 +1864,17 @@ impl ArgumentParser {
             Self::String(_) => 5,
             Self::Entity { .. } => 6,
             Self::GameProfile => 7,
+            Self::BlockPos => 8,
             Self::Vec3 => 10,
+            Self::BlockState => 12,
             Self::ItemStack => 14,
+            Self::Component => 18,
             Self::Message => 20,
+            Self::Angle => 28,
             Self::ResourceLocation => 36,
             Self::GameMode => 42,
             Self::Time { .. } => 43,
+            Self::Resource(_) => 46,
         }
     }
 
@@ -1778,9 +1883,13 @@ impl ArgumentParser {
         match self {
             Self::Bool
             | Self::GameProfile
+            | Self::BlockPos
             | Self::Vec3
+            | Self::BlockState
             | Self::ItemStack
+            | Self::Component
             | Self::Message
+            | Self::Angle
             | Self::ResourceLocation
             | Self::GameMode => {}
             Self::Float { min, max } => {
@@ -1832,6 +1941,11 @@ impl ArgumentParser {
                 writer.put_u8(flags);
             }
             Self::Time { min } => writer.put_i32(min),
+            Self::Resource(registry) => {
+                writer
+                    .put_string(registry, crate::MAX_STRING_CHARS)
+                    .expect("valid registry identifier");
+            }
         }
     }
 }
@@ -2276,6 +2390,201 @@ mod command_packet_tests {
         assert_eq!(r.read_varint().unwrap(), 11);
         assert!(!r.read_bool().unwrap());
         assert_eq!(r.read_u8().unwrap(), 0xff);
+        r.finish().unwrap();
+    }
+
+    #[test]
+    fn encodes_entity_effect_attributes_titles_and_new_parsers() {
+        let eff = encode_entity_effect(
+            9,
+            15, // night_vision
+            0,
+            600,
+            EFFECT_FLAG_SHOW_PARTICLES | EFFECT_FLAG_SHOW_ICON,
+        );
+        let mut r = PacketReader::new(&eff);
+        assert_eq!(r.read_varint().unwrap(), 9);
+        assert_eq!(r.read_varint().unwrap(), 15);
+        assert_eq!(r.read_varint().unwrap(), 0);
+        assert_eq!(r.read_varint().unwrap(), 600);
+        assert_eq!(r.read_u8().unwrap(), 0x06);
+        r.finish().unwrap();
+
+        let rem = encode_remove_entity_effect(9, 15);
+        let mut r = PacketReader::new(&rem);
+        assert_eq!(r.read_varint().unwrap(), 9);
+        assert_eq!(r.read_varint().unwrap(), 15);
+        r.finish().unwrap();
+
+        let attrs = encode_entity_attributes(
+            9,
+            &[(
+                ATTRIBUTE_MOVEMENT_SPEED,
+                0.1,
+                &[("minecraft:effect.speed", 0.2, 2)],
+            )],
+        )
+        .unwrap();
+        let mut r = PacketReader::new(&attrs);
+        assert_eq!(r.read_varint().unwrap(), 9);
+        assert_eq!(r.read_varint().unwrap(), 1);
+        assert_eq!(r.read_varint().unwrap(), 22);
+        assert_eq!(r.read_f64().unwrap(), 0.1);
+        assert_eq!(r.read_varint().unwrap(), 1);
+        assert_eq!(r.read_string(64).unwrap(), "minecraft:effect.speed");
+        assert_eq!(r.read_f64().unwrap(), 0.2);
+        assert_eq!(r.read_i8().unwrap(), 2);
+        r.finish().unwrap();
+
+        assert_eq!(encode_clear_titles(false), vec![0]);
+        assert_eq!(encode_clear_titles(true), vec![1]);
+        assert_eq!(encode_set_title_text(&[10, 0]), vec![10, 0]);
+        assert_eq!(encode_set_title_subtitle(&[10, 0]), vec![10, 0]);
+        assert_eq!(encode_action_bar(&[10, 0]), vec![10, 0]);
+
+        let times = encode_set_title_time(10, 70, 20);
+        let mut r = PacketReader::new(&times);
+        assert_eq!(r.read_i32().unwrap(), 10);
+        assert_eq!(r.read_i32().unwrap(), 70);
+        assert_eq!(r.read_i32().unwrap(), 20);
+        r.finish().unwrap();
+
+        // Verify all 4 combinations of minecraft:entity flags (bit 0 = single, bit 1 = players_only)
+        // plus new parsers (BlockPos=8, BlockState=12, Component=18, Angle=28, Resource=46).
+        let nodes = vec![
+            CommandNode {
+                kind: CommandNodeKind::Root,
+                children: vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+                executable: false,
+                redirect: None,
+            },
+            CommandNode {
+                kind: CommandNodeKind::Argument {
+                    name: "e_all".into(),
+                    parser: ArgumentParser::Entity { single: false, players_only: false },
+                    suggestions: None,
+                },
+                children: vec![],
+                executable: true,
+                redirect: None,
+            },
+            CommandNode {
+                kind: CommandNodeKind::Argument {
+                    name: "e_one".into(),
+                    parser: ArgumentParser::Entity { single: true, players_only: false },
+                    suggestions: None,
+                },
+                children: vec![],
+                executable: true,
+                redirect: None,
+            },
+            CommandNode {
+                kind: CommandNodeKind::Argument {
+                    name: "p_all".into(),
+                    parser: ArgumentParser::Entity { single: false, players_only: true },
+                    suggestions: None,
+                },
+                children: vec![],
+                executable: true,
+                redirect: None,
+            },
+            CommandNode {
+                kind: CommandNodeKind::Argument {
+                    name: "p_one".into(),
+                    parser: ArgumentParser::Entity { single: true, players_only: true },
+                    suggestions: None,
+                },
+                children: vec![],
+                executable: true,
+                redirect: None,
+            },
+            CommandNode {
+                kind: CommandNodeKind::Argument {
+                    name: "pos".into(),
+                    parser: ArgumentParser::BlockPos,
+                    suggestions: None,
+                },
+                children: vec![],
+                executable: true,
+                redirect: None,
+            },
+            CommandNode {
+                kind: CommandNodeKind::Argument {
+                    name: "block".into(),
+                    parser: ArgumentParser::BlockState,
+                    suggestions: None,
+                },
+                children: vec![],
+                executable: true,
+                redirect: None,
+            },
+            CommandNode {
+                kind: CommandNodeKind::Argument {
+                    name: "msg".into(),
+                    parser: ArgumentParser::Component,
+                    suggestions: None,
+                },
+                children: vec![],
+                executable: true,
+                redirect: None,
+            },
+            CommandNode {
+                kind: CommandNodeKind::Argument {
+                    name: "angle".into(),
+                    parser: ArgumentParser::Angle,
+                    suggestions: None,
+                },
+                children: vec![],
+                executable: true,
+                redirect: None,
+            },
+            CommandNode {
+                kind: CommandNodeKind::Argument {
+                    name: "effect".into(),
+                    parser: ArgumentParser::Resource("minecraft:mob_effect"),
+                    suggestions: None,
+                },
+                children: vec![],
+                executable: true,
+                redirect: None,
+            },
+        ];
+        let payload = encode_commands(&nodes, 0).unwrap();
+        let mut r = PacketReader::new(&payload);
+        assert_eq!(r.read_varint().unwrap(), 10);
+        // root
+        assert_eq!(r.read_u8().unwrap(), 0);
+        assert_eq!(r.read_varint().unwrap(), 9);
+        for _ in 0..9 {
+            r.read_varint().unwrap();
+        }
+        // 4 entity nodes with flags 0x00, 0x01, 0x02, 0x03
+        for (expected_name, expected_flags) in [
+            ("e_all", 0x00_u8),
+            ("e_one", 0x01),
+            ("p_all", 0x02),
+            ("p_one", 0x03),
+        ] {
+            assert_eq!(r.read_u8().unwrap(), 0x06);
+            assert_eq!(r.read_varint().unwrap(), 0);
+            assert_eq!(r.read_string(32).unwrap(), expected_name);
+            assert_eq!(r.read_varint().unwrap(), 6);
+            assert_eq!(r.read_u8().unwrap(), expected_flags);
+        }
+        // BlockPos(8), BlockState(12), Component(18), Angle(28)
+        for (expected_name, expected_id) in [("pos", 8), ("block", 12), ("msg", 18), ("angle", 28)] {
+            assert_eq!(r.read_u8().unwrap(), 0x06);
+            assert_eq!(r.read_varint().unwrap(), 0);
+            assert_eq!(r.read_string(32).unwrap(), expected_name);
+            assert_eq!(r.read_varint().unwrap(), expected_id);
+        }
+        // Resource(46, "minecraft:mob_effect")
+        assert_eq!(r.read_u8().unwrap(), 0x06);
+        assert_eq!(r.read_varint().unwrap(), 0);
+        assert_eq!(r.read_string(32).unwrap(), "effect");
+        assert_eq!(r.read_varint().unwrap(), 46);
+        assert_eq!(r.read_string(64).unwrap(), "minecraft:mob_effect");
+        assert_eq!(r.read_varint().unwrap(), 0);
         r.finish().unwrap();
     }
 }

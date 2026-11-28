@@ -147,6 +147,45 @@ impl EntityKind {
             | EntityKind::ExperienceOrb { .. } => 1.0,
         }
     }
+
+    /// Vanilla entity type name without `minecraft:` namespace (e.g. `"cow"`, `"item"`).
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            EntityKind::Item { .. } => "item",
+            EntityKind::Mob(mob) => mob.kind.name(),
+            EntityKind::FallingBlock { .. } => "falling_block",
+            EntityKind::Projectile(proj) => match proj.kind {
+                ProjectileKind::Arrow => "arrow",
+                ProjectileKind::Snowball => "snowball",
+                ProjectileKind::Egg => "egg",
+                ProjectileKind::EnderPearl => "ender_pearl",
+            },
+            EntityKind::ExperienceOrb { .. } => "experience_orb",
+        }
+    }
+
+    /// Human-readable display name used in command feedback.
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            EntityKind::Item { .. } => "Item",
+            EntityKind::Mob(mob) => mob.kind.display_name(),
+            EntityKind::FallingBlock { .. } => "Falling Block",
+            EntityKind::Projectile(proj) => match proj.kind {
+                ProjectileKind::Arrow => "Arrow",
+                ProjectileKind::Snowball => "Snowball",
+                ProjectileKind::Egg => "Thrown Egg",
+                ProjectileKind::EnderPearl => "Thrown Ender Pearl",
+            },
+            EntityKind::ExperienceOrb { .. } => "Experience Orb",
+        }
+    }
+
+    pub fn is_undead(&self) -> bool {
+        matches!(
+            self,
+            EntityKind::Mob(mob) if matches!(mob.kind, MobKind::Zombie | MobKind::Skeleton)
+        )
+    }
 }
 
 /// Copyable view of an entity for other modules.
@@ -752,6 +791,121 @@ impl EntityManager {
 
     pub fn get(&self, id: i32) -> Option<EntitySnapshot> {
         self.lock().entities.get(&id).map(Entity::snapshot)
+    }
+
+    /// Snapshot of every live (non-dying) entity, ordered by entity id.
+    pub fn list(&self) -> Vec<EntitySnapshot> {
+        self.lock()
+            .entities
+            .values()
+            .filter(|e| e.dying_ticks.is_none())
+            .map(Entity::snapshot)
+            .collect()
+    }
+
+    /// Teleports a non-player entity to `pos` (with optional rotation) and syncs viewers.
+    pub fn teleport(&self, id: i32, pos: [f64; 3], yaw: Option<f32>, pitch: Option<f32>) -> bool {
+        let mut inner = self.lock();
+        let Some(entity) = inner.entities.get_mut(&id) else {
+            return false;
+        };
+        entity.pos = pos;
+        entity.vel = [0.0; 3];
+        if let Some(y) = yaw {
+            entity.yaw = y;
+        }
+        if let Some(p) = pitch {
+            entity.pitch = p;
+        }
+        entity.sent_q = quantize(pos);
+        entity.sent_yaw = play::angle_byte(entity.yaw);
+        entity.sent_pitch = play::angle_byte(entity.pitch);
+        let sync = encode_sync_position_rotated(
+            id,
+            entity.pos,
+            entity.vel,
+            entity.yaw,
+            entity.pitch,
+            entity.on_ground,
+        );
+        let head = play::encode_head_rotation(id, entity.yaw);
+        for viewer in &entity.viewers {
+            self.players.send_to_entity(
+                *viewer,
+                Packet::new(play::SERVER_SYNC_ENTITY_POSITION_ID, sync.clone()),
+            );
+            self.players.send_to_entity(
+                *viewer,
+                Packet::new(play::SERVER_ENTITY_HEAD_ROTATION_ID, head.clone()),
+            );
+        }
+        true
+    }
+
+    /// Kills a mob (triggering death animation & loot) or removes a non-mob entity.
+    pub fn kill(&self, id: i32) -> bool {
+        let Some(snap) = self.get(id) else {
+            return false;
+        };
+        match snap.kind {
+            EntityKind::Mob(_) => self.damage(id, 10_000.0),
+            _ => self.remove(id),
+        }
+    }
+
+    /// Heals a living mob up to its max health and syncs its health metadata to viewers.
+    pub fn heal(&self, id: i32, amount: f32) -> bool {
+        if amount <= 0.0 || !amount.is_finite() {
+            return false;
+        }
+        let mut inner = self.lock();
+        let Some(entity) = inner.entities.get_mut(&id) else {
+            return false;
+        };
+        if entity.dying_ticks.is_some() {
+            return false;
+        }
+        let EntityKind::Mob(ref mob) = entity.kind else {
+            return false;
+        };
+        entity.health = (entity.health + amount).min(mob.kind.max_health());
+        let meta = mobs::encode_health_metadata(id, entity.health);
+        for viewer in &entity.viewers {
+            self.players.send_to_entity(
+                *viewer,
+                Packet::new(play::SERVER_ENTITY_METADATA_ID, meta.clone()),
+            );
+        }
+        true
+    }
+
+    /// Sends an Entity Effect (`0x82`) packet for entity `id` to all current viewers.
+    pub fn send_effect_to_viewers(
+        &self,
+        id: i32,
+        effect_id: i32,
+        amplifier: i32,
+        duration: i32,
+        flags: u8,
+    ) -> bool {
+        let inner = self.lock();
+        let Some(entity) = inner.entities.get(&id) else {
+            return false;
+        };
+        let payload = play::encode_entity_effect(id, effect_id, amplifier, duration, flags);
+        self.send_viewers(entity, play::SERVER_ENTITY_EFFECT_ID, &payload);
+        true
+    }
+
+    /// Sends a Remove Entity Effect (`0x4c`) packet for entity `id` to all current viewers.
+    pub fn remove_effect_for_viewers(&self, id: i32, effect_id: i32) -> bool {
+        let inner = self.lock();
+        let Some(entity) = inner.entities.get(&id) else {
+            return false;
+        };
+        let payload = play::encode_remove_entity_effect(id, effect_id);
+        self.send_viewers(entity, play::SERVER_REMOVE_ENTITY_EFFECT_ID, &payload);
+        true
     }
 
     /// Entities within `radius` blocks of `pos`, nearest first.

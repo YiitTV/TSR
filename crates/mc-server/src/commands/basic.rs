@@ -7,7 +7,7 @@ use crate::{
     chat,
     commands::{
         COMMAND_SPECS, CommandContext, CommandOutput, CommandSender, Feedback, parser,
-        resolve_target,
+        selector::{self, ResolvedTarget},
     },
     players::PlayerCommand,
     text::Text,
@@ -64,24 +64,29 @@ pub fn cmd_msg(
     tokens: &[parser::Token],
 ) -> CommandOutput {
     if tokens.len() < 3 {
-        return Err("Usage: /msg <player> <message>".into());
+        return Err("Usage: /msg <targets> <message>".into());
     }
-    let target_name = &tokens[1].value;
     let Some(message) = parser::remainder(raw, tokens, 2) else {
-        return Err("Usage: /msg <player> <message>".into());
+        return Err("Usage: /msg <targets> <message>".into());
     };
-    if !chat::send_private(&ctx.players, sender.name(), target_name, message) {
+    let targets = selector::resolve_players(ctx, sender, Some(&tokens[1].value))?;
+    let mut console_feedback = Vec::new();
+    let mut delivered = 0_usize;
+    for target in &targets {
+        if chat::send_private(&ctx.players, sender.name(), &target.username, message) {
+            delivered += 1;
+            if sender.entity_id().is_none() {
+                console_feedback.push(Feedback::ok(format!(
+                    "You whisper to {}: {message}",
+                    target.username
+                )));
+            }
+        }
+    }
+    if delivered == 0 {
         return Err("No player was found".into());
     }
-    // `send_private` already delivers the outgoing whisper to online player senders;
-    // for console, return a feedback line so it appears in the console log.
-    if sender.entity_id().is_none() {
-        Ok(vec![Feedback::ok(format!(
-            "You whisper to {target_name}: {message}"
-        ))])
-    } else {
-        Ok(Vec::new())
-    }
+    Ok(console_feedback)
 }
 
 pub fn cmd_me(
@@ -108,24 +113,39 @@ pub fn cmd_kill(
     args: &[parser::Token],
 ) -> CommandOutput {
     if args.len() > 1 {
-        return Err("Usage: /kill [player]".into());
+        return Err("Usage: /kill [targets]".into());
     }
-    let target = match args.first() {
-        None => resolve_target(ctx, sender, None)?,
+    let targets: Vec<ResolvedTarget> = match args.first() {
+        None => vec![ResolvedTarget::Player(selector::resolve_player(
+            ctx, sender, None,
+        )?)],
         Some(arg) => {
-            let snap = resolve_target(ctx, sender, Some(&arg.value))?;
-            let is_self = sender.entity_id() == Some(snap.entity_id);
-            if !is_self && sender.permission_level() < 2 {
+            let resolved = selector::resolve_entities(ctx, sender, &arg.value)?;
+            let hits_other = resolved
+                .iter()
+                .any(|t| sender.entity_id() != Some(t.entity_id()));
+            if hits_other && sender.permission_level() < 2 {
                 return Err("You do not have permission to kill other players".into());
             }
-            snap
+            resolved
         }
     };
-    if !ctx
-        .players
-        .send_command(target.entity_id, PlayerCommand::Kill)
-    {
-        return Err("No player was found".into());
+    let mut killed = 0_usize;
+    for target in &targets {
+        let ok = match target {
+            ResolvedTarget::Player(p) => ctx.players.send_command(p.entity_id, PlayerCommand::Kill),
+            ResolvedTarget::Entity(e) => ctx.entities.kill(e.id),
+        };
+        if ok {
+            killed += 1;
+        }
     }
-    Ok(vec![Feedback::ok(format!("Killed {}", target.username))])
+    if killed == 0 {
+        return Err("No entity was found".into());
+    }
+    if targets.len() == 1 {
+        Ok(vec![Feedback::ok(format!("Killed {}", targets[0].name()))])
+    } else {
+        Ok(vec![Feedback::ok(format!("Killed {killed} entities"))])
+    }
 }

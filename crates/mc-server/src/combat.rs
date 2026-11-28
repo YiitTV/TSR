@@ -165,9 +165,20 @@ pub fn attack_damage(
     on_ground: bool,
     sprinting: bool,
 ) -> AttackOutcome {
+    attack_damage_with_bonus(item_id, 0.0, ticks_since_attack, falling, on_ground, sprinting)
+}
+
+pub fn attack_damage_with_bonus(
+    item_id: u32,
+    damage_bonus: f32,
+    ticks_since_attack: u64,
+    falling: bool,
+    on_ground: bool,
+    sprinting: bool,
+) -> AttackOutcome {
     let stats = attack_stats(item_id);
     let strength = attack_strength(ticks_since_attack, stats.speed);
-    let mut damage = stats.damage * cooldown_scale(strength);
+    let mut damage = (stats.damage + damage_bonus) * cooldown_scale(strength);
     let charged = strength > 0.9;
     let critical = charged && falling && !on_ground && !sprinting;
     if critical {
@@ -444,6 +455,8 @@ pub struct AttackerState<'a> {
     pub fall_distance: f64,
     /// Tick of the last attack or item switch (cooldown start).
     pub last_attack_tick: &'a mut u64,
+    /// Flat melee damage bonus (e.g. from Strength status effect).
+    pub damage_bonus: f32,
 }
 
 /// Handles an Interact Entity "attack" from a player. Returns true when the
@@ -456,7 +469,15 @@ pub fn handle_attack(
     target: i32,
     now: u64,
 ) -> bool {
-    let AttackerState { entity_id, name, state, sprinting, fall_distance, last_attack_tick } = attacker;
+    let AttackerState {
+        entity_id,
+        name,
+        state,
+        sprinting,
+        fall_distance,
+        last_attack_tick,
+        damage_bonus,
+    } = attacker;
     if state.health <= 0.0 || state.game_mode == 3 || target == entity_id {
         return false;
     }
@@ -465,7 +486,14 @@ pub fn handle_attack(
     let origin = [state.x, state.y, state.z];
     let item_id = state.inventory.selected_slot().item_id;
     let ticks = now.saturating_sub(*last_attack_tick);
-    let outcome = attack_damage(item_id, ticks, fall_distance > 0.0, state.on_ground, *sprinting);
+    let outcome = attack_damage_with_bonus(
+        item_id,
+        damage_bonus,
+        ticks,
+        fall_distance > 0.0,
+        state.on_ground,
+        *sprinting,
+    );
 
     if let Some(victim) = players.find_by_entity(target) {
         if !pvp || !within_reach(eye, [victim.x, victim.y, victim.z], creative) {

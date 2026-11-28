@@ -69,6 +69,13 @@ pub enum PlayerCommand {
     },
     /// Modify experience via `/xp` or `/experience`.
     Experience(crate::experience::XpAction),
+    /// Apply or clear status effects via `/effect`.
+    Effect(crate::effects::EffectCommand),
+    /// Set a forced personal respawn point via `/spawnpoint`.
+    SetSpawnPoint {
+        pos: (i32, i32, i32),
+        angle: f32,
+    },
     /// Wake up from a bed (e.g. after night skip).
     WakeUp,
     Save(Option<oneshot::Sender<()>>),

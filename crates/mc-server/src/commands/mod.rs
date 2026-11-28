@@ -3,9 +3,11 @@
 
 mod admin;
 mod basic;
+mod extra;
 mod gameplay;
 pub mod items;
 pub mod parser;
+pub mod selector;
 pub mod tree;
 
 use std::sync::Arc;
@@ -20,8 +22,9 @@ use crate::{
     chat,
     entities::EntityManager,
     game_state::GameState,
-    players::{PlayerRegistry, PlayerSnapshot},
+    players::PlayerRegistry,
     text::{Color, Text},
+    world::World,
 };
 
 pub use tree::{commands_packet, suggest};
@@ -30,6 +33,7 @@ pub use tree::{commands_packet, suggest};
 #[derive(Clone)]
 pub struct CommandContext {
     pub config: Arc<Config>,
+    pub world: Arc<World>,
     pub players: Arc<PlayerRegistry>,
     pub entities: Arc<EntityManager>,
     pub game: Arc<GameState>,
@@ -241,8 +245,57 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         name: "experience",
         aliases: &["xp"],
         min_level: 2,
-        usage: "experience <add|set> <player> <amount> [points|levels]",
+        usage: "experience <add|set> <targets> <amount> [points|levels]",
         summary: "Add or set a player's experience",
+    },
+    CommandSpec {
+        name: "setblock",
+        aliases: &[],
+        min_level: 2,
+        usage: "setblock <x> <y> <z> <block> [replace|destroy|keep]",
+        summary: "Set a block at a position",
+    },
+    CommandSpec {
+        name: "fill",
+        aliases: &[],
+        min_level: 2,
+        usage: "fill <from> <to> <block> [replace|destroy|keep|hollow|outline]",
+        summary: "Fill a region with a block",
+    },
+    CommandSpec {
+        name: "effect",
+        aliases: &[],
+        min_level: 2,
+        usage: "effect <give|clear> <targets> <effect> [seconds] [amplifier] [hideParticles]",
+        summary: "Give or clear status effects",
+    },
+    CommandSpec {
+        name: "spawnpoint",
+        aliases: &[],
+        min_level: 2,
+        usage: "spawnpoint [targets] [x y z] [angle]",
+        summary: "Set a player's respawn point",
+    },
+    CommandSpec {
+        name: "setworldspawn",
+        aliases: &[],
+        min_level: 2,
+        usage: "setworldspawn [x y z] [angle]",
+        summary: "Set the world spawn point",
+    },
+    CommandSpec {
+        name: "tellraw",
+        aliases: &[],
+        min_level: 2,
+        usage: "tellraw <targets> <message>",
+        summary: "Send a JSON text message to players",
+    },
+    CommandSpec {
+        name: "title",
+        aliases: &[],
+        min_level: 2,
+        usage: "title <targets> <clear|reset|title|subtitle|actionbar|times> [...]",
+        summary: "Display screen titles to players",
     },
     // Level 3 (admin)
     CommandSpec {
@@ -337,30 +390,6 @@ pub fn visible_command_names(permission_level: u8) -> Vec<&'static str> {
     names
 }
 
-/// Resolves an optional player target (`None` or `"@s"` defaults to the caller).
-pub(crate) fn resolve_target(
-    ctx: &CommandContext,
-    sender: &CommandSender,
-    arg: Option<&str>,
-) -> Result<PlayerSnapshot, String> {
-    match arg {
-        None | Some("@s") => {
-            let Some(entity_id) = sender.entity_id() else {
-                return Err(
-                    "You must specify which player you wish to perform this action on".into(),
-                );
-            };
-            ctx.players
-                .find_by_entity(entity_id)
-                .ok_or_else(|| "No player was found".to_owned())
-        }
-        Some(name) => ctx
-            .players
-            .find_by_name(name)
-            .ok_or_else(|| "No player was found".to_owned()),
-    }
-}
-
 /// Parses and executes a command line (with or without a leading `/`), returning
 /// feedback messages. Does not automatically deliver feedback; use [`execute`]
 /// to both dispatch and send feedback to the player or console.
@@ -415,7 +444,14 @@ pub async fn dispatch(
         "clear" => gameplay::cmd_clear(ctx, sender, args),
         "summon" => gameplay::cmd_summon(ctx, sender, args),
         "experience" => gameplay::cmd_experience(ctx, sender, args),
-        "kick" => admin::cmd_kick(ctx, stripped, &tokens),
+        "setblock" => extra::cmd_setblock(ctx, sender, args),
+        "fill" => extra::cmd_fill(ctx, sender, args),
+        "effect" => extra::cmd_effect(ctx, sender, args),
+        "spawnpoint" => extra::cmd_spawnpoint(ctx, sender, args),
+        "setworldspawn" => extra::cmd_setworldspawn(ctx, sender, args),
+        "tellraw" => extra::cmd_tellraw(ctx, sender, stripped, &tokens),
+        "title" => extra::cmd_title(ctx, sender, stripped, &tokens),
+        "kick" => admin::cmd_kick(ctx, sender, stripped, &tokens),
         "ban" => admin::cmd_ban(ctx, sender, stripped, &tokens),
         "ban-ip" => admin::cmd_ban_ip(ctx, sender, stripped, &tokens),
         "pardon" => admin::cmd_pardon(ctx, args),
@@ -487,9 +523,10 @@ mod tests {
             })
             .unwrap(),
         );
-        let entities = EntityManager::with_game(players.clone(), world, game.clone());
+        let entities = EntityManager::with_game(players.clone(), world.clone(), game.clone());
         let ctx = CommandContext {
             config: Arc::new(Config::default()),
+            world,
             players,
             entities,
             game,
@@ -818,5 +855,488 @@ mod tests {
             PlayerCommand::Experience(crate::experience::XpAction::SetLevels(10))
         ));
         assert!(dispatch(&ctx, &lvl2, "xp set Alice -5 points").await[0].is_error);
+    }
+
+    fn join_player_at(
+        ctx: &CommandContext,
+        name: &str,
+        id_seed: u128,
+        game_mode: u8,
+        pos: [f64; 3],
+    ) -> (i32, Uuid, PacketReceiver, CommandReceiver) {
+        let entity_id = ctx.players.allocate_entity_id();
+        let uuid = Uuid::from_u128(id_seed);
+        let (pkt_rx, cmd_rx) = ctx
+            .players
+            .join_with_commands(
+                JoinInfo {
+                    entity_id,
+                    uuid,
+                    username: name.to_owned(),
+                    properties: Vec::new(),
+                    game_mode,
+                    x: pos[0],
+                    y: pos[1],
+                    z: pos[2],
+                    yaw: 0.0,
+                    pitch: 0.0,
+                },
+                None,
+            )
+            .unwrap();
+        (entity_id, uuid, pkt_rx, cmd_rx)
+    }
+
+    #[tokio::test]
+    async fn selector_parsing_and_resolution_sort_limit_distance_and_filters() {
+        let (ctx, _) = test_ctx();
+        let (alice_id, alice_uuid, _ap, _ac) =
+            join_player_at(&ctx, "Alice", 1, 0, [0.0, 65.0, 0.0]);
+        let (_bob_id, _, _bp, _bc) = join_player_at(&ctx, "Bob", 2, 1, [4.0, 65.0, 0.0]);
+        let (_carol_id, _, _cp, _cc) = join_player_at(&ctx, "Carol", 3, 0, [8.0, 65.0, 0.0]);
+        let cow_near = ctx.entities.spawn_mob(crate::mobs::MobKind::Cow, [2.0, 65.0, 0.0], true);
+        let cow_far = ctx.entities.spawn_mob(crate::mobs::MobKind::Cow, [12.0, 65.0, 0.0], true);
+        let item_id = ctx
+            .entities
+            .spawn_item(crate::inventory::ItemStack::new(1, 1), [5.0, 65.0, 0.0], [0.0; 3], 0)
+            .unwrap();
+
+        let sender = CommandSender::Player {
+            entity_id: alice_id,
+            uuid: alice_uuid,
+            username: "Alice".into(),
+            permission_level: 2,
+        };
+
+        // Distance range parser validation
+        assert!(selector::Selector::parse("@e[distance=-1..5]").is_err());
+        assert!(selector::Selector::parse("@e[distance=10..3]").is_err());
+        assert!(selector::Selector::parse("@e[limit=0]").is_err());
+        assert!(selector::Selector::parse("@e[sort=invalid]").is_err());
+        assert!(selector::Selector::parse("@z").is_err());
+
+        // @s matches self; console @s returns empty.
+        let s = selector::resolve_entities(&ctx, &sender, "@s").unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].entity_id(), alice_id);
+        assert!(selector::resolve_entities(&ctx, &CommandSender::Console, "@s").is_err());
+
+        // @p picks nearest player (Alice at distance 0); with x=9 picks Carol.
+        let p = selector::resolve_players(&ctx, &sender, Some("@p")).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].username, "Alice");
+        let p_near_9 = selector::resolve_players(&ctx, &sender, Some("@p[x=9,y=65,z=0]")).unwrap();
+        assert_eq!(p_near_9[0].username, "Carol");
+
+        // @a with sort=furthest and limit=2 -> Carol (8), Bob (4).
+        let furthest = selector::resolve_players(
+            &ctx,
+            &sender,
+            Some("@a[sort=furthest,limit=2]"),
+        )
+        .unwrap();
+        let names: Vec<&str> = furthest.iter().map(|p| p.username.as_str()).collect();
+        assert_eq!(names, vec!["Carol", "Bob"]);
+
+        // gamemode filter (positive and negated).
+        let creative = selector::resolve_players(&ctx, &sender, Some("@a[gamemode=creative]")).unwrap();
+        assert_eq!(creative.len(), 1);
+        assert_eq!(creative[0].username, "Bob");
+        let non_creative =
+            selector::resolve_players(&ctx, &sender, Some("@a[gamemode=!creative,sort=nearest]"))
+                .unwrap();
+        let names: Vec<&str> = non_creative.iter().map(|p| p.username.as_str()).collect();
+        assert_eq!(names, vec!["Alice", "Carol"]);
+
+        // distance ranges: ..5, 3..10, 5..
+        let within5 = selector::resolve_entities(&ctx, &sender, "@e[distance=..5,sort=nearest]").unwrap();
+        let ids5: Vec<i32> = within5.iter().map(|t| t.entity_id()).collect();
+        assert_eq!(ids5, vec![alice_id, cow_near, _bob_id, item_id]);
+
+        let mid = selector::resolve_entities(&ctx, &sender, "@e[distance=3..10,sort=nearest]").unwrap();
+        let ids_mid: Vec<i32> = mid.iter().map(|t| t.entity_id()).collect();
+        assert_eq!(ids_mid, vec![_bob_id, item_id, _carol_id]);
+
+        let far = selector::resolve_entities(&ctx, &sender, "@e[distance=5..,sort=nearest]").unwrap();
+        let ids_far: Vec<i32> = far.iter().map(|t| t.entity_id()).collect();
+        assert_eq!(ids_far, vec![item_id, _carol_id, cow_far]);
+
+        // type= and type=! (including items and mobs)
+        let cows = selector::resolve_entities(&ctx, &sender, "@e[type=minecraft:cow,sort=nearest]").unwrap();
+        assert_eq!(cows.iter().map(|t| t.entity_id()).collect::<Vec<_>>(), vec![cow_near, cow_far]);
+
+        let items_only = selector::resolve_entities(&ctx, &sender, "@e[type=item]").unwrap();
+        assert_eq!(items_only.len(), 1);
+        assert_eq!(items_only[0].entity_id(), item_id);
+
+        let non_players = selector::resolve_entities(&ctx, &sender, "@e[type=!player]").unwrap();
+        assert_eq!(non_players.len(), 3);
+
+        // name= and @r
+        let named = selector::resolve_players(&ctx, &sender, Some("@a[name=Bob]")).unwrap();
+        assert_eq!(named.len(), 1);
+        assert_eq!(named[0].username, "Bob");
+        let random_one = selector::resolve_players(&ctx, &sender, Some("@r")).unwrap();
+        assert_eq!(random_one.len(), 1);
+
+        // Player-only commands reject @e; single-entity slots reject @a.
+        assert!(selector::resolve_players(&ctx, &sender, Some("@e")).is_err());
+        assert!(selector::resolve_entity(&ctx, &sender, "@a").is_err());
+    }
+
+    #[tokio::test]
+    async fn selectors_plugged_into_commands_and_tab_suggestions() {
+        let (ctx, _) = test_ctx();
+        let (alice_id, alice_uuid, mut alice_pkt, mut alice_cmd) =
+            join_player_at(&ctx, "Alice", 1, 0, [0.0, 65.0, 0.0]);
+        let (_bob_id, _, mut bob_pkt, mut bob_cmd) =
+            join_player_at(&ctx, "Bob", 2, 0, [4.0, 65.0, 0.0]);
+        let cow_id = ctx.entities.spawn_mob(crate::mobs::MobKind::Cow, [3.0, 65.0, 0.0], true);
+        let item_id = ctx
+            .entities
+            .spawn_item(crate::inventory::ItemStack::new(1, 1), [2.0, 65.0, 0.0], [0.0; 3], 0)
+            .unwrap();
+        // Drain join packets.
+        while alice_pkt.try_recv().is_ok() {}
+        while bob_pkt.try_recv().is_ok() {}
+
+        let lvl2 = CommandSender::Player {
+            entity_id: alice_id,
+            uuid: alice_uuid,
+            username: "Alice".into(),
+            permission_level: 2,
+        };
+
+        // /gamemode @a
+        assert!(!dispatch(&ctx, &lvl2, "gamemode creative @a").await[0].is_error);
+        assert!(matches!(alice_cmd.try_recv().unwrap(), PlayerCommand::SetGameMode(GameMode::Creative)));
+        assert!(matches!(bob_cmd.try_recv().unwrap(), PlayerCommand::SetGameMode(GameMode::Creative)));
+
+        // /give @a stone 4
+        assert!(!dispatch(&ctx, &lvl2, "give @a stone 4").await[0].is_error);
+        assert!(matches!(alice_cmd.try_recv().unwrap(), PlayerCommand::Give { item_id: 1, count: 4 }));
+        assert!(matches!(bob_cmd.try_recv().unwrap(), PlayerCommand::Give { item_id: 1, count: 4 }));
+
+        // /clear @a
+        assert!(!dispatch(&ctx, &lvl2, "clear @a").await[0].is_error);
+        assert!(matches!(alice_cmd.try_recv().unwrap(), PlayerCommand::ClearInventory));
+        assert!(matches!(bob_cmd.try_recv().unwrap(), PlayerCommand::ClearInventory));
+
+        // /xp add @a 10 points
+        assert!(!dispatch(&ctx, &lvl2, "xp add @a 10 points").await[0].is_error);
+        assert!(matches!(
+            alice_cmd.try_recv().unwrap(),
+            PlayerCommand::Experience(crate::experience::XpAction::AddPoints(10))
+        ));
+        assert!(matches!(
+            bob_cmd.try_recv().unwrap(),
+            PlayerCommand::Experience(crate::experience::XpAction::AddPoints(10))
+        ));
+
+        // /msg @a hello
+        let out = dispatch(&ctx, &lvl2, "msg @a hello").await;
+        assert!(out.is_empty());
+        assert!(bob_pkt.try_recv().is_ok());
+
+        // /tp @e[type=cow] 20 70 30 moves the mob in EntityManager.
+        let out = dispatch(&ctx, &lvl2, "tp @e[type=cow] 20 70 30").await;
+        assert!(!out[0].is_error, "{}", out[0].plain);
+        assert_eq!(ctx.entities.get(cow_id).unwrap().pos, [20.0, 70.0, 30.0]);
+
+        // /kill @e[type=item] removes dropped item entity.
+        let out = dispatch(&ctx, &lvl2, "kill @e[type=item]").await;
+        assert!(!out[0].is_error, "{}", out[0].plain);
+        assert!(ctx.entities.get(item_id).is_none());
+
+        // Tab suggestions for @ selectors and selector options.
+        let (_, _, at_kill) = suggest(&ctx, &lvl2, "/kill @");
+        let kill_texts: Vec<&str> = at_kill.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(kill_texts, vec!["@a", "@e", "@p", "@r", "@s"]);
+
+        let (_, _, at_give) = suggest(&ctx, &lvl2, "/give @");
+        let give_texts: Vec<&str> = at_give.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(give_texts, vec!["@a", "@p", "@r", "@s"]);
+
+        let (start, len, opt_keys) = suggest(&ctx, &lvl2, "/kill @e[ty");
+        assert_eq!((start, len), (9, 2));
+        assert_eq!(opt_keys.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), vec!["type="]);
+
+        let (start, len, type_vals) = suggest(&ctx, &lvl2, "/kill @e[type=c");
+        assert_eq!((start, len), (14, 1));
+        assert_eq!(
+            type_vals.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+            vec!["chicken", "cow", "creeper"]
+        );
+
+        let (_, _, sort_vals) = suggest(&ctx, &lvl2, "/tp @a[sort=f");
+        assert_eq!(
+            sort_vals.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+            vec!["furthest"]
+        );
+    }
+
+    #[test]
+    fn brigadier_entity_parser_flags_match_command_semantics() {
+        use mc_protocol::play::ArgumentParser;
+
+        let nodes = build_command_tree(3);
+        let child_by_name = |parent: usize, target: &str| -> usize {
+            nodes[parent]
+                .children
+                .iter()
+                .copied()
+                .map(|i| i as usize)
+                .find(|&idx| match &nodes[idx].kind {
+                    CommandNodeKind::Literal { name } | CommandNodeKind::Argument { name, .. } => {
+                        name == target
+                    }
+                    CommandNodeKind::Root => false,
+                })
+                .unwrap_or_else(|| panic!("missing child '{target}' under node {parent}"))
+        };
+        let entity_flags = |idx: usize| -> (bool, bool) {
+            match &nodes[idx].kind {
+                CommandNodeKind::Argument {
+                    parser: ArgumentParser::Entity { single, players_only },
+                    ..
+                } => (*single, *players_only),
+                other => panic!("expected Entity argument at {idx}, got {other:?}"),
+            }
+        };
+
+        // Player-only multi-target commands: single=false, players_only=true (0x02)
+        for (cmd, path) in [
+            ("msg", vec!["targets"]),
+            ("gamemode", vec!["gamemode", "target"]),
+            ("give", vec!["targets"]),
+            ("clear", vec!["targets"]),
+            ("experience", vec!["add", "targets"]),
+            ("spawnpoint", vec!["targets"]),
+            ("tellraw", vec!["targets"]),
+            ("title", vec!["targets"]),
+            ("kick", vec!["targets"]),
+        ] {
+            let mut idx = child_by_name(0, cmd);
+            for step in path {
+                idx = child_by_name(idx, step);
+            }
+            assert_eq!(entity_flags(idx), (false, true), "wrong flags for /{cmd}");
+        }
+
+        // Entity multi-target commands: single=false, players_only=false (0x00)
+        let kill_targets = child_by_name(child_by_name(0, "kill"), "targets");
+        assert_eq!(entity_flags(kill_targets), (false, false));
+
+        let eff_give_targets = child_by_name(child_by_name(child_by_name(0, "effect"), "give"), "targets");
+        assert_eq!(entity_flags(eff_give_targets), (false, false));
+
+        // /tp: targets (multi entity: false, false) -> destination (single entity: true, false)
+        let tp = child_by_name(0, "tp");
+        assert_eq!(entity_flags(child_by_name(tp, "destination")), (true, false));
+        let tp_targets = child_by_name(tp, "targets");
+        assert_eq!(entity_flags(tp_targets), (false, false));
+        assert_eq!(entity_flags(child_by_name(tp_targets, "destination")), (true, false));
+
+        // New op-level-2 commands are hidden at level 0 and visible at level 2.
+        let lvl0 = build_command_tree(0);
+        let root0_names: Vec<&str> = lvl0[0]
+            .children
+            .iter()
+            .filter_map(|&i| match &lvl0[i as usize].kind {
+                CommandNodeKind::Literal { name } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        for cmd in [
+            "setblock",
+            "fill",
+            "effect",
+            "spawnpoint",
+            "setworldspawn",
+            "tellraw",
+            "title",
+        ] {
+            assert!(!root0_names.contains(&cmd), "{cmd} should be hidden at level 0");
+            let _ = child_by_name(0, cmd);
+        }
+    }
+
+    #[tokio::test]
+    async fn setblock_and_fill_modes_properties_and_volume_cap() {
+        let (ctx, _) = test_ctx();
+        let (alice_id, alice_uuid, _pkt, _cmd) =
+            join_player_at(&ctx, "Alice", 1, 1, [0.0, 70.0, 0.0]);
+        let lvl2 = CommandSender::Player {
+            entity_id: alice_id,
+            uuid: alice_uuid,
+            username: "Alice".into(),
+            permission_level: 2,
+        };
+
+        // Block state parsing with properties.
+        let (stairs_def, stairs_state) =
+            extra::parse_block_state("minecraft:oak_stairs[facing=east,half=top]").unwrap();
+        assert_eq!(stairs_def.name, "oak_stairs");
+        assert_eq!(stairs_def.prop_value(stairs_state, "facing"), Some("east"));
+        assert_eq!(stairs_def.prop_value(stairs_state, "half"), Some("top"));
+        assert!(extra::parse_block_state("minecraft:oak_stairs[nope=1]").is_err());
+        assert!(extra::parse_block_state("minecraft:oak_stairs[facing=up]").is_err());
+        assert!(extra::parse_block_state("minecraft:not_a_block").is_err());
+
+        // /setblock replace + keep + destroy
+        let out = dispatch(&ctx, &lvl2, "setblock 5 70 5 minecraft:oak_stairs[facing=east]").await;
+        assert!(!out[0].is_error, "{}", out[0].plain);
+        let placed = ctx.world.block_state_sync(5, 70, 5).unwrap();
+        assert_eq!(stairs_def.prop_value(placed, "facing"), Some("east"));
+
+        // keep refuses non-air
+        assert!(dispatch(&ctx, &lvl2, "setblock 5 70 5 stone keep").await[0].is_error);
+        // keep succeeds on air
+        assert!(!dispatch(&ctx, &lvl2, "setblock 6 70 5 stone keep").await[0].is_error);
+        assert_eq!(ctx.world.block_state_sync(6, 70, 5).unwrap(), crate::blocks::STONE);
+
+        // destroy drops item from previous block and sets new block
+        let before_entities = ctx.entities.len();
+        let out = dispatch(&ctx, &lvl2, "setblock 6 70 5 dirt destroy").await;
+        assert!(!out[0].is_error, "{}", out[0].plain);
+        assert_eq!(ctx.world.block_state_sync(6, 70, 5).unwrap(), crate::blocks::DIRT);
+        assert_eq!(ctx.entities.len(), before_entities + 1);
+
+        // /fill volume cap: 33 * 32 * 32 = 33792 > 32768
+        let err = dispatch(&ctx, &lvl2, "fill 0 70 0 32 101 31 stone").await;
+        assert!(err[0].is_error);
+        assert!(
+            err[0].plain.contains("32768") && err[0].plain.contains("33792"),
+            "unexpected cap message: {}",
+            err[0].plain
+        );
+
+        // /fill hollow on 3x3x3 box: 26 shell stone + 1 center air.
+        assert!(!dispatch(&ctx, &lvl2, "fill 10 70 10 12 72 12 dirt").await[0].is_error);
+        let out = dispatch(&ctx, &lvl2, "fill 10 70 10 12 72 12 stone hollow").await;
+        assert!(!out[0].is_error, "{}", out[0].plain);
+        assert_eq!(ctx.world.block_state_sync(10, 70, 10).unwrap(), crate::blocks::STONE);
+        assert_eq!(ctx.world.block_state_sync(11, 71, 11).unwrap(), crate::blocks::AIR);
+
+        // /fill outline preserves interior.
+        assert!(!dispatch(&ctx, &lvl2, "setblock 11 71 11 dirt").await[0].is_error);
+        let out = dispatch(&ctx, &lvl2, "fill 10 70 10 12 72 12 cobblestone outline").await;
+        assert!(!out[0].is_error, "{}", out[0].plain);
+        assert_eq!(ctx.world.block_state_sync(10, 70, 10).unwrap(), crate::blocks::COBBLESTONE);
+        assert_eq!(ctx.world.block_state_sync(11, 71, 11).unwrap(), crate::blocks::DIRT);
+
+        // /fill keep only fills air inside region.
+        assert!(!dispatch(&ctx, &lvl2, "setblock 11 71 11 air").await[0].is_error);
+        let out = dispatch(&ctx, &lvl2, "fill 10 70 10 12 72 12 glass keep").await;
+        assert!(!out[0].is_error, "{}", out[0].plain);
+        assert!(out[0].plain.contains("1 block"));
+        assert_eq!(ctx.world.block_state_sync(11, 71, 11).unwrap(), crate::blocks::GLASS);
+        assert_eq!(ctx.world.block_state_sync(10, 70, 10).unwrap(), crate::blocks::COBBLESTONE);
+
+        // /fill replace with filter
+        let out = dispatch(&ctx, &lvl2, "fill 10 70 10 12 72 12 dirt replace glass").await;
+        assert!(!out[0].is_error, "{}", out[0].plain);
+        assert!(out[0].plain.contains("1 block"));
+        assert_eq!(ctx.world.block_state_sync(11, 71, 11).unwrap(), crate::blocks::DIRT);
+    }
+
+    #[tokio::test]
+    async fn effect_spawnpoint_setworldspawn_tellraw_and_title_commands() {
+        use mc_protocol::play;
+
+        let (ctx, _) = test_ctx();
+        let (alice_id, alice_uuid, mut alice_pkt, mut alice_cmd) =
+            join_player_at(&ctx, "Alice", 1, 0, [10.0, 65.0, -5.0]);
+        let lvl2 = CommandSender::Player {
+            entity_id: alice_id,
+            uuid: alice_uuid,
+            username: "Alice".into(),
+            permission_level: 2,
+        };
+
+        // /effect give & clear
+        let out = dispatch(&ctx, &lvl2, "effect give @s speed 15 2 true").await;
+        assert!(!out[0].is_error, "{}", out[0].plain);
+        assert!(matches!(
+            alice_cmd.try_recv().unwrap(),
+            PlayerCommand::Effect(crate::effects::EffectCommand::Give {
+                effect: crate::effects::EffectType::Speed,
+                duration_ticks: 300,
+                amplifier: 2,
+                hide_particles: true,
+            })
+        ));
+
+        let out = dispatch(&ctx, &lvl2, "effect give @s minecraft:night_vision infinite").await;
+        assert!(!out[0].is_error, "{}", out[0].plain);
+        assert!(matches!(
+            alice_cmd.try_recv().unwrap(),
+            PlayerCommand::Effect(crate::effects::EffectCommand::Give {
+                effect: crate::effects::EffectType::NightVision,
+                duration_ticks: crate::effects::INFINITE_DURATION,
+                amplifier: 0,
+                hide_particles: false,
+            })
+        ));
+
+        let out = dispatch(&ctx, &lvl2, "effect clear @s speed").await;
+        assert!(!out[0].is_error, "{}", out[0].plain);
+        assert!(matches!(
+            alice_cmd.try_recv().unwrap(),
+            PlayerCommand::Effect(crate::effects::EffectCommand::Clear(Some(
+                crate::effects::EffectType::Speed
+            )))
+        ));
+
+        // /spawnpoint
+        let out = dispatch(&ctx, &lvl2, "spawnpoint @s 100 70 -50 90").await;
+        assert!(!out[0].is_error, "{}", out[0].plain);
+        match alice_cmd.try_recv().unwrap() {
+            PlayerCommand::SetSpawnPoint { pos, angle } => {
+                assert_eq!(pos, (100, 70, -50));
+                assert_eq!(angle, 90.0);
+            }
+            other => panic!("expected SetSpawnPoint, got {other:?}"),
+        }
+
+        // /setworldspawn updates world spawn and broadcasts spawn_position packet
+        let out = dispatch(&ctx, &lvl2, "setworldspawn 20 80 -10 180").await;
+        assert!(!out[0].is_error, "{}", out[0].plain);
+        let spawn = ctx.world.spawn_state();
+        assert_eq!((spawn.x, spawn.y, spawn.z, spawn.yaw), (20.5, 80.0, -9.5, 180.0));
+        assert_eq!(alice_pkt.try_recv().unwrap().id, play::SERVER_SPAWN_POSITION_ID);
+
+        // /tellraw sends JSON -> NBT system chat
+        let out = dispatch(&ctx, &lvl2, r#"tellraw @a {"text":"Hello!","color":"gold","bold":true}"#).await;
+        assert!(out.is_empty());
+        let pkt = alice_pkt.try_recv().unwrap();
+        assert_eq!(pkt.id, play::SERVER_SYSTEM_CHAT_ID);
+        assert!(pkt.payload.windows(b"Hello!".len()).any(|w| w == b"Hello!"));
+        assert!(pkt.payload.windows(b"gold".len()).any(|w| w == b"gold"));
+
+        // /title subcommands
+        assert!(!dispatch(&ctx, &lvl2, r#"title @s title {"text":"Boss"}"#).await[0].is_error);
+        assert_eq!(alice_pkt.try_recv().unwrap().id, play::SERVER_SET_TITLE_TEXT_ID);
+
+        assert!(!dispatch(&ctx, &lvl2, r#"title @s subtitle "Approaches""#).await[0].is_error);
+        assert_eq!(alice_pkt.try_recv().unwrap().id, play::SERVER_SET_TITLE_SUBTITLE_ID);
+
+        assert!(!dispatch(&ctx, &lvl2, r#"title @s actionbar {"text":"Watch out"}"#).await[0].is_error);
+        assert_eq!(alice_pkt.try_recv().unwrap().id, play::SERVER_ACTION_BAR_ID);
+
+        assert!(!dispatch(&ctx, &lvl2, "title @s times 10 2s 20t").await[0].is_error);
+        let times_pkt = alice_pkt.try_recv().unwrap();
+        assert_eq!(times_pkt.id, play::SERVER_SET_TITLE_TIME_ID);
+        assert_eq!(times_pkt.payload, play::encode_set_title_time(10, 40, 20));
+
+        assert!(!dispatch(&ctx, &lvl2, "title @s clear").await[0].is_error);
+        let clear_pkt = alice_pkt.try_recv().unwrap();
+        assert_eq!(clear_pkt.id, play::SERVER_CLEAR_TITLES_ID);
+        assert_eq!(clear_pkt.payload, vec![0]);
+
+        assert!(!dispatch(&ctx, &lvl2, "title @s reset").await[0].is_error);
+        let reset_pkt = alice_pkt.try_recv().unwrap();
+        assert_eq!(reset_pkt.id, play::SERVER_CLEAR_TITLES_ID);
+        assert_eq!(reset_pkt.payload, vec![1]);
     }
 }
