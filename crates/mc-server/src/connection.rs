@@ -468,6 +468,12 @@ async fn handle_play(
     transport
         .write_frame(commands_pkt.id, &commands_pkt.payload)
         .await?;
+    transport
+        .write_frame(
+            play::SERVER_SET_EXPERIENCE_ID,
+            &play::encode_set_experience(state.xp_progress, state.xp_level, state.xp_total),
+        )
+        .await?;
     info!(username = profile.username, uuid = %profile.uuid, "entered play state");
 
     let keep_alive_interval =
@@ -500,6 +506,8 @@ async fn handle_play(
     let mut active_dig = None;
     let mut interaction = crate::interact::Interaction::default();
     let mut sent_pose = (false, false);
+    let mut sleeping_bed: Option<(i32, i32, i32)> = None;
+    let mut sleep_ticks: u16 = 0;
     let mut spam_limiter = chat::SpamLimiter::default();
     let (mut outbound, mut control_rx) = players.join_with_commands(
         JoinInfo {
@@ -641,6 +649,11 @@ async fn handle_play(
                         }
                         PlayerCommand::Kill => {
                             if state.health > 0.0 {
+                                if let Some(head) = sleeping_bed.take() {
+                                    sleep_ticks = 0;
+                                    crate::beds::set_bed_occupied(&world, &players, head, false);
+                                    players.set_sleeping(entity_id, None);
+                                }
                                 state.health = 0.0;
                                 transport
                                     .write_frame(
@@ -648,6 +661,19 @@ async fn handle_play(
                                         &play::encode_health(state.health, state.food, state.saturation),
                                     )
                                     .await?;
+                                let sound = crate::sounds::player_death_packet_and_broadcast(
+                                    &players,
+                                    [state.x, state.y, state.z],
+                                    entity_id,
+                                );
+                                transport.write_frame(sound.id, &sound.payload).await?;
+                                handle_death_xp(
+                                    transport,
+                                    &entities,
+                                    &mut state,
+                                    game.snapshot().rules.keep_inventory(),
+                                )
+                                .await?;
                                 let death_nbt = chat::death_component(
                                     &profile.username,
                                     "death.attack.genericKill",
@@ -676,6 +702,11 @@ async fn handle_play(
                             let now = crate::combat::now_tick();
                             if state.health > 0.0 && matches!(state.game_mode, 0 | 2) {
                                 if let Some(extra) = hurt_timer.try_hurt(now, amount) {
+                                    if let Some(head) = sleeping_bed.take() {
+                                        sleep_ticks = 0;
+                                        crate::beds::set_bed_occupied(&world, &players, head, false);
+                                        players.set_sleeping(entity_id, None);
+                                    }
                                     let (armor, toughness) = crate::combat::worn_armor(&state.inventory);
                                     let dealt = if source == crate::combat::DamageSource::EnderPearl {
                                         extra
@@ -711,6 +742,19 @@ async fn handle_play(
                                         )
                                         .await?;
                                     if state.health <= 0.0 {
+                                        let sound = crate::sounds::player_death_packet_and_broadcast(
+                                    &players,
+                                    [state.x, state.y, state.z],
+                                    entity_id,
+                                );
+                                transport.write_frame(sound.id, &sound.payload).await?;
+                                        handle_death_xp(
+                                            transport,
+                                            &entities,
+                                            &mut state,
+                                            game.snapshot().rules.keep_inventory(),
+                                        )
+                                        .await?;
                                         let death_text = match (&attacker, source) {
                                             (Some(attacker), crate::combat::DamageSource::Arrow) => Text::translate(
                                                 "death.attack.arrow",
@@ -758,7 +802,54 @@ async fn handle_play(
                                             );
                                         }
                                         active_dig = None;
+                                    } else {
+                                        crate::sounds::play_player_hurt(&players, [state.x, state.y, state.z]);
                                     }
+                                }
+                            }
+                        }
+                        PlayerCommand::Experience(action) => {
+                            let leveled = crate::experience::apply_action(&mut state, action);
+                            transport
+                                .write_frame(
+                                    play::SERVER_SET_EXPERIENCE_ID,
+                                    &play::encode_set_experience(
+                                        state.xp_progress,
+                                        state.xp_level,
+                                        state.xp_total,
+                                    ),
+                                )
+                                .await?;
+                            if leveled {
+                                crate::sounds::play_level_up(&players, [state.x, state.y, state.z]);
+                            }
+                        }
+                        PlayerCommand::WakeUp => {
+                            if let Some(head) = sleeping_bed.take() {
+                                sleep_ticks = 0;
+                                crate::beds::set_bed_occupied(&world, &players, head, false);
+                                players.set_sleeping(entity_id, None);
+                                if let Some(pos) = crate::beds::find_respawn_position(&world, head) {
+                                    state.x = pos[0];
+                                    state.y = pos[1];
+                                    state.z = pos[2];
+                                    fall_distance = 0.0;
+                                    let position = play::PlayerPosition {
+                                        teleport_id: next_teleport,
+                                        x: state.x,
+                                        y: state.y,
+                                        z: state.z,
+                                        yaw: state.yaw,
+                                        pitch: state.pitch,
+                                    };
+                                    transport
+                                        .write_frame(play::SERVER_POSITION_ID, &position.encode())
+                                        .await?;
+                                    pending_teleport = Some(next_teleport);
+                                    next_teleport = next_teleport.wrapping_add(1).max(1);
+                                    players.teleport(
+                                        entity_id, state.x, state.y, state.z, state.yaw, state.pitch,
+                                    );
                                 }
                             }
                         }
@@ -822,21 +913,87 @@ async fn handle_play(
                             )
                             .await?;
                         sync_inventory_slot(transport, &state, slot).await?;
+                        crate::sounds::play_eat_burp(&players, [state.x, state.y + 1.5, state.z]);
                     }
                     if state.health > 0.0 && state.game_mode != 3 {
                         let position = [state.x, state.y, state.z];
                         for slot in entities.pickup(entity_id, position, &mut state.inventory) {
                             sync_inventory_slot(transport, &state, slot).await?;
                         }
+                        let gained_xp = entities.pickup_xp(entity_id, position);
+                        if gained_xp > 0 {
+                            let leveled = crate::experience::add_points(&mut state, gained_xp);
+                            transport
+                                .write_frame(
+                                    play::SERVER_SET_EXPERIENCE_ID,
+                                    &play::encode_set_experience(
+                                        state.xp_progress,
+                                        state.xp_level,
+                                        state.xp_total,
+                                    ),
+                                )
+                                .await?;
+                            crate::sounds::play_xp_pickup(&players, position);
+                            if leveled {
+                                crate::sounds::play_level_up(&players, position);
+                            }
+                        }
                     }
+                    if let Some(head) = sleeping_bed {
+                        let level_now = game.snapshot();
+                        let still_valid = state.health > 0.0
+                            && crate::beds::can_sleep_now(&level_now)
+                            && world
+                                .block_state(head.0, head.1, head.2)
+                                .await
+                                .is_ok_and(crate::beds::is_bed_state);
+                        if !still_valid {
+                            sleeping_bed = None;
+                            sleep_ticks = 0;
+                            crate::beds::set_bed_occupied(&world, &players, head, false);
+                            players.set_sleeping(entity_id, None);
+                        } else {
+                            sleep_ticks = sleep_ticks.saturating_add(1);
+                            if sleep_ticks >= crate::beds::SLEEP_SKIP_TICKS {
+                                crate::beds::try_skip_night(&players, &game);
+                            }
+                        }
+                    }
+                    let health_before_tick = state.health;
                     let update = survival::tick(&mut state, survival::SurvivalRules::from(&game.snapshot()));
                     if update.sync_health {
                         transport.write_frame(
                             play::SERVER_UPDATE_HEALTH_ID,
                             &play::encode_health(state.health, state.food, state.saturation),
                         ).await?;
+                        if state.health < health_before_tick && state.health > 0.0 {
+                            crate::sounds::play_player_hurt(&players, [state.x, state.y, state.z]);
+                            if let Some(head) = sleeping_bed.take() {
+                                sleep_ticks = 0;
+                                crate::beds::set_bed_occupied(&world, &players, head, false);
+                                players.set_sleeping(entity_id, None);
+                            }
+                        }
                     }
                     if update.died {
+                        if let Some(head) = sleeping_bed.take() {
+                            sleep_ticks = 0;
+                            crate::beds::set_bed_occupied(&world, &players, head, false);
+                            players.set_sleeping(entity_id, None);
+                        }
+                        let sound = crate::sounds::player_death_packet_and_broadcast(
+                            &players,
+                            [state.x, state.y, state.z],
+                            entity_id,
+                        );
+                        transport.write_frame(sound.id, &sound.payload).await?;
+                        handle_death_xp(
+                            transport,
+                            &entities,
+                            &mut state,
+                            game.snapshot().rules.keep_inventory(),
+                        )
+                        .await?;
                         let death_nbt =
                             chat::death_component(&profile.username, "death.attack.starve")
                                 .to_nbt();
@@ -1020,9 +1177,16 @@ async fn handle_play(
                             return Err(CodecError::InvalidValue("entity action targets another entity").into());
                         }
                         match action.action {
+                            0 => {
+                                if let Some(head) = sleeping_bed.take() {
+                                    sleep_ticks = 0;
+                                    crate::beds::set_bed_occupied(&world, &players, head, false);
+                                    players.set_sleeping(entity_id, None);
+                                }
+                            }
                             1 => sprinting = !sneaking && state.food > 6,
                             2 => sprinting = false,
-                            0 | 3 | 4 | 5 | 6 => {}
+                            3 | 4 | 5 | 6 => {}
                             _ => unreachable!("validated entity action"),
                         }
                     } else if frame.id == play::CLIENT_PLAYER_INPUT_ID {
@@ -1050,6 +1214,7 @@ async fn handle_play(
                                     origin,
                                     vel,
                                 );
+                                crate::sounds::play_bow_shoot(&players, origin, release.power);
                                 if let Some(slot) = release.consumed_slot {
                                     sync_inventory_slot(transport, &state, slot).await?;
                                 }
@@ -1065,10 +1230,44 @@ async fn handle_play(
                                 0
                             };
                             handle_block_dig(transport, &world, &entities, &mut state, &mut active_dig, dig).await?;
-                            if crate::furnace::kind_of_state(removed_state).is_some()
-                                && world.block_state(dig.x, dig.y, dig.z).await.is_ok_and(|now| now == terrain::AIR)
-                            {
-                                crate::furnace::drop_contents(&furnace_store, &entities, (dig.x, dig.y, dig.z));
+                            let broke_block = removed_state != terrain::AIR
+                                && world
+                                    .block_state(dig.x, dig.y, dig.z)
+                                    .await
+                                    .is_ok_and(|now| now == terrain::AIR);
+                            if broke_block {
+                                crate::sounds::play_block_break(
+                                    &players,
+                                    removed_state,
+                                    dig.x,
+                                    dig.y,
+                                    dig.z,
+                                    entity_id,
+                                );
+                                if dig.status == 2 && state.game_mode != 1 {
+                                    let held = state.inventory.selected_slot().item_id;
+                                    if let Some(block) = crate::blocks::by_state(removed_state) {
+                                        if crate::blocks::can_harvest(block, held) {
+                                            let xp = crate::experience::roll_ore_xp(
+                                                block.name,
+                                                &mut rand::thread_rng(),
+                                            );
+                                            if xp > 0 {
+                                                entities.spawn_xp_orbs(
+                                                    [
+                                                        f64::from(dig.x) + 0.5,
+                                                        f64::from(dig.y) + 0.5,
+                                                        f64::from(dig.z) + 0.5,
+                                                    ],
+                                                    xp,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                if crate::furnace::kind_of_state(removed_state).is_some() {
+                                    crate::furnace::drop_contents(&furnace_store, &entities, (dig.x, dig.y, dig.z));
+                                }
                             }
                             broadcast_block(&players, &world, entity_id, dig.x, dig.y, dig.z).await;
                         }
@@ -1093,6 +1292,8 @@ async fn handle_play(
                                         &play::encode_sequence(place.sequence),
                                     )
                                     .await?;
+                                let (sx, sy, sz, sstate) = changed[0];
+                                crate::sounds::play_block_interact(&players, sstate, sx, sy, sz);
                                 for (x, y, z, block_state) in changed {
                                     transport
                                         .write_frame(
@@ -1114,8 +1315,65 @@ async fn handle_play(
                                 }
                                 continue;
                             }
+                            match crate::beds::try_use_bed(
+                                &world,
+                                &players,
+                                &entities,
+                                &game,
+                                state.respawn_pos,
+                                place.x,
+                                place.y,
+                                place.z,
+                            ) {
+                                crate::beds::SleepAttempt::Started {
+                                    head,
+                                    respawn_updated,
+                                } => {
+                                    transport
+                                        .write_frame(
+                                            play::SERVER_ACKNOWLEDGE_DIGGING_ID,
+                                            &play::encode_sequence(place.sequence),
+                                        )
+                                        .await?;
+                                    if respawn_updated {
+                                        state.respawn_pos = Some(head);
+                                        let pkt = crate::beds::chat_translate(crate::beds::MSG_SET_SPAWN);
+                                        transport.write_frame(pkt.id, &pkt.payload).await?;
+                                    }
+                                    sleeping_bed = Some(head);
+                                    sleep_ticks = 0;
+                                    crate::beds::set_bed_occupied(&world, &players, head, true);
+                                    players.set_sleeping(entity_id, Some(head));
+                                    continue;
+                                }
+                                crate::beds::SleepAttempt::Blocked {
+                                    reason_key,
+                                    head,
+                                    respawn_updated,
+                                } => {
+                                    transport
+                                        .write_frame(
+                                            play::SERVER_ACKNOWLEDGE_DIGGING_ID,
+                                            &play::encode_sequence(place.sequence),
+                                        )
+                                        .await?;
+                                    if respawn_updated {
+                                        state.respawn_pos = Some(head);
+                                        let pkt = crate::beds::chat_translate(crate::beds::MSG_SET_SPAWN);
+                                        transport.write_frame(pkt.id, &pkt.payload).await?;
+                                    }
+                                    let pkt = crate::beds::action_bar_translate(reason_key);
+                                    transport.write_frame(pkt.id, &pkt.payload).await?;
+                                    continue;
+                                }
+                                crate::beds::SleepAttempt::NotABed => {}
+                            }
                         }
-                        let changed = handle_block_place(transport, &world, &mut state, place).await?;
+                        let (changed, placed_sound) =
+                            handle_block_place(transport, &world, &mut state, place).await?;
+                        if let Some((px, py, pz, pstate)) = placed_sound {
+                            crate::sounds::play_block_place(&players, pstate, px, py, pz, entity_id);
+                        }
                         for (x, y, z) in changed {
                             broadcast_block(&players, &world, entity_id, x, y, z).await;
                         }
@@ -1149,6 +1407,10 @@ async fn handle_play(
                     } else if frame.id == play::CLIENT_CONTAINER_CLICK_ID {
                         containers.handle_click(transport, &mut state, &frame.payload).await?;
                         throw_container_drops(&entities, &state, &mut containers);
+                        let furnace_xp = containers.take_earned_xp();
+                        if furnace_xp > 0 {
+                            entities.spawn_xp_orbs([state.x, state.y + 0.5, state.z], furnace_xp);
+                        }
                     } else if frame.id == play::CLIENT_CONTAINER_CLOSE_ID {
                         containers.handle_close(transport, &mut state, &frame.payload).await?;
                     } else if frame.id == play::CLIENT_SET_CREATIVE_SLOT_ID {
@@ -1194,8 +1456,29 @@ async fn handle_play(
                                 play::SERVER_UPDATE_HEALTH_ID,
                                 &play::encode_health(state.health, state.food, state.saturation),
                             ).await?;
+                            if state.health > 0.0 {
+                                crate::sounds::play_player_hurt(&players, [state.x, state.y, state.z]);
+                            }
                         }
                         if update.died {
+                            if let Some(head) = sleeping_bed.take() {
+                                sleep_ticks = 0;
+                                crate::beds::set_bed_occupied(&world, &players, head, false);
+                                players.set_sleeping(entity_id, None);
+                            }
+                            let sound = crate::sounds::player_death_packet_and_broadcast(
+                            &players,
+                            [state.x, state.y, state.z],
+                            entity_id,
+                        );
+                        transport.write_frame(sound.id, &sound.payload).await?;
+                            handle_death_xp(
+                                transport,
+                                &entities,
+                                &mut state,
+                                game.snapshot().rules.keep_inventory(),
+                            )
+                            .await?;
                             let death_nbt = chat::death_component(
                                 &profile.username,
                                 "death.fell.accident.generic",
@@ -1323,6 +1606,9 @@ async fn handle_play(
         }
     }
     .await;
+    if let Some(head) = sleeping_bed.take() {
+        crate::beds::set_bed_occupied(&world, &players, head, false);
+    }
     if players.leave(entity_id) {
         chat::broadcast_leave(&players, &profile.username);
     }
@@ -1366,6 +1652,32 @@ async fn broadcast_block(
     }
 }
 
+async fn handle_death_xp(
+    transport: &mut ServerTransport,
+    entities: &crate::entities::EntityManager,
+    state: &mut PlayerState,
+    keep_inventory: bool,
+) -> Result<(), ConnectionError> {
+    if keep_inventory {
+        return Ok(());
+    }
+    let had_xp = state.xp_level > 0 || state.xp_total > 0 || state.xp_progress > 0.0;
+    let drop = crate::experience::death_drop_xp(state.xp_level);
+    if drop > 0 {
+        entities.spawn_xp_orbs([state.x, state.y + 0.5, state.z], drop);
+    }
+    crate::experience::reset(state);
+    if had_xp {
+        transport
+            .write_frame(
+                play::SERVER_SET_EXPERIENCE_ID,
+                &play::encode_set_experience(0.0, 0, 0),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 async fn handle_respawn(
     transport: &mut ServerTransport,
     world: &Arc<World>,
@@ -1379,8 +1691,22 @@ async fn handle_respawn(
     let previous = state.clone();
     *state = world.spawn_state();
     state.game_mode = previous.game_mode;
+    let mut missing_bed = false;
+    if let Some(head) = previous.respawn_pos {
+        if let Some(pos) = crate::beds::find_respawn_position(world, head) {
+            state.x = pos[0];
+            state.y = pos[1];
+            state.z = pos[2];
+            state.respawn_pos = Some(head);
+        } else {
+            missing_bed = true;
+        }
+    }
     if keep_inventory {
         state.inventory = previous.inventory;
+        state.xp_level = previous.xp_level;
+        state.xp_progress = previous.xp_progress;
+        state.xp_total = previous.xp_total;
     }
     let mut login = login.clone();
     login.game_mode = state.game_mode as i8;
@@ -1414,6 +1740,12 @@ async fn handle_respawn(
             &play::encode_health(state.health, state.food, state.saturation),
         )
         .await?;
+    transport
+        .write_frame(
+            play::SERVER_SET_EXPERIENCE_ID,
+            &play::encode_set_experience(state.xp_progress, state.xp_level, state.xp_total),
+        )
+        .await?;
     container::send_inventory(transport, &state.inventory).await?;
     let position = play::PlayerPosition {
         teleport_id,
@@ -1437,7 +1769,12 @@ async fn handle_respawn(
         (state.x.floor() as i32).div_euclid(16),
         (state.z.floor() as i32).div_euclid(16),
     );
-    update_chunks(transport, center, world, view_distance, loaded_chunks).await
+    update_chunks(transport, center, world, view_distance, loaded_chunks).await?;
+    if missing_bed {
+        let pkt = crate::beds::chat_translate(crate::beds::MSG_SPAWN_NOT_VALID);
+        transport.write_frame(pkt.id, &pkt.payload).await?;
+    }
+    Ok(())
 }
 
 fn drop_held_item(entities: &crate::entities::EntityManager, player: &mut PlayerState, all: bool) {
@@ -1541,13 +1878,14 @@ async fn handle_block_dig(
     Ok(())
 }
 
-/// Places the held block item; returns every position whose block may have changed.
+/// Places the held block item; returns every position whose block may have changed
+/// plus the placed `(x, y, z, state)` when placement succeeded (for sounds).
 async fn handle_block_place(
     transport: &mut ServerTransport,
     world: &Arc<World>,
     player: &mut PlayerState,
     place: play::BlockPlace,
-) -> Result<Vec<(i32, i32, i32)>, ConnectionError> {
+) -> Result<(Vec<(i32, i32, i32)>, Option<(i32, i32, i32, u32)>), ConnectionError> {
     let clicked_state = world.block_state(place.x, place.y, place.z).await?;
     // Clicking a replaceable block (grass, water, snow) places into it directly.
     let (target_x, target_y, target_z) = if place.inside_block || crate::blocks::is_replaceable(clicked_state)
@@ -1654,7 +1992,8 @@ async fn handle_block_place(
     if allowed {
         sync_inventory_slot(transport, player, player.inventory.selected_index()).await?;
     }
-    Ok(changed)
+    let placed_sound = allowed.then_some((target_x, target_y, target_z, current));
+    Ok((changed, placed_sound))
 }
 
 fn block_intersects_player(block: (i32, i32, i32), x: f64, y: f64, z: f64) -> bool {
@@ -2641,6 +2980,8 @@ mod tests {
                 play::SERVER_SYSTEM_CHAT_ID
                 | play::SERVER_PLAYER_INFO_ID
                 | play::SERVER_UPDATE_TIME_ID
+                | play::SERVER_SET_EXPERIENCE_ID
+                | play::SERVER_SOUND_EFFECT_ID
                 | 0x01 | 0x51 | 0x61 // Spawn Entity, head rotation, metadata (players already online)
                 | play::SERVER_GAME_EVENT_ID => continue,
                 other => panic!("unexpected packet before keep-alive: {other}"),
@@ -2752,7 +3093,10 @@ mod tests {
             let frame = client.read_frame().await.unwrap().unwrap();
             if !matches!(
                 frame.id,
-                play::SERVER_UPDATE_TIME_ID | play::SERVER_PLAYER_INFO_ID
+                play::SERVER_UPDATE_TIME_ID
+                    | play::SERVER_PLAYER_INFO_ID
+                    | play::SERVER_SET_EXPERIENCE_ID
+                    | play::SERVER_SOUND_EFFECT_ID
             ) {
                 return frame;
             }

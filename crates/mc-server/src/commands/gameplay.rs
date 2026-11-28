@@ -431,6 +431,55 @@ pub fn cmd_summon(
     ))])
 }
 
+pub fn cmd_experience(
+    ctx: &CommandContext,
+    sender: &CommandSender,
+    args: &[parser::Token],
+) -> CommandOutput {
+    if args.len() != 3 && args.len() != 4 {
+        return Err("Usage: /experience <add|set> <player> <amount> [points|levels]".into());
+    }
+    let sub = args[0].value.to_ascii_lowercase();
+    if !matches!(sub.as_str(), "add" | "set") {
+        return Err(format!(
+            "Unknown experience subcommand '{}' (expected add or set)",
+            args[0].value
+        ));
+    }
+    let target = resolve_target(ctx, sender, Some(&args[1].value))?;
+    let amount = parser::parse_i32(&args[2].value).map_err(|e| e.to_string())?;
+    let unit = match args.get(3).map(|t| t.value.to_ascii_lowercase()) {
+        None => "points".to_owned(),
+        Some(u) if u == "points" || u == "levels" => u,
+        Some(other) => {
+            return Err(format!(
+                "Unknown experience unit '{other}' (expected points or levels)"
+            ));
+        }
+    };
+    if sub == "set" && amount < 0 {
+        return Err("Experience amount must not be negative when using set".into());
+    }
+    let action = match (sub.as_str(), unit.as_str()) {
+        ("add", "points") => crate::experience::XpAction::AddPoints(amount),
+        ("add", "levels") => crate::experience::XpAction::AddLevels(amount),
+        ("set", "points") => crate::experience::XpAction::SetPoints(amount),
+        _ => crate::experience::XpAction::SetLevels(amount),
+    };
+    if !ctx
+        .players
+        .send_command(target.entity_id, PlayerCommand::Experience(action))
+    {
+        return Err("No player was found".into());
+    }
+    let msg = if sub == "add" {
+        format!("Gave {amount} experience {unit} to {}", target.username)
+    } else {
+        format!("Set {amount} experience {unit} on {}", target.username)
+    };
+    Ok(vec![Feedback::ok(msg)])
+}
+
 fn title_case(s: &str) -> String {
     let mut chars = s.chars();
     match chars.next() {

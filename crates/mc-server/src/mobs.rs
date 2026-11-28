@@ -1197,6 +1197,7 @@ mod tests {
             on_ground: true,
             sneaking: false,
             sprinting: false,
+            sleeping: None,
         }
     }
 

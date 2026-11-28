@@ -41,11 +41,13 @@ use uuid::Uuid;
 
 use crate::{
     combat::DamageSource,
+    experience,
     game_state::{GameState, LevelState},
     inventory::{Inventory, ItemStack},
     mobs::{self, MobKind, MobState},
     players::{Packet, PlayerCommand, PlayerRegistry},
     projectiles::{self, ProjectileEffect, ProjectileKind, ProjectileState, TargetBox},
+    sounds,
     world::World,
 };
 
@@ -91,6 +93,10 @@ pub enum EntityKind {
         age: u32,
     },
     Projectile(ProjectileState),
+    ExperienceOrb {
+        value: i32,
+        age: u32,
+    },
 }
 
 impl EntityKind {
@@ -100,6 +106,7 @@ impl EntityKind {
             EntityKind::Mob(mob) => mob.kind.type_id(),
             EntityKind::FallingBlock { .. } => FALLING_BLOCK_ENTITY_TYPE,
             EntityKind::Projectile(proj) => proj.kind.type_id(),
+            EntityKind::ExperienceOrb { .. } => experience::EXPERIENCE_ORB_ENTITY_TYPE,
         }
     }
 
@@ -117,6 +124,7 @@ impl EntityKind {
             EntityKind::Mob(mob) => mob.kind.half_width(),
             EntityKind::FallingBlock { .. } => FALLING_BLOCK_HALF_WIDTH,
             EntityKind::Projectile(proj) => proj.kind.half_width(),
+            EntityKind::ExperienceOrb { .. } => experience::ORB_HALF_WIDTH,
         }
     }
 
@@ -126,6 +134,7 @@ impl EntityKind {
             EntityKind::Mob(mob) => mob.kind.height(),
             EntityKind::FallingBlock { .. } => FALLING_BLOCK_HEIGHT,
             EntityKind::Projectile(proj) => proj.kind.height(),
+            EntityKind::ExperienceOrb { .. } => experience::ORB_HEIGHT,
         }
     }
 
@@ -133,7 +142,9 @@ impl EntityKind {
         match self {
             EntityKind::Item { .. } => DEFAULT_ITEM_HEALTH,
             EntityKind::Mob(mob) => mob.kind.max_health(),
-            EntityKind::FallingBlock { .. } | EntityKind::Projectile(_) => 1.0,
+            EntityKind::FallingBlock { .. }
+            | EntityKind::Projectile(_)
+            | EntityKind::ExperienceOrb { .. } => 1.0,
         }
     }
 }
@@ -638,6 +649,32 @@ impl EntityManager {
         id
     }
 
+    /// Spawns a single experience orb entity with `value`. Returns its entity id.
+    pub fn spawn_xp_orb(&self, pos: [f64; 3], vel: [f64; 3], value: i32) -> i32 {
+        self.spawn(
+            EntityKind::ExperienceOrb {
+                value: value.max(1),
+                age: 0,
+            },
+            pos,
+            vel,
+        )
+    }
+
+    /// Splits `total_xp` into vanilla experience orb sizes and spawns them around `pos`.
+    pub fn spawn_xp_orbs(&self, pos: [f64; 3], total_xp: i32) -> Vec<i32> {
+        let mut ids = Vec::new();
+        for value in experience::split_orb_values(total_xp) {
+            let vel = [
+                (rand::random::<f64>() - 0.5) * 0.2,
+                rand::random::<f64>() * 0.2,
+                (rand::random::<f64>() - 0.5) * 0.2,
+            ];
+            ids.push(self.spawn_xp_orb(pos, vel, value));
+        }
+        ids
+    }
+
     pub fn is_dying(&self, id: i32) -> bool {
         self.lock()
             .entities
@@ -736,7 +773,10 @@ impl EntityManager {
     /// Items are removed immediately; mobs enter a ~20-tick death animation and
     /// drop their loot as item entities.
     pub fn damage(&self, id: i32, amount: f32) -> bool {
-        let loot_spawn: Option<([f64; 3], Vec<ItemStack>)> = {
+        let (mob_sound, loot_spawn): (
+            Option<(MobKind, [f64; 3], bool)>,
+            Option<([f64; 3], Vec<ItemStack>, i32)>,
+        ) = {
             let mut inner = self.lock();
             let Some(entity) = inner.entities.get_mut(&id) else {
                 return false;
@@ -758,10 +798,13 @@ impl EntityManager {
                     let meta = mobs::encode_health_metadata(id, entity.health);
                     let viewers: Vec<i32> = entity.viewers.iter().copied().collect();
                     let died = entity.health <= 0.0;
+                    let sound = Some((mob.kind, entity.pos, died));
                     let result = if died {
                         entity.dying_ticks = Some(mobs::DEATH_REMOVE_TICKS);
-                        let drops = mobs::roll_loot(mob.kind, &mut rand::thread_rng());
-                        Some((entity.pos, drops))
+                        let mut rng = rand::thread_rng();
+                        let drops = mobs::roll_loot(mob.kind, &mut rng);
+                        let xp = experience::mob_xp(mob.kind, &mut rng);
+                        Some((entity.pos, drops, xp))
                     } else {
                         mob.on_hurt(&mut rand::thread_rng());
                         None
@@ -772,15 +815,22 @@ impl EntityManager {
                             Packet::new(play::SERVER_ENTITY_METADATA_ID, meta.clone()),
                         );
                     }
-                    if !died {
-                        return false;
-                    }
-                    result
+                    (sound, result)
                 }
-                EntityKind::FallingBlock { .. } | EntityKind::Projectile(_) => return false,
+                EntityKind::FallingBlock { .. }
+                | EntityKind::Projectile(_)
+                | EntityKind::ExperienceOrb { .. } => return false,
             }
         };
-        if let Some((pos, drops)) = loot_spawn {
+        if let Some((kind, pos, died)) = mob_sound {
+            if died {
+                sounds::play_mob_death(&self.players, kind, pos);
+            } else {
+                sounds::play_mob_hurt(&self.players, kind, pos);
+                return false;
+            }
+        }
+        if let Some((pos, drops, xp)) = loot_spawn {
             for stack in drops {
                 let vel = [
                     (rand::random::<f64>() - 0.5) * 0.2,
@@ -788,6 +838,9 @@ impl EntityManager {
                     (rand::random::<f64>() - 0.5) * 0.2,
                 ];
                 self.spawn_item(stack, [pos[0], pos[1] + 0.3, pos[2]], vel, 10);
+            }
+            if xp > 0 {
+                self.spawn_xp_orbs([pos[0], pos[1] + 0.3, pos[2]], xp);
             }
         }
         true
@@ -837,75 +890,117 @@ impl EntityManager {
     /// Returns the window slots that changed (the caller resyncs them to the client).
     pub fn pickup(&self, collector: i32, pos: [f64; 3], inventory: &mut Inventory) -> Vec<usize> {
         let mut changed_slots = Vec::new();
+        let mut picked_any = false;
+        {
+            let mut inner = self.lock();
+            let candidates: Vec<i32> = inner
+                .entities
+                .values()
+                .filter(|entity| {
+                    let pickable = match &entity.kind {
+                        EntityKind::Item { pickup_delay: 0, .. } => true,
+                        EntityKind::Projectile(proj) => {
+                            proj.kind == ProjectileKind::Arrow && proj.in_ground && proj.pickup_allowed
+                        }
+                        _ => false,
+                    };
+                    pickable && in_pickup_range(pos, entity.pos)
+                })
+                .map(|entity| entity.id)
+                .collect();
+            for id in candidates {
+                let Some(entity) = inner.entities.get_mut(&id) else {
+                    continue;
+                };
+                match &mut entity.kind {
+                    EntityKind::Item { stack, .. } => {
+                        let before = stack.count;
+                        let (rest, changed) = inventory.insert(*stack);
+                        if changed.is_empty() {
+                            continue;
+                        }
+                        if !picked_any {
+                            picked_any = true;
+                            sounds::play_item_pickup(&self.players, pos);
+                        }
+                        for slot in changed {
+                            if !changed_slots.contains(&slot) {
+                                changed_slots.push(slot);
+                            }
+                        }
+                        let taken = before - rest.count;
+                        let packet = Packet::new(SERVER_TAKE_ITEM_ENTITY_ID, encode_take_item(id, collector, taken));
+                        self.players.send_to_entity(collector, packet.clone());
+                        for viewer in entity.viewers.iter().filter(|viewer| **viewer != collector) {
+                            self.players.send_to_entity(*viewer, packet.clone());
+                        }
+                        if rest.is_empty() {
+                            self.remove_locked(&mut inner, id);
+                        } else {
+                            *stack = rest;
+                            let payload = encode_item_metadata(id, rest);
+                            self.send_viewers(entity, play::SERVER_ENTITY_METADATA_ID, &payload);
+                        }
+                    }
+                    EntityKind::Projectile(proj)
+                        if proj.kind == ProjectileKind::Arrow && proj.in_ground && proj.pickup_allowed =>
+                    {
+                        let (rest, changed) = inventory.insert(ItemStack::new(projectiles::ITEM_ARROW, 1));
+                        if changed.is_empty() || !rest.is_empty() {
+                            continue;
+                        }
+                        if !picked_any {
+                            picked_any = true;
+                            sounds::play_item_pickup(&self.players, pos);
+                        }
+                        for slot in changed {
+                            if !changed_slots.contains(&slot) {
+                                changed_slots.push(slot);
+                            }
+                        }
+                        let packet = Packet::new(SERVER_TAKE_ITEM_ENTITY_ID, encode_take_item(id, collector, 1));
+                        self.players.send_to_entity(collector, packet.clone());
+                        for viewer in entity.viewers.iter().filter(|viewer| **viewer != collector) {
+                            self.players.send_to_entity(*viewer, packet.clone());
+                        }
+                        self.remove_locked(&mut inner, id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        changed_slots
+    }
+
+    /// Collects nearby experience orb entities for `collector`, returning total XP gained.
+    pub fn pickup_xp(&self, collector: i32, pos: [f64; 3]) -> i32 {
+        let mut total_xp = 0_i32;
         let mut inner = self.lock();
         let candidates: Vec<i32> = inner
             .entities
             .values()
             .filter(|entity| {
-                let pickable = match &entity.kind {
-                    EntityKind::Item { pickup_delay: 0, .. } => true,
-                    EntityKind::Projectile(proj) => {
-                        proj.kind == ProjectileKind::Arrow && proj.in_ground && proj.pickup_allowed
-                    }
-                    _ => false,
-                };
-                pickable && in_pickup_range(pos, entity.pos)
+                matches!(entity.kind, EntityKind::ExperienceOrb { .. })
+                    && in_xp_pickup_range(pos, entity.pos)
             })
             .map(|entity| entity.id)
             .collect();
         for id in candidates {
-            let Some(entity) = inner.entities.get_mut(&id) else {
+            let Some(entity) = inner.entities.get(&id) else {
                 continue;
             };
-            match &mut entity.kind {
-                EntityKind::Item { stack, .. } => {
-                    let before = stack.count;
-                    let (rest, changed) = inventory.insert(*stack);
-                    if changed.is_empty() {
-                        continue;
-                    }
-                    for slot in changed {
-                        if !changed_slots.contains(&slot) {
-                            changed_slots.push(slot);
-                        }
-                    }
-                    let taken = before - rest.count;
-                    let packet = Packet::new(SERVER_TAKE_ITEM_ENTITY_ID, encode_take_item(id, collector, taken));
-                    self.players.send_to_entity(collector, packet.clone());
-                    for viewer in entity.viewers.iter().filter(|viewer| **viewer != collector) {
-                        self.players.send_to_entity(*viewer, packet.clone());
-                    }
-                    if rest.is_empty() {
-                        self.remove_locked(&mut inner, id);
-                    } else {
-                        *stack = rest;
-                        let payload = encode_item_metadata(id, rest);
-                        self.send_viewers(entity, play::SERVER_ENTITY_METADATA_ID, &payload);
-                    }
-                }
-                EntityKind::Projectile(proj)
-                    if proj.kind == ProjectileKind::Arrow && proj.in_ground && proj.pickup_allowed =>
-                {
-                    let (rest, changed) = inventory.insert(ItemStack::new(projectiles::ITEM_ARROW, 1));
-                    if changed.is_empty() || !rest.is_empty() {
-                        continue;
-                    }
-                    for slot in changed {
-                        if !changed_slots.contains(&slot) {
-                            changed_slots.push(slot);
-                        }
-                    }
-                    let packet = Packet::new(SERVER_TAKE_ITEM_ENTITY_ID, encode_take_item(id, collector, 1));
-                    self.players.send_to_entity(collector, packet.clone());
-                    for viewer in entity.viewers.iter().filter(|viewer| **viewer != collector) {
-                        self.players.send_to_entity(*viewer, packet.clone());
-                    }
-                    self.remove_locked(&mut inner, id);
-                }
-                _ => {}
+            let EntityKind::ExperienceOrb { value, .. } = entity.kind else {
+                continue;
+            };
+            total_xp = total_xp.saturating_add(value);
+            let packet = Packet::new(SERVER_TAKE_ITEM_ENTITY_ID, encode_take_item(id, collector, 1));
+            self.players.send_to_entity(collector, packet.clone());
+            for viewer in entity.viewers.iter().filter(|viewer| **viewer != collector) {
+                self.players.send_to_entity(*viewer, packet.clone());
             }
+            self.remove_locked(&mut inner, id);
         }
-        changed_slots
+        total_xp
     }
 
     /// One 50 ms server tick: physics, mob AI, merging, despawn, visibility,
@@ -927,6 +1022,9 @@ impl EntityManager {
         let mut projectile_effects: Vec<ProjectileEffect> = Vec::new();
         let mut explosions: Vec<(i32, [f64; 3])> = Vec::new();
         let mut landed_blocks: Vec<([f64; 3], u32, bool)> = Vec::new();
+        let mut ambient_sounds: Vec<(MobKind, [f64; 3])> = Vec::new();
+        let mut creeper_fuses: Vec<[f64; 3]> = Vec::new();
+        let mut arrow_hits: Vec<[f64; 3]> = Vec::new();
         let mut passive_count = 0_usize;
         let mut hostile_count = 0_usize;
         let now: u64;
@@ -1035,6 +1133,9 @@ impl EntityManager {
                         entity.yaw = outcome.yaw;
                         entity.pitch = outcome.pitch;
                         if let Some(swelling) = outcome.swell_changed {
+                            if swelling {
+                                creeper_fuses.push(entity.pos);
+                            }
                             let meta = mobs::encode_creeper_swell_metadata(entity.id, swelling);
                             for viewer in &entity.viewers {
                                 self.players.send_to_entity(
@@ -1042,6 +1143,9 @@ impl EntityManager {
                                     Packet::new(play::SERVER_ENTITY_METADATA_ID, meta.clone()),
                                 );
                             }
+                        }
+                        if !entity.viewers.is_empty() && rand::Rng::gen_ratio(&mut rng, 1, 160) {
+                            ambient_sounds.push((mob.kind, entity.pos));
                         }
                         if outcome.explode {
                             explosions.push((entity.id, entity.pos));
@@ -1113,6 +1217,9 @@ impl EntityManager {
                             &mut rng,
                         );
                         projectile_effects.extend(outcome.effects);
+                        if outcome.just_stuck {
+                            arrow_hits.push(entity.pos);
+                        }
                         if outcome.just_stuck && !entity.viewers.is_empty() {
                             let sync = encode_sync_position_rotated(
                                 entity.id,
@@ -1140,6 +1247,39 @@ impl EntityManager {
                             removals.push(entity.id);
                         }
                     }
+                    EntityKind::ExperienceOrb { age, .. } => {
+                        *age += 1;
+                        if *age >= DESPAWN_AGE || entity.pos[1] < VOID_Y {
+                            removals.push(entity.id);
+                            continue;
+                        }
+                        // Drift toward nearest non-spectator player within 8 blocks.
+                        let follow_d2 = experience::ORB_FOLLOW_RANGE * experience::ORB_FOLLOW_RANGE;
+                        let nearest = players
+                            .iter()
+                            .filter(|p| p.game_mode != 3)
+                            .map(|p| {
+                                let target = [p.x, p.y + 0.9, p.z];
+                                (dist2(entity.pos, target), target)
+                            })
+                            .filter(|&(d2, _)| d2 < follow_d2 && d2 > 1e-6)
+                            .min_by(|a, b| a.0.total_cmp(&b.0));
+                        if let Some((d2, target)) = nearest {
+                            let d = d2.sqrt();
+                            let factor = 1.0 - d / experience::ORB_FOLLOW_RANGE;
+                            let accel = factor * factor * 0.1;
+                            entity.vel[0] += (target[0] - entity.pos[0]) / d * accel;
+                            entity.vel[1] += (target[1] - entity.pos[1]) / d * accel;
+                            entity.vel[2] += (target[2] - entity.pos[2]) / d * accel;
+                            entity.on_ground = false;
+                        }
+                        step_orb_physics(
+                            &mut entity.pos,
+                            &mut entity.vel,
+                            &mut entity.on_ground,
+                            &solid,
+                        );
+                    }
                 }
             }
             for id in removals {
@@ -1147,9 +1287,10 @@ impl EntityManager {
                 self.hurt.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             }
 
-            // Merge identical nearby stacks.
+            // Merge identical nearby stacks and nearby experience orbs.
             if now % 2 == 0 {
                 self.merge_items(&mut inner);
+                self.merge_xp_orbs(&mut inner);
             }
 
             // Visibility and movement.
@@ -1311,7 +1452,17 @@ impl EntityManager {
                 },
             );
         }
+        for (kind, pos) in ambient_sounds {
+            sounds::play_mob_ambient(&self.players, kind, pos);
+        }
+        for pos in creeper_fuses {
+            sounds::play_creeper_fuse(&self.players, pos);
+        }
+        for pos in arrow_hits {
+            sounds::play_arrow_hit(&self.players, pos);
+        }
         for shot in ranged_shots {
+            sounds::play_skeleton_shoot(&self.players, shot.origin);
             self.spawn_projectile(
                 ProjectileState::arrow(
                     shot.shooter_id,
@@ -1337,6 +1488,9 @@ impl EntityManager {
                     critical,
                 } => {
                     if let Some(victim) = self.players.find_by_entity(target_id) {
+                        if source == DamageSource::Arrow {
+                            sounds::play_arrow_hit(&self.players, [victim.x, victim.y + 1.0, victim.z]);
+                        }
                         if matches!(victim.game_mode, 0 | 2) {
                             self.players.send_command(
                                 target_id,
@@ -1373,6 +1527,9 @@ impl EntityManager {
                     let Some(target) = self.get(target_id) else {
                         continue;
                     };
+                    if source == DamageSource::Arrow {
+                        sounds::play_arrow_hit(&self.players, target.pos);
+                    }
                     let viewers = self.viewers_of(target_id);
                     if let Some(hit) = crate::combat::hurt_entity(self, target_id, amount, combat_now) {
                         let damage_event =
@@ -1523,6 +1680,61 @@ impl EntityManager {
         }
     }
 
+    fn merge_xp_orbs(&self, inner: &mut Inner) {
+        let ids: Vec<i32> = inner.entities.keys().copied().collect();
+        for (index, &a) in ids.iter().enumerate() {
+            for &b in &ids[index + 1..] {
+                let (Some(first), Some(second)) = (inner.entities.get(&a), inner.entities.get(&b)) else {
+                    continue;
+                };
+                let (
+                    EntityKind::ExperienceOrb { value: va, .. },
+                    EntityKind::ExperienceOrb { value: vb, .. },
+                ) = (&first.kind, &second.kind)
+                else {
+                    continue;
+                };
+                let Some(combined) = va.checked_add(*vb).filter(|&v| v <= experience::ORB_MAX_VALUE) else {
+                    continue;
+                };
+                if (first.pos[0] - second.pos[0]).abs() > experience::ORB_MERGE_RANGE
+                    || (first.pos[1] - second.pos[1]).abs() > experience::ORB_MERGE_RANGE
+                    || (first.pos[2] - second.pos[2]).abs() > experience::ORB_MERGE_RANGE
+                {
+                    continue;
+                }
+                let (target, source) = if va >= vb { (a, b) } else { (b, a) };
+                let Some(Entity {
+                    kind: EntityKind::ExperienceOrb { age, .. },
+                    viewers,
+                    ..
+                }) = inner.entities.remove(&source)
+                else {
+                    continue;
+                };
+                let payload = play::encode_remove_entities(&[source]);
+                for viewer in &viewers {
+                    self.players
+                        .send_to_entity(*viewer, Packet::new(play::SERVER_ENTITY_DESTROY_ID, payload.clone()));
+                }
+                let entity = inner.entities.get_mut(&target).expect("merge target exists");
+                if let EntityKind::ExperienceOrb {
+                    value: merged_value,
+                    age: merged_age,
+                } = &mut entity.kind
+                {
+                    *merged_value = combined;
+                    *merged_age = (*merged_age).min(age);
+                    let meta = experience::encode_orb_metadata(target, combined);
+                    self.send_viewers(entity, play::SERVER_ENTITY_METADATA_ID, &meta);
+                }
+                if source == a {
+                    break;
+                }
+            }
+        }
+    }
+
     /// Runs [`EntityManager::tick`] at 20 TPS.
     pub fn spawn_tick_task(self: &Arc<Self>) -> JoinHandle<()> {
         let manager = self.clone();
@@ -1575,8 +1787,69 @@ fn spawn_packets(entity: &Entity) -> Vec<Packet> {
                 encode_velocity(entity.id, entity.vel),
             ));
         }
+        EntityKind::ExperienceOrb { value, .. } => {
+            packets.push(Packet::new(
+                play::SERVER_ENTITY_METADATA_ID,
+                experience::encode_orb_metadata(entity.id, *value),
+            ));
+        }
     }
     packets
+}
+
+fn step_orb_physics(
+    pos: &mut [f64; 3],
+    vel: &mut [f64; 3],
+    on_ground: &mut bool,
+    solid: &dyn Fn(i32, i32, i32) -> bool,
+) {
+    vel[1] -= experience::ORB_GRAVITY;
+    let mut grounded = false;
+    if vel[1] != 0.0
+        && move_axis_box(
+            pos,
+            1,
+            vel[1],
+            experience::ORB_HALF_WIDTH,
+            experience::ORB_HEIGHT,
+            solid,
+        )
+    {
+        if vel[1] < 0.0 {
+            grounded = true;
+        }
+        vel[1] = 0.0;
+    }
+    for axis in [0, 2] {
+        if vel[axis] != 0.0
+            && move_axis_box(
+                pos,
+                axis,
+                vel[axis],
+                experience::ORB_HALF_WIDTH,
+                experience::ORB_HEIGHT,
+                solid,
+            )
+        {
+            vel[axis] = 0.0;
+        }
+    }
+    *on_ground = grounded;
+    let friction = if *on_ground {
+        experience::ORB_GROUND_FRICTION * experience::ORB_DRAG
+    } else {
+        experience::ORB_DRAG
+    };
+    vel[0] *= friction;
+    vel[1] *= experience::ORB_DRAG;
+    vel[2] *= friction;
+}
+
+fn in_xp_pickup_range(player: [f64; 3], orb: [f64; 3]) -> bool {
+    (orb[0] - player[0]).abs() <= 0.3 + 0.8 + experience::ORB_HALF_WIDTH
+        && (orb[2] - player[2]).abs() <= 0.3 + 0.8 + experience::ORB_HALF_WIDTH
+        && orb[1] + experience::ORB_HEIGHT >= player[1] - 0.5
+        && orb[1] <= player[1] + 1.8 + 0.5
 }
 
 fn dist2(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -2158,6 +2431,51 @@ mod tests {
             .filter(|e| matches!(e.kind, EntityKind::Projectile(ref p) if p.kind == ProjectileKind::Arrow && p.shooter_id == skel && !p.pickup_allowed))
             .collect();
         assert_eq!(arrows.len(), 1, "skeleton should fire a non-pickup arrow");
+    }
+
+    #[test]
+    fn xp_orbs_spawn_drift_merge_and_are_picked_up() {
+        let (entities, players) = manager();
+        let pid = players.allocate_entity_id();
+        let mut rx = players
+            .join(JoinInfo {
+                entity_id: pid,
+                uuid: Uuid::from_u128(200),
+                username: "Collector".into(),
+                properties: Vec::new(),
+                game_mode: 0,
+                x: 5.0,
+                y: 65.0,
+                z: 0.5,
+                yaw: 0.0,
+                pitch: 0.0,
+            })
+            .unwrap();
+
+        // Two nearby orbs at x=0.5 merge into one orb with combined value and drift toward player at x=5.0.
+        let a = entities.spawn_xp_orb([0.5, 65.5, 0.5], [0.0; 3], 7);
+        let b = entities.spawn_xp_orb([0.8, 65.5, 0.5], [0.0; 3], 3);
+        entities.tick(); // tick 1: spawn packets sent + orbs drift
+        let spawn_pkts: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(spawn_pkts.iter().any(|p| p.id == play::SERVER_SPAWN_ENTITY_ID));
+        assert!(spawn_pkts.iter().any(|p| p.id == play::SERVER_ENTITY_METADATA_ID));
+
+        entities.tick(); // tick 2: merge_xp_orbs runs
+        assert_eq!(entities.len(), 1);
+        let surviving = entities.get(a).or_else(|| entities.get(b)).expect("merged orb exists");
+        match surviving.kind {
+            EntityKind::ExperienceOrb { value, .. } => assert_eq!(value, 10),
+            other => panic!("expected ExperienceOrb, got {other:?}"),
+        }
+        assert!(surviving.pos[0] > 0.5, "orb should drift toward player at +X");
+
+        // Move collector right next to the orb and pick it up.
+        let gained = entities.pickup_xp(pid, surviving.pos);
+        assert_eq!(gained, 10);
+        assert!(entities.is_empty());
+        let pickup_pkts: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(pickup_pkts.iter().any(|p| p.id == SERVER_TAKE_ITEM_ENTITY_ID));
+        assert!(pickup_pkts.iter().any(|p| p.id == play::SERVER_ENTITY_DESTROY_ID));
     }
 }
 

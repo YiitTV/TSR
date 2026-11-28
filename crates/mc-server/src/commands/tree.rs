@@ -288,6 +288,32 @@ pub fn build_command_tree(permission_level: u8) -> Vec<CommandNode> {
             Some(ASK_SERVER),
         );
         b.arg(summon_entity, "pos", ArgumentParser::Vec3, true, None);
+
+        let xp = b.literal(root, "experience", false);
+        for sub in ["add", "set"] {
+            let sub_node = b.literal(xp, sub, false);
+            let target_node = b.arg(
+                sub_node,
+                "targets",
+                ArgumentParser::Entity {
+                    single: true,
+                    players_only: true,
+                },
+                false,
+                Some(ASK_SERVER),
+            );
+            let min = if sub == "set" { Some(0) } else { None };
+            let amount_node = b.arg(
+                target_node,
+                "amount",
+                ArgumentParser::Integer { min, max: None },
+                true,
+                None,
+            );
+            b.literal(amount_node, "points", true);
+            b.literal(amount_node, "levels", true);
+        }
+        b.redirect_literal(root, "xp", xp);
     }
 
     // ---- Level 3: admin ----
@@ -497,6 +523,13 @@ pub fn suggest(
                         candidates.push(kind.name().to_owned());
                     }
                 }
+            }
+            ("experience" | "xp", 1) if level >= 2 => {
+                candidates.extend(["add", "set"].into_iter().map(str::to_owned));
+            }
+            ("experience" | "xp", 2) if level >= 2 => candidates.extend(online_names()),
+            ("experience" | "xp", 4) if level >= 2 => {
+                candidates.extend(["points", "levels"].into_iter().map(str::to_owned));
             }
             ("time", 1) if level >= 2 => {
                 candidates.extend(["set", "add", "query"].into_iter().map(str::to_owned));

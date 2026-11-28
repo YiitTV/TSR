@@ -785,6 +785,8 @@ pub struct Session {
     furnaces: Arc<FurnaceStore>,
     /// Last furnace slots/properties sent to the client (live updates).
     furnace_sent: Option<([ItemStack; 3], [i16; 4])>,
+    /// Accumulated XP released when taking smelted output from a furnace.
+    earned_xp: i32,
     next_window_id: i32,
     player_state_id: i32,
 }
@@ -811,9 +813,15 @@ impl Session {
             store,
             furnaces,
             furnace_sent: None,
+            earned_xp: 0,
             next_window_id: 1,
             player_state_id: 0,
         }
+    }
+
+    /// Drains any furnace XP released by recent container clicks.
+    pub fn take_earned_xp(&mut self) -> i32 {
+        std::mem::take(&mut self.earned_xp)
     }
 
     pub fn reset(&mut self) {
@@ -865,19 +873,25 @@ impl Session {
         self.sync_chest_from_store();
         let length = self.menu.len();
         let before: Vec<ItemStack> = (0..length).map(|slot| self.menu.slot(inv, slot)).collect();
+        let mut furnace_xp = 0_i32;
         let valid = if let (Kind::Furnace(kind), Some(pos)) = (self.menu.kind, self.menu.chest_pos) {
             // Whole click under the furnace lock so the ticker cannot interleave.
             let furnaces = self.furnaces.clone();
             furnaces.edit(pos, kind, |f| {
+                let output_before = f.slots[2];
                 self.menu.top = f.slots.to_vec();
                 let valid = self.menu.click(inv, creative, click.slot, click.button, click.mode);
                 f.slots.copy_from_slice(&self.menu.top);
+                if valid && f.slots[2].count < output_before.count {
+                    furnace_xp = f.take_stored_xp();
+                }
                 valid
             })
         } else {
             self.menu
                 .click(inv, creative, click.slot, click.button, click.mode)
         };
+        self.earned_xp = self.earned_xp.saturating_add(furnace_xp);
         self.save_chest();
         let mut outcome = ClickOutcome::default();
         if !valid {

@@ -159,6 +159,7 @@ pub fn schedule_button_release(
         let released = block.with_prop(state, "powered", "false");
         if world.set_block(x, y, z, released).await.is_ok() {
             players.broadcast_block_change(x, y, z, released, None);
+            crate::sounds::play_block_interact(&players, released, x, y, z);
         }
     });
 }

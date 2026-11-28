@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{config::WorldConfig, inventory::Inventory, terrain};
 
-const PLAYER_VERSION: u8 = 4;
+const PLAYER_VERSION: u8 = 5;
 const CHUNK_VERSION: u8 = 1;
 const COMMIT_MARKER: u32 = 0x524d_4331;
 const MAX_RECORD_SIZE: usize = 2 * 1024 * 1024;
@@ -41,6 +41,10 @@ pub struct PlayerState {
     pub game_mode: u8,
     pub on_ground: bool,
     pub inventory: Inventory,
+    pub xp_level: i32,
+    pub xp_progress: f32,
+    pub xp_total: i32,
+    pub respawn_pos: Option<(i32, i32, i32)>,
 }
 
 impl PlayerState {
@@ -59,6 +63,10 @@ impl PlayerState {
             game_mode: 0,
             on_ground: true,
             inventory: Inventory::default(),
+            xp_level: 0,
+            xp_progress: 0.0,
+            xp_total: 0,
+            respawn_pos: None,
         }
     }
 
@@ -82,6 +90,18 @@ impl PlayerState {
             writer.put_varint(i32::from(slot.count));
         }
         writer.put_u8(self.inventory.selected);
+        writer.put_varint(self.xp_level);
+        writer.put_f32(self.xp_progress);
+        writer.put_varint(self.xp_total);
+        match self.respawn_pos {
+            Some((rx, ry, rz)) => {
+                writer.put_bool(true);
+                writer.put_i32(rx);
+                writer.put_i32(ry);
+                writer.put_i32(rz);
+            }
+            None => writer.put_bool(false),
+        }
         writer.into_inner()
     }
 
@@ -105,6 +125,10 @@ impl PlayerState {
             exhaustion: 0.0,
             food_tick_timer: 0,
             inventory: Inventory::default(),
+            xp_level: 0,
+            xp_progress: 0.0,
+            xp_total: 0,
+            respawn_pos: None,
         };
         if version >= 3 {
             state.exhaustion = reader.read_f32()?;
@@ -115,7 +139,7 @@ impl PlayerState {
         }
         if version >= 2 {
             // Versions 2 and 3 stored only the 9 hotbar slots (window 36-44);
-            // version 4 stores all 46 player-window slots.
+            // version 4+ stores all 46 player-window slots.
             let range = if version >= 4 {
                 0..crate::inventory::SLOT_COUNT
             } else {
@@ -131,6 +155,17 @@ impl PlayerState {
                 slot.count = count as u8;
             }
             state.inventory.selected = reader.read_u8()?;
+        }
+        if version >= 5 {
+            state.xp_level = reader.read_varint()?;
+            state.xp_progress = reader.read_f32()?;
+            state.xp_total = reader.read_varint()?;
+            if reader.read_bool()? {
+                let rx = reader.read_i32()?;
+                let ry = reader.read_i32()?;
+                let rz = reader.read_i32()?;
+                state.respawn_pos = Some((rx, ry, rz));
+            }
         }
         reader.finish()?;
         state.validate()?;
@@ -150,6 +185,10 @@ impl PlayerState {
             || !(0.0..=40.0).contains(&self.exhaustion)
             || self.food_tick_timer >= 80
             || self.game_mode > 3
+            || self.xp_level < 0
+            || !self.xp_progress.is_finite()
+            || !(0.0..=1.0).contains(&self.xp_progress)
+            || self.xp_total < 0
         {
             return Err(WorldError::InvalidData("invalid player state"));
         }
@@ -613,7 +652,37 @@ mod tests {
         state.inventory.slots[5] = crate::inventory::ItemStack::new(954, 1);
         state.inventory.slots[45] = crate::inventory::ItemStack::new(35, 64);
         state.inventory.selected = 3;
+        state.xp_level = 7;
+        state.xp_progress = 0.25;
+        state.xp_total = 96;
+        state.respawn_pos = Some((12, 65, -8));
         assert_eq!(PlayerState::decode(&state.encode()).unwrap(), state);
+
+        // Version 4 record (no XP / respawn fields) still loads with defaults.
+        let mut v4 = PacketWriter::new();
+        v4.put_u8(4);
+        v4.put_f64(1.5);
+        v4.put_f64(70.0);
+        v4.put_f64(-3.5);
+        v4.put_f32(10.0);
+        v4.put_f32(5.0);
+        v4.put_f32(18.0);
+        v4.put_varint(15);
+        v4.put_f32(2.0);
+        v4.put_u8(0);
+        v4.put_bool(true);
+        v4.put_f32(1.0);
+        v4.put_varint(7);
+        for _ in 0..crate::inventory::SLOT_COUNT {
+            v4.put_varint(0);
+            v4.put_varint(0);
+        }
+        v4.put_u8(1);
+        let loaded_v4 = PlayerState::decode(&v4.into_inner()).unwrap();
+        assert_eq!(loaded_v4.xp_level, 0);
+        assert_eq!(loaded_v4.xp_progress, 0.0);
+        assert_eq!(loaded_v4.xp_total, 0);
+        assert_eq!(loaded_v4.respawn_pos, None);
 
         // Hand-built version 2 and 3 records with a hotbar-only inventory.
         for version in [2_u8, 3] {

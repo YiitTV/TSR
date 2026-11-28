@@ -411,7 +411,10 @@ pub fn hurt_entity(entities: &EntityManager, id: i32, amount: f32, now: u64) -> 
     let snapshot = entities.get(id)?;
     if matches!(
         snapshot.kind,
-        EntityKind::Item { .. } | EntityKind::FallingBlock { .. } | EntityKind::Projectile(_)
+        EntityKind::Item { .. }
+            | EntityKind::FallingBlock { .. }
+            | EntityKind::Projectile(_)
+            | EntityKind::ExperienceOrb { .. }
     ) || entities.is_dying(id)
     {
         return None;
@@ -496,7 +499,10 @@ pub fn handle_attack(
     } else if let Some(entity) = entities.get(target) {
         if matches!(
             entity.kind,
-            EntityKind::Item { .. } | EntityKind::FallingBlock { .. } | EntityKind::Projectile(_)
+            EntityKind::Item { .. }
+                | EntityKind::FallingBlock { .. }
+                | EntityKind::Projectile(_)
+                | EntityKind::ExperienceOrb { .. }
         )
             || entities.is_dying(target)
             || !within_reach_box(

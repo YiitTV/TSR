@@ -548,8 +548,22 @@ pub const SERVER_PLAYER_INFO_ID: i32 = 0x44;
 pub const SERVER_ENTITY_DESTROY_ID: i32 = 0x4b;
 pub const SERVER_ENTITY_HEAD_ROTATION_ID: i32 = 0x51;
 pub const SERVER_ENTITY_METADATA_ID: i32 = 0x61;
+pub const SERVER_SET_EXPERIENCE_ID: i32 = 0x65;
+pub const SERVER_SOUND_EFFECT_ID: i32 = 0x73;
 pub const SERVER_SYSTEM_CHAT_ID: i32 = 0x77;
 pub const CLIENT_ARM_ANIMATION_ID: i32 = 0x3c;
+
+pub const SOUND_CATEGORY_MASTER: i32 = 0;
+pub const SOUND_CATEGORY_BLOCKS: i32 = 4;
+pub const SOUND_CATEGORY_HOSTILE: i32 = 5;
+pub const SOUND_CATEGORY_NEUTRAL: i32 = 6;
+pub const SOUND_CATEGORY_PLAYERS: i32 = 7;
+pub const SOUND_CATEGORY_AMBIENT: i32 = 8;
+
+/// `Pose` enum ordinals (`net.minecraft.world.entity.Pose`, protocol 774).
+pub const ENTITY_POSE_STANDING: i32 = 0;
+pub const ENTITY_POSE_SLEEPING: i32 = 2;
+pub const ENTITY_POSE_CROUCHING: i32 = 5;
 
 /// Registry id of `minecraft:player` in 1.21.11.
 pub const PLAYER_ENTITY_TYPE: i32 = 155;
@@ -763,8 +777,91 @@ pub fn encode_entity_pose_metadata(entity_id: i32, sneaking: bool, sprinting: bo
     writer.put_i8(flags);
     writer.put_u8(6);
     writer.put_varint(20); // pose
-    writer.put_varint(if sneaking { 5 } else { 0 });
+    writer.put_varint(if sneaking { ENTITY_POSE_CROUCHING } else { ENTITY_POSE_STANDING });
     writer.put_u8(0xff);
+    writer.into_inner()
+}
+
+/// Set Entity Metadata (`0x61`) updating entity flags (index 0), pose (index 6),
+/// and `LivingEntity` `sleeping_pos` (index 14, serializer 11 = `optional_block_pos`).
+pub fn encode_entity_sleeping_metadata(
+    entity_id: i32,
+    sleeping_pos: Option<(i32, i32, i32)>,
+    sneaking: bool,
+    sprinting: bool,
+) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_varint(entity_id);
+    let mut flags = 0_i8;
+    if sneaking && sleeping_pos.is_none() {
+        flags |= 0x02;
+    }
+    if sprinting && sleeping_pos.is_none() {
+        flags |= 0x08;
+    }
+    writer.put_u8(0);
+    writer.put_varint(0); // byte
+    writer.put_i8(flags);
+    writer.put_u8(6);
+    writer.put_varint(20); // pose
+    let pose = if sleeping_pos.is_some() {
+        ENTITY_POSE_SLEEPING
+    } else if sneaking {
+        ENTITY_POSE_CROUCHING
+    } else {
+        ENTITY_POSE_STANDING
+    };
+    writer.put_varint(pose);
+    writer.put_u8(14);
+    writer.put_varint(11); // optional_block_pos
+    match sleeping_pos {
+        Some((x, y, z)) => {
+            writer.put_bool(true);
+            writer.put_position(x, y, z);
+        }
+        None => writer.put_bool(false),
+    }
+    writer.put_u8(0xff);
+    writer.into_inner()
+}
+
+/// Set Experience (`0x65`, `experience` in protocol.json 1.21.11):
+/// `experienceBar` (`f32`), `level` (`varint`), `totalExperience` (`varint`).
+pub fn encode_set_experience(bar: f32, level: i32, total_experience: i32) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_f32(bar.clamp(0.0, 1.0));
+    writer.put_varint(level.max(0));
+    writer.put_varint(total_experience.max(0));
+    writer.into_inner()
+}
+
+/// Sound Effect (`0x73`, `sound_effect` in protocol.json 1.21.11) using the
+/// inline `ItemSoundHolder` (`0` + `soundName` string + `fixedRange: false`).
+/// Coordinates are fixed-point in 1/8 block units.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_sound_effect(
+    sound_name: &str,
+    category: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    volume: f32,
+    pitch: f32,
+    seed: i64,
+) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_varint(0); // ItemSoundHolder: inline ItemSoundEvent
+    writer
+        .put_string(sound_name, crate::MAX_STRING_CHARS)
+        .expect("valid sound identifier");
+    writer.put_bool(false); // fixedRange: None (default attenuation)
+    writer.put_varint(category);
+    writer.put_i32((x * 8.0) as i32);
+    writer.put_i32((y * 8.0) as i32);
+    writer.put_i32((z * 8.0) as i32);
+    writer.put_f32(volume);
+    writer.put_f32(pitch);
+    writer.put_i64(seed);
     writer.into_inner()
 }
 
@@ -2116,5 +2213,69 @@ mod command_packet_tests {
         r.finish().unwrap();
 
         assert_eq!(ArgumentParser::ResourceLocation.id(), 36);
+    }
+
+    #[test]
+    fn encodes_sound_effect_experience_and_sleeping_metadata() {
+        let sound = encode_sound_effect(
+            "minecraft:block.stone.break",
+            SOUND_CATEGORY_BLOCKS,
+            10.5,
+            64.25,
+            -3.5,
+            1.0,
+            0.8,
+            42,
+        );
+        let mut r = PacketReader::new(&sound);
+        assert_eq!(r.read_varint().unwrap(), 0); // inline sound event
+        assert_eq!(r.read_string(64).unwrap(), "minecraft:block.stone.break");
+        assert!(!r.read_bool().unwrap()); // no fixed range
+        assert_eq!(r.read_varint().unwrap(), SOUND_CATEGORY_BLOCKS);
+        assert_eq!(r.read_i32().unwrap(), 84); // 10.5 * 8
+        assert_eq!(r.read_i32().unwrap(), 514); // 64.25 * 8
+        assert_eq!(r.read_i32().unwrap(), -28); // -3.5 * 8
+        assert_eq!(r.read_f32().unwrap(), 1.0);
+        assert_eq!(r.read_f32().unwrap(), 0.8);
+        assert_eq!(r.read_i64().unwrap(), 42);
+        r.finish().unwrap();
+
+        let xp = encode_set_experience(0.5, 12, 234);
+        let mut r = PacketReader::new(&xp);
+        assert_eq!(r.read_f32().unwrap(), 0.5);
+        assert_eq!(r.read_varint().unwrap(), 12);
+        assert_eq!(r.read_varint().unwrap(), 234);
+        r.finish().unwrap();
+
+        let sleep = encode_entity_sleeping_metadata(7, Some((10, 64, -5)), false, false);
+        let mut r = PacketReader::new(&sleep);
+        assert_eq!(r.read_varint().unwrap(), 7);
+        assert_eq!(r.read_u8().unwrap(), 0);
+        assert_eq!(r.read_varint().unwrap(), 0);
+        assert_eq!(r.read_i8().unwrap(), 0);
+        assert_eq!(r.read_u8().unwrap(), 6);
+        assert_eq!(r.read_varint().unwrap(), 20);
+        assert_eq!(r.read_varint().unwrap(), ENTITY_POSE_SLEEPING);
+        assert_eq!(r.read_u8().unwrap(), 14);
+        assert_eq!(r.read_varint().unwrap(), 11);
+        assert!(r.read_bool().unwrap());
+        assert_eq!(r.read_position().unwrap(), (10, 64, -5));
+        assert_eq!(r.read_u8().unwrap(), 0xff);
+        r.finish().unwrap();
+
+        let wake = encode_entity_sleeping_metadata(7, None, false, false);
+        let mut r = PacketReader::new(&wake);
+        assert_eq!(r.read_varint().unwrap(), 7);
+        assert_eq!(r.read_u8().unwrap(), 0);
+        assert_eq!(r.read_varint().unwrap(), 0);
+        assert_eq!(r.read_i8().unwrap(), 0);
+        assert_eq!(r.read_u8().unwrap(), 6);
+        assert_eq!(r.read_varint().unwrap(), 20);
+        assert_eq!(r.read_varint().unwrap(), ENTITY_POSE_STANDING);
+        assert_eq!(r.read_u8().unwrap(), 14);
+        assert_eq!(r.read_varint().unwrap(), 11);
+        assert!(!r.read_bool().unwrap());
+        assert_eq!(r.read_u8().unwrap(), 0xff);
+        r.finish().unwrap();
     }
 }

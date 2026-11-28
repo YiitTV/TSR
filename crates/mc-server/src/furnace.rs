@@ -110,6 +110,8 @@ pub struct Furnace {
     pub cook: u32,
     /// Cook time needed for the current input (property 3).
     pub cook_total: u32,
+    /// Accumulated experience from completed smelting operations, released when output is taken.
+    pub stored_xp: f32,
     last_tick: u64,
     published_lit: bool,
 }
@@ -123,6 +125,7 @@ impl Furnace {
             burn_total: 0,
             cook: 0,
             cook_total: default_cook_total(kind),
+            stored_xp: 0.0,
             last_tick: now,
             published_lit: false,
         }
@@ -133,7 +136,17 @@ impl Furnace {
     }
 
     fn is_empty(&self) -> bool {
-        self.slots.iter().all(|stack| stack.is_empty()) && self.burn_left == 0 && self.cook == 0
+        self.slots.iter().all(|stack| stack.is_empty())
+            && self.burn_left == 0
+            && self.cook == 0
+            && self.stored_xp <= 0.0
+    }
+
+    /// Releases and clears all accumulated furnace experience as integer XP points.
+    pub fn take_stored_xp(&mut self) -> i32 {
+        let xp = crate::experience::furnace_xp_amount(self.stored_xp, rand::random::<f32>());
+        self.stored_xp = 0.0;
+        xp
     }
 
     /// Whether the input can be cooked into the output slot right now.
@@ -189,6 +202,9 @@ impl Furnace {
                             ItemStack::new(output.item_id, output.count + recipe.count)
                         };
                         self.slots[0].shrink(1);
+                        if recipe.experience > 0.0 {
+                            self.stored_xp += recipe.experience;
+                        }
                     }
                 }
                 _ => self.cook = 0,
@@ -235,7 +251,7 @@ impl Furnace {
 // Store
 // ---------------------------------------------------------------------------
 
-const FILE_VERSION: u8 = 1;
+const FILE_VERSION: u8 = 2;
 const MAX_FURNACES: i32 = 1_000_000;
 
 /// A change of the `lit` block property that must reach the world.
@@ -323,14 +339,21 @@ impl FurnaceStore {
     }
 
     /// Removes a furnace and returns its item contents.
+    #[allow(dead_code)]
     pub fn remove(&self, pos: BlockPos) -> Vec<ItemStack> {
+        self.remove_with_xp(pos).0
+    }
+
+    /// Removes a furnace and returns its item contents plus accumulated XP.
+    pub fn remove_with_xp(&self, pos: BlockPos) -> (Vec<ItemStack>, f32) {
         let mut inner = self.lock();
         match inner.furnaces.remove(&pos) {
             Some(furnace) => {
                 inner.dirty = true;
-                furnace.slots.into_iter().filter(|stack| !stack.is_empty()).collect()
+                let items = furnace.slots.into_iter().filter(|stack| !stack.is_empty()).collect();
+                (items, furnace.stored_xp)
             }
-            None => Vec::new(),
+            None => (Vec::new(), 0.0),
         }
     }
 
@@ -404,10 +427,18 @@ impl FurnaceStore {
     }
 }
 
-/// Spills the contents of a removed furnace block as item entities.
+/// Spills the contents (and any stored XP) of a removed furnace block as entities.
 pub fn drop_contents(store: &FurnaceStore, entities: &EntityManager, pos: BlockPos) {
-    for stack in store.remove(pos) {
+    let (items, stored_xp) = store.remove_with_xp(pos);
+    for stack in items {
         entities.drop_block_item(pos.0, pos.1, pos.2, stack);
+    }
+    let xp = crate::experience::furnace_xp_amount(stored_xp, rand::random::<f32>());
+    if xp > 0 {
+        entities.spawn_xp_orbs(
+            [f64::from(pos.0) + 0.5, f64::from(pos.1) + 0.5, f64::from(pos.2) + 0.5],
+            xp,
+        );
     }
     store.save_if_dirty();
 }
@@ -432,13 +463,15 @@ fn encode(furnaces: &HashMap<BlockPos, Furnace>) -> Vec<u8> {
         writer.put_varint(furnace.burn_total as i32);
         writer.put_varint(furnace.cook as i32);
         writer.put_varint(furnace.cook_total as i32);
+        writer.put_f32(furnace.stored_xp);
     }
     writer.into_inner()
 }
 
 fn decode(bytes: &[u8]) -> Option<HashMap<BlockPos, Furnace>> {
     let mut reader = PacketReader::new(bytes);
-    if reader.read_u8().ok()? != FILE_VERSION {
+    let version = reader.read_u8().ok()?;
+    if !(1..=FILE_VERSION).contains(&version) {
         return None;
     }
     let count = reader.read_varint().ok()?;
@@ -468,6 +501,13 @@ fn decode(bytes: &[u8]) -> Option<HashMap<BlockPos, Furnace>> {
         furnace.burn_total = number()?;
         furnace.cook = number()?;
         furnace.cook_total = number()?;
+        if version >= 2 {
+            let xp = reader.read_f32().ok()?;
+            if !xp.is_finite() || xp < 0.0 {
+                return None;
+            }
+            furnace.stored_xp = xp;
+        }
         furnace.published_lit = furnace.is_lit();
         furnaces.insert(pos, furnace);
     }
@@ -523,6 +563,10 @@ mod tests {
         }
         assert_eq!(f.slots[2], ItemStack::new(IRON_INGOT, 2));
         assert!(f.slots[0].is_empty());
+        assert!((f.stored_xp - 1.4).abs() < 1e-5);
+        let awarded = f.take_stored_xp();
+        assert!((1..=2).contains(&awarded));
+        assert_eq!(f.stored_xp, 0.0);
         // 400 ticks used of 1600
         assert_eq!(f.burn_left, 1600 - 399);
         for _ in 0..1201 {

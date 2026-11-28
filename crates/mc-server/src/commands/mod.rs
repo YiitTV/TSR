@@ -237,6 +237,13 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         usage: "summon <entity> [x y z]",
         summary: "Summon an entity",
     },
+    CommandSpec {
+        name: "experience",
+        aliases: &["xp"],
+        min_level: 2,
+        usage: "experience <add|set> <player> <amount> [points|levels]",
+        summary: "Add or set a player's experience",
+    },
     // Level 3 (admin)
     CommandSpec {
         name: "kick",
@@ -407,6 +414,7 @@ pub async fn dispatch(
         "say" => gameplay::cmd_say(ctx, sender, stripped, &tokens),
         "clear" => gameplay::cmd_clear(ctx, sender, args),
         "summon" => gameplay::cmd_summon(ctx, sender, args),
+        "experience" => gameplay::cmd_experience(ctx, sender, args),
         "kick" => admin::cmd_kick(ctx, stripped, &tokens),
         "ban" => admin::cmd_ban(ctx, sender, stripped, &tokens),
         "ban-ip" => admin::cmd_ban_ip(ctx, sender, stripped, &tokens),
@@ -778,5 +786,37 @@ mod tests {
         // Invalid entity name or wrong arg count fails cleanly.
         assert!(dispatch(&ctx, &player_lvl2, "summon dragon").await[0].is_error);
         assert!(dispatch(&ctx, &player_lvl2, "summon cow 1 2").await[0].is_error);
+    }
+
+    #[tokio::test]
+    async fn xp_and_experience_commands_validate_and_dispatch() {
+        let (ctx, _) = test_ctx();
+        let (alice_id, alice_uuid, _pkt, mut alice_cmd) =
+            join_player(&ctx, "Alice", 1, "127.0.0.1");
+        let lvl0 = CommandSender::Player {
+            entity_id: alice_id,
+            uuid: alice_uuid,
+            username: "Alice".into(),
+            permission_level: 0,
+        };
+        let lvl2 = CommandSender::Player {
+            entity_id: alice_id,
+            uuid: alice_uuid,
+            username: "Alice".into(),
+            permission_level: 2,
+        };
+
+        assert!(dispatch(&ctx, &lvl0, "xp add Alice 10").await[0].is_error);
+        assert!(!dispatch(&ctx, &lvl2, "xp add Alice 50").await[0].is_error);
+        assert!(matches!(
+            alice_cmd.try_recv().unwrap(),
+            PlayerCommand::Experience(crate::experience::XpAction::AddPoints(50))
+        ));
+        assert!(!dispatch(&ctx, &lvl2, "experience set Alice 10 levels").await[0].is_error);
+        assert!(matches!(
+            alice_cmd.try_recv().unwrap(),
+            PlayerCommand::Experience(crate::experience::XpAction::SetLevels(10))
+        ));
+        assert!(dispatch(&ctx, &lvl2, "xp set Alice -5 points").await[0].is_error);
     }
 }

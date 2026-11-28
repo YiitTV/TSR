@@ -67,6 +67,10 @@ pub enum PlayerCommand {
         attacker: Option<crate::combat::Attacker>,
         knockback: Vec<crate::combat::Knockback>,
     },
+    /// Modify experience via `/xp` or `/experience`.
+    Experience(crate::experience::XpAction),
+    /// Wake up from a bed (e.g. after night skip).
+    WakeUp,
     Save(Option<oneshot::Sender<()>>),
 }
 
@@ -93,6 +97,7 @@ pub struct PlayerSnapshot {
     pub on_ground: bool,
     pub sneaking: bool,
     pub sprinting: bool,
+    pub sleeping: Option<(i32, i32, i32)>,
 }
 
 /// Everything needed to register a player.
@@ -215,6 +220,7 @@ impl PlayerRegistry {
             on_ground: true,
             sneaking: false,
             sprinting: false,
+            sleeping: None,
         };
         let add = play::encode_player_info_add(
             info.uuid,
@@ -258,7 +264,17 @@ impl PlayerRegistry {
                 play::SERVER_ENTITY_HEAD_ROTATION_ID,
                 play::encode_head_rotation(other.entity_id, other.yaw),
             ));
-            if other.sneaking || other.sprinting {
+            if other.sleeping.is_some() {
+                let _ = sender.send(Packet::new(
+                    play::SERVER_ENTITY_METADATA_ID,
+                    play::encode_entity_sleeping_metadata(
+                        other.entity_id,
+                        other.sleeping,
+                        other.sneaking,
+                        other.sprinting,
+                    ),
+                ));
+            } else if other.sneaking || other.sprinting {
                 let _ = sender.send(Packet::new(
                     play::SERVER_ENTITY_METADATA_ID,
                     play::encode_entity_pose_metadata(
@@ -431,11 +447,35 @@ impl PlayerRegistry {
         }
         entry.snapshot.sneaking = sneaking;
         entry.snapshot.sprinting = sprinting;
+        if entry.snapshot.sleeping.is_some() {
+            return;
+        }
         inner.broadcast_raw(
             play::SERVER_ENTITY_METADATA_ID,
             play::encode_entity_pose_metadata(entity_id, sneaking, sprinting),
             Some(entity_id),
         );
+    }
+
+    /// Updates a player's sleeping bed head position and broadcasts sleeping
+    /// pose + `sleeping_pos` metadata to all players (including the sleeper so
+    /// the client enters/leaves the bed UI).
+    pub fn set_sleeping(&self, entity_id: i32, sleeping: Option<(i32, i32, i32)>) {
+        let mut inner = self.lock();
+        let Some(entry) = inner.players.get_mut(&entity_id) else {
+            return;
+        };
+        if entry.snapshot.sleeping == sleeping {
+            return;
+        }
+        entry.snapshot.sleeping = sleeping;
+        let payload = play::encode_entity_sleeping_metadata(
+            entity_id,
+            sleeping,
+            entry.snapshot.sneaking,
+            entry.snapshot.sprinting,
+        );
+        inner.broadcast_raw(play::SERVER_ENTITY_METADATA_ID, payload, None);
     }
 
     /// Broadcasts an arm swing (`hand` 0 = main, 1 = off hand) to everyone else.
