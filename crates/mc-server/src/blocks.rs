@@ -52,6 +52,8 @@ pub struct BlockDef {
     pub transparent: bool,
     /// How much sky light this block absorbs (15 = opaque).
     pub filter_light: u8,
+    /// Default block light emitted by this block (0..=15).
+    pub emit_light: u8,
     /// Can be placed over without breaking it first.
     pub replaceable: bool,
     pub placement: Placement,
@@ -231,6 +233,35 @@ pub fn is_replaceable(state: u32) -> bool {
 /// Sky light absorbed by the block (15 = fully opaque).
 pub fn light_filter(state: u32) -> u8 {
     by_state(state).map_or(15, |block| block.filter_light)
+}
+
+/// Block light emitted by `state` (0..=15), accounting for `lit` block states
+/// such as furnaces, campfires, redstone lamps, redstone torches and redstone ore.
+pub fn light_emission(state: u32) -> u8 {
+    let Some(block) = by_state(state) else {
+        return 0;
+    };
+    match block.name {
+        "furnace" | "blast_furnace" | "smoker" => {
+            if block.prop_value(state, "lit") == Some("true") { 13 } else { 0 }
+        }
+        "redstone_lamp" => {
+            if block.prop_value(state, "lit") == Some("true") { 15 } else { 0 }
+        }
+        "redstone_ore" | "deepslate_redstone_ore" => {
+            if block.prop_value(state, "lit") == Some("true") { 9 } else { 0 }
+        }
+        "campfire" => {
+            if block.prop_value(state, "lit") == Some("true") { 15 } else { 0 }
+        }
+        "soul_campfire" => {
+            if block.prop_value(state, "lit") == Some("true") { 10 } else { 0 }
+        }
+        "redstone_torch" | "redstone_wall_torch" => {
+            if block.prop_value(state, "lit") == Some("true") { 7 } else { 0 }
+        }
+        _ => block.emit_light,
+    }
 }
 
 /// State to place for `block` when clicking `face` (0 down .. 5 east).

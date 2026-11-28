@@ -9,11 +9,15 @@ pub const SERVER_UPDATE_HEALTH_ID: i32 = 0x66;
 pub const SERVER_DEATH_COMBAT_EVENT_ID: i32 = 0x42;
 pub const SERVER_RESPAWN_ID: i32 = 0x50;
 pub const SERVER_UPDATE_VIEW_POSITION_ID: i32 = 0x5c;
+pub const SERVER_UPDATE_VIEW_DISTANCE_ID: i32 = 0x5d;
+pub const SERVER_SIMULATION_DISTANCE_ID: i32 = 0x6d;
+pub const SERVER_UPDATE_LIGHT_ID: i32 = 0x2f;
 pub const SERVER_CHUNK_BATCH_START_ID: i32 = 0x0c;
 pub const SERVER_CHUNK_ID: i32 = 0x2c;
 pub const SERVER_CHUNK_BATCH_FINISHED_ID: i32 = 0x0b;
 pub const SERVER_UNLOAD_CHUNK_ID: i32 = 0x25;
 pub const CLIENT_CHUNK_BATCH_RECEIVED_ID: i32 = 0x0a;
+pub const CLIENT_SETTINGS_ID: i32 = 0x0d;
 pub const CLIENT_TELEPORT_CONFIRM_ID: i32 = 0x00;
 pub const CLIENT_CLIENT_COMMAND_ID: i32 = 0x0b;
 pub const CLIENT_KEEP_ALIVE_ID: i32 = 0x1b;
@@ -1694,6 +1698,70 @@ pub fn encode_set_title_time(fade_in: i32, stay: i32, fade_out: i32) -> Vec<u8> 
     writer.into_inner()
 }
 
+/// Unload Chunk (`0x25`, protocol 774): `chunkZ` (`i32`) followed by `chunkX` (`i32`)
+/// (matches vanilla `ChunkPos.asLong(x, z)` big-endian order).
+pub fn encode_unload_chunk(chunk_x: i32, chunk_z: i32) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_i32(chunk_z);
+    writer.put_i32(chunk_x);
+    writer.into_inner()
+}
+
+/// Set Chunk Cache Radius / Update View Distance (`0x5d`, protocol 774).
+pub fn encode_update_view_distance(view_distance: u8) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_varint(i32::from(view_distance));
+    writer.into_inner()
+}
+
+/// Set Simulation Distance (`0x6d`, protocol 774).
+pub fn encode_simulation_distance(distance: u8) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_varint(i32::from(distance));
+    writer.into_inner()
+}
+
+/// Client Information (`settings`, `0x00` in configuration, `0x0d` in play, protocol 774).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClientSettings {
+    pub locale: String,
+    pub view_distance: i8,
+    pub chat_flags: i32,
+    pub chat_colors: bool,
+    pub skin_parts: u8,
+    pub main_hand: i32,
+    pub enable_text_filtering: bool,
+    pub enable_server_listing: bool,
+    pub particle_status: i32,
+}
+
+impl ClientSettings {
+    pub fn decode(payload: &[u8]) -> Result<Self, CodecError> {
+        let mut reader = PacketReader::new(payload);
+        let locale = reader.read_string(64)?;
+        let view_distance = reader.read_i8()?;
+        let chat_flags = reader.read_varint()?;
+        let chat_colors = reader.read_bool()?;
+        let skin_parts = reader.read_u8()?;
+        let main_hand = reader.read_varint()?;
+        let enable_text_filtering = reader.read_bool()?;
+        let enable_server_listing = reader.read_bool()?;
+        let particle_status = reader.read_varint()?;
+        reader.finish()?;
+        Ok(Self {
+            locale,
+            view_distance,
+            chat_flags,
+            chat_colors,
+            skin_parts,
+            main_hand,
+            enable_text_filtering,
+            enable_server_listing,
+            particle_status,
+        })
+    }
+}
+
 pub const ENTITY_STATUS_OP_LEVEL_0: i8 = 24;
 
 const MAX_COMMAND_ARG_SIGNATURES: usize = 64;
@@ -2626,5 +2694,36 @@ mod command_packet_tests {
         assert_eq!(r.read_string(64).unwrap(), "minecraft:mob_effect");
         assert_eq!(r.read_varint().unwrap(), 0);
         r.finish().unwrap();
+    }
+
+    #[test]
+    fn unload_chunk_view_distance_simulation_distance_and_client_settings_bytes() {
+        // unload_chunk (0x25): chunkZ first, then chunkX
+        let unload = encode_unload_chunk(5, -2);
+        let mut r = PacketReader::new(&unload);
+        assert_eq!(r.read_i32().unwrap(), -2);
+        assert_eq!(r.read_i32().unwrap(), 5);
+        r.finish().unwrap();
+
+        // update_view_distance (0x5d) & simulation_distance (0x6d)
+        assert_eq!(encode_update_view_distance(6), vec![6]);
+        assert_eq!(encode_simulation_distance(10), vec![10]);
+
+        // settings (0x00 config / 0x0d play)
+        let mut w = PacketWriter::new();
+        w.put_string("en_us", 16).unwrap();
+        w.put_i8(12);
+        w.put_varint(0);
+        w.put_bool(true);
+        w.put_u8(0x7f);
+        w.put_varint(1);
+        w.put_bool(false);
+        w.put_bool(true);
+        w.put_varint(0);
+        let decoded = ClientSettings::decode(&w.into_inner()).unwrap();
+        assert_eq!(decoded.locale, "en_us");
+        assert_eq!(decoded.view_distance, 12);
+        assert_eq!(decoded.main_hand, 1);
+        assert!(decoded.enable_server_listing);
     }
 }

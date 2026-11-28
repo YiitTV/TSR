@@ -257,6 +257,72 @@ pub fn encode_chunk_packet_full(
     writer.into_inner()
 }
 
+/// Encodes an Update Light (`0x2f`, protocol 774) packet for `(chunk_x, chunk_z)`.
+///
+/// Each slice has length `light_sections` (`section_count + 2`):
+/// - `None` leaves that light section untouched on the client (0 in both masks).
+/// - `Some(array)` with any non-zero byte sets the section bit in the data mask and sends the 2048-byte array.
+/// - `Some(array)` with all zeros sets the section bit in the empty mask and omits the array.
+pub fn encode_update_light(
+    chunk_x: i32,
+    chunk_z: i32,
+    sky_light: &[Option<&[u8]>],
+    block_light: &[Option<&[u8]>],
+) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    writer.put_varint(chunk_x);
+    writer.put_varint(chunk_z);
+
+    let classify = |sections: &[Option<&[u8]>]| -> (i64, i64) {
+        let (mut non_empty, mut empty) = (0_i64, 0_i64);
+        for (idx, entry) in sections.iter().enumerate() {
+            if let Some(array) = entry {
+                assert_eq!(array.len(), LIGHT_ARRAY_BYTES);
+                if array.iter().any(|&b| b != 0) {
+                    non_empty |= 1_i64 << idx;
+                } else {
+                    empty |= 1_i64 << idx;
+                }
+            }
+        }
+        (non_empty, empty)
+    };
+
+    let (sky_mask, empty_sky_mask) = classify(sky_light);
+    let (block_mask, empty_block_mask) = classify(block_light);
+
+    let write_mask = |writer: &mut PacketWriter, mask: i64| {
+        if mask == 0 {
+            writer.put_varint(0);
+        } else {
+            writer.put_varint(1);
+            writer.put_i64(mask);
+        }
+    };
+    write_mask(&mut writer, sky_mask);
+    write_mask(&mut writer, block_mask);
+    write_mask(&mut writer, empty_sky_mask);
+    write_mask(&mut writer, empty_block_mask);
+
+    writer.put_varint(sky_mask.count_ones() as i32);
+    for (idx, entry) in sky_light.iter().enumerate() {
+        if sky_mask & (1_i64 << idx) != 0 {
+            let array = entry.expect("bit set only for Some");
+            writer.put_varint(LIGHT_ARRAY_BYTES as i32);
+            writer.put_bytes(array);
+        }
+    }
+    writer.put_varint(block_mask.count_ones() as i32);
+    for (idx, entry) in block_light.iter().enumerate() {
+        if block_mask & (1_i64 << idx) != 0 {
+            let array = entry.expect("bit set only for Some");
+            writer.put_varint(LIGHT_ARRAY_BYTES as i32);
+            writer.put_bytes(array);
+        }
+    }
+    writer.into_inner()
+}
+
 fn write_indirect(
     writer: &mut PacketWriter,
     blocks: &[u32; SECTION_VOLUME],
@@ -508,6 +574,40 @@ mod tests {
         let bl = reader.read_byte_array(LIGHT_ARRAY_BYTES).unwrap();
         assert_eq!(bl.len(), LIGHT_ARRAY_BYTES);
         assert_eq!(bl[0], 0xff);
+        reader.finish().unwrap();
+    }
+
+    #[test]
+    fn update_light_encodes_varint_coords_and_sparse_section_masks() {
+        let bright = [0xee_u8; LIGHT_ARRAY_BYTES];
+        let dark = [0x00_u8; LIGHT_ARRAY_BYTES];
+        let mut sky: Vec<Option<&[u8]>> = vec![None; LIGHT_SECTIONS];
+        let mut block: Vec<Option<&[u8]>> = vec![None; LIGHT_SECTIONS];
+        sky[5] = Some(&bright);
+        sky[6] = Some(&dark);
+        block[9] = Some(&bright);
+
+        let payload = encode_update_light(-3, 7, &sky, &block);
+        let mut reader = PacketReader::new(&payload);
+        assert_eq!(reader.read_varint().unwrap(), -3);
+        assert_eq!(reader.read_varint().unwrap(), 7);
+        // skyLightMask = bit 5
+        assert_eq!(reader.read_varint().unwrap(), 1);
+        assert_eq!(reader.read_i64().unwrap(), 1 << 5);
+        // blockLightMask = bit 9
+        assert_eq!(reader.read_varint().unwrap(), 1);
+        assert_eq!(reader.read_i64().unwrap(), 1 << 9);
+        // emptySkyLightMask = bit 6
+        assert_eq!(reader.read_varint().unwrap(), 1);
+        assert_eq!(reader.read_i64().unwrap(), 1 << 6);
+        // emptyBlockLightMask = 0 longs
+        assert_eq!(reader.read_varint().unwrap(), 0);
+        // 1 sky light array
+        assert_eq!(reader.read_varint().unwrap(), 1);
+        assert_eq!(reader.read_byte_array(LIGHT_ARRAY_BYTES).unwrap(), bright);
+        // 1 block light array
+        assert_eq!(reader.read_varint().unwrap(), 1);
+        assert_eq!(reader.read_byte_array(LIGHT_ARRAY_BYTES).unwrap(), bright);
         reader.finish().unwrap();
     }
 }

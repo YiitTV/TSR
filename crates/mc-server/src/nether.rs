@@ -272,6 +272,13 @@ pub fn block_at(x: i32, y: i32, z: i32) -> u32 {
     u32::from(chunk[index(x.rem_euclid(16) as usize, y, z.rem_euclid(16) as usize)])
 }
 
+/// Returns a flat copy of generated Nether block states for `(chunk_x, chunk_z)`,
+/// indexed as `((y as usize) << 8) | (lz << 4) | lx`.
+pub(crate) fn chunk_blocks_copy(chunk_x: i32, chunk_z: i32) -> Vec<u16> {
+    (*chunk_blocks(chunk_x, chunk_z)).clone()
+}
+
+#[allow(dead_code)]
 pub fn generate_sections(chunk_x: i32, chunk_z: i32) -> Vec<ChunkSection> {
     let data = chunk_blocks(chunk_x, chunk_z);
     (0..NETHER_SECTIONS)
@@ -290,6 +297,7 @@ pub fn generate_sections(chunk_x: i32, chunk_z: i32) -> Vec<ChunkSection> {
         .collect()
 }
 
+#[allow(dead_code)]
 fn emitted_block_light(state: u32) -> u8 {
     if state == blocks::GLOWSTONE || state == blocks::FIRE {
         return 15;
@@ -306,12 +314,14 @@ fn emitted_block_light(state: u32) -> u8 {
     0
 }
 
+#[allow(dead_code)]
 fn is_fluid(state: u32) -> bool {
     matches!(blocks::by_state(state).map(|b| b.name), Some("water" | "lava"))
 }
 
 /// Encodes Nether chunk sections with `nether_wastes` biome, heightmaps,
 /// NO sky light, and BFS block light from lava / glowstone / fire / portals.
+#[allow(dead_code)]
 pub fn encode_chunk(chunk_x: i32, chunk_z: i32, sections: &[ChunkSection]) -> Vec<u8> {
     assert_eq!(sections.len(), NETHER_SECTIONS);
     let mut flat = vec![0_u16; WORLD_HEIGHT * 256];
@@ -338,6 +348,7 @@ pub fn encode_chunk(chunk_x: i32, chunk_z: i32, sections: &[ChunkSection]) -> Ve
     )
 }
 
+#[allow(dead_code)]
 fn compute_heightmaps_and_block_light(flat: &[u16]) -> (Heightmaps, Vec<Vec<u8>>) {
     let mut world_surface = [0_u16; 256];
     let mut motion_blocking = [0_u16; 256];

@@ -58,6 +58,16 @@ impl Server {
         let world = Arc::new(World::open(config.world.clone())?);
         let game = GameState::load(&config.world.path, &config.game)?;
         let players = Arc::new(PlayerRegistry::new());
+        let players_for_light = players.clone();
+        world.set_light_update_hook(Arc::new(move |dim, cx, cz, payload| {
+            players_for_light.broadcast_in_chunk(
+                dim,
+                cx,
+                cz,
+                crate::players::Packet::new(mc_protocol::play::SERVER_UPDATE_LIGHT_ID, payload),
+                None,
+            );
+        }));
         let admin = AdminStore::load(
             &root,
             config.admin.whitelist,
@@ -86,9 +96,9 @@ impl Server {
             warn!("offline mode is enabled; player identities are not authenticated");
         }
 
-        let _game_tick = self.game.spawn_tick_task();
-        let _entity_tick = self.entities.spawn_tick_task();
-        let _block_tick = self.block_ticks.spawn_tick_task();
+        let game_tick = self.game.spawn_tick_task();
+        let entity_tick = self.entities.spawn_tick_task();
+        let block_tick = self.block_ticks.spawn_tick_task();
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (conn_done_tx, mut conn_done_rx) = mpsc::channel::<()>(1);
 
@@ -171,6 +181,12 @@ impl Server {
             .is_err()
         {
             warn!("timed out waiting for active connections to save during shutdown");
+        }
+        game_tick.abort();
+        entity_tick.abort();
+        block_tick.abort();
+        if let Err(error) = self.entities.save() {
+            warn!(%error, "could not save entities");
         }
         if let Err(error) = self.game.save() {
             warn!(%error, "could not save level state");

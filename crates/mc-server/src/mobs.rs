@@ -1235,6 +1235,7 @@ mod tests {
             sprinting: false,
             sleeping: None,
             dimension: Dimension::Overworld,
+            view_distance: crate::players::DEFAULT_VIEW_DISTANCE,
         }
     }
 

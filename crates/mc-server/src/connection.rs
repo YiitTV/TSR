@@ -104,13 +104,15 @@ pub async fn handle(
             let Some(profile) = profile else {
                 return Ok(());
             };
-            timeout(config.login_timeout(), handle_configuration(&mut transport))
-                .await
-                .map_err(|_| ConnectionError::Timeout)??;
+            let client_view_distance =
+                timeout(config.login_timeout(), handle_configuration(&mut transport))
+                    .await
+                    .map_err(|_| ConnectionError::Timeout)??;
             handle_play(
                 &mut transport,
                 config,
                 &profile,
+                client_view_distance,
                 world,
                 players,
                 entities,
@@ -271,7 +273,9 @@ async fn handle_login(
     Ok(Some(profile))
 }
 
-async fn handle_configuration(transport: &mut ServerTransport) -> Result<(), ConnectionError> {
+async fn handle_configuration(
+    transport: &mut ServerTransport,
+) -> Result<Option<u8>, ConnectionError> {
     let vanilla_pack = configuration::KnownPack::vanilla();
     let packs = configuration::encode_known_packs(std::slice::from_ref(&vanilla_pack))?;
     transport
@@ -284,6 +288,7 @@ async fn handle_configuration(transport: &mut ServerTransport) -> Result<(), Con
         .write_frame(configuration::SERVER_SELECT_KNOWN_PACKS_ID, &packs)
         .await?;
     let mut finish_sent = false;
+    let mut client_view_distance = None;
     loop {
         let frame = read_required_frame(transport).await?;
         match frame.id {
@@ -314,7 +319,7 @@ async fn handle_configuration(transport: &mut ServerTransport) -> Result<(), Con
                 if !frame.payload.is_empty() {
                     return Err(CodecError::TrailingBytes(frame.payload.len()).into());
                 }
-                return Ok(());
+                return Ok(client_view_distance);
             }
             configuration::CLIENT_KEEP_ALIVE_ID => {
                 let mut reader = PacketReader::new(&frame.payload);
@@ -324,8 +329,14 @@ async fn handle_configuration(transport: &mut ServerTransport) -> Result<(), Con
                     .write_frame(configuration::SERVER_KEEP_ALIVE_ID, &frame.payload)
                     .await?;
             }
-            configuration::CLIENT_SETTINGS_ID
-            | configuration::CLIENT_COOKIE_RESPONSE_ID
+            configuration::CLIENT_SETTINGS_ID => {
+                if let Ok(settings) = play::ClientSettings::decode(&frame.payload) {
+                    if settings.view_distance >= 2 {
+                        client_view_distance = Some(settings.view_distance as u8);
+                    }
+                }
+            }
+            configuration::CLIENT_COOKIE_RESPONSE_ID
             | configuration::CLIENT_CUSTOM_PAYLOAD_ID
             | configuration::CLIENT_PONG_ID
             | configuration::CLIENT_RESOURCE_PACK_RESPONSE_ID => {
@@ -343,6 +354,7 @@ async fn handle_play(
     transport: &mut ServerTransport,
     config: Arc<Config>,
     profile: &GameProfile,
+    client_view_distance: Option<u8>,
     world: Arc<World>,
     players: Arc<PlayerRegistry>,
     entities: Arc<crate::entities::EntityManager>,
@@ -352,6 +364,8 @@ async fn handle_play(
     peer_ip: IpAddr,
 ) -> Result<(), ConnectionError> {
     let entity_id = players.allocate_entity_id();
+    let mut view_distance = client_view_distance
+        .map_or(config.play.view_distance, |d| d.clamp(2, config.play.view_distance));
     let mut state = world.load_player(profile.uuid).await?;
     if state.health <= 0.0 {
         state = world.spawn_state();
@@ -366,7 +380,7 @@ async fn handle_play(
         hardcore: config.game.hardcore,
         enable_respawn_screen: !game_rx_initial.rules.immediate_respawn(),
         max_players: config.status.max_players,
-        view_distance: config.play.view_distance,
+        view_distance,
         simulation_distance: config.play.simulation_distance,
         dimension: state.dimension.type_id(),
         dimension_name: state.dimension.name().to_owned(),
@@ -436,7 +450,7 @@ async fn handle_play(
         center,
         &world,
         state.dimension,
-        config.play.view_distance,
+        view_distance,
         &mut loaded_chunks,
     )
     .await?;
@@ -476,6 +490,18 @@ async fn handle_play(
         .write_frame(
             play::SERVER_SET_EXPERIENCE_ID,
             &play::encode_set_experience(state.xp_progress, state.xp_level, state.xp_total),
+        )
+        .await?;
+    transport
+        .write_frame(
+            play::SERVER_UPDATE_VIEW_DISTANCE_ID,
+            &play::encode_update_view_distance(view_distance),
+        )
+        .await?;
+    transport
+        .write_frame(
+            play::SERVER_SIMULATION_DISTANCE_ID,
+            &play::encode_simulation_distance(config.play.simulation_distance),
         )
         .await?;
     info!(username = profile.username, uuid = %profile.uuid, "entered play state");
@@ -519,7 +545,7 @@ async fn handle_play(
     let mut sleep_ticks: u16 = 0;
     let mut active_effects = crate::effects::ActiveEffects::default();
     let mut spam_limiter = chat::SpamLimiter::default();
-    let (mut outbound, mut control_rx) = players.join_with_commands_in(
+    let (mut outbound, mut control_rx) = players.join_with_view_distance_in(
         JoinInfo {
             entity_id,
             uuid: profile.uuid,
@@ -533,8 +559,10 @@ async fn handle_play(
             pitch: state.pitch,
         },
         state.dimension,
+        view_distance,
         Some(peer_ip),
     )?;
+    entities.sync_viewer(entity_id);
     let mut shutdown_rx = shutdown.subscribe();
     let cmd_ctx = commands::CommandContext {
         config: config.clone(),
@@ -623,7 +651,7 @@ async fn handle_play(
                                     new_center,
                                     &world,
                                     state.dimension,
-                                    config.play.view_distance,
+                                    view_distance,
                                     &mut loaded_chunks,
                                 )
                                 .await?;
@@ -729,8 +757,10 @@ async fn handle_play(
                                     let dealt = active_effects.reduce_damage(dealt);
                                     state.health = (state.health - dealt).max(0.0);
                                     survival::add_exhaustion(&mut state, crate::combat::HURT_EXHAUSTION);
-                                    players.broadcast_in_dimension(
+                                    players.broadcast_near(
                                         state.dimension,
+                                        state.x,
+                                        state.z,
                                         players::Packet::new(
                                             crate::combat::SERVER_DAMAGE_EVENT_ID,
                                             crate::combat::encode_damage_event(
@@ -882,8 +912,10 @@ async fn handle_play(
                                         let raw_dmg = crate::effects::instant_damage_amount(amplifier);
                                         let dealt = active_effects.reduce_damage(raw_dmg);
                                         state.health = (state.health - dealt).max(0.0);
-                                        players.broadcast_in_dimension(
+                                        players.broadcast_near(
                                             state.dimension,
+                                            state.x,
+                                            state.z,
                                             players::Packet::new(
                                                 crate::combat::SERVER_DAMAGE_EVENT_ID,
                                                 crate::combat::encode_damage_event(
@@ -1127,7 +1159,7 @@ async fn handle_play(
                                 &mut containers,
                                 entity_id,
                                 entry_axis,
-                                config.play.view_distance,
+                                view_distance,
                                 &mut loaded_chunks,
                                 next_teleport,
                             )
@@ -1256,6 +1288,36 @@ async fn handle_play(
                         pending_keep_alive = None;
                         let rtt_ms = sent_at.elapsed().as_millis().min(i32::MAX as u128) as i32;
                         players.update_latency(entity_id, rtt_ms);
+                    } else if frame.id == play::CLIENT_SETTINGS_ID {
+                        if let Ok(settings) = play::ClientSettings::decode(&frame.payload) {
+                            let requested = settings.view_distance.max(2) as u8;
+                            let new_vd = requested.clamp(2, config.play.view_distance);
+                            if new_vd != view_distance {
+                                view_distance = new_vd;
+                                login.view_distance = view_distance;
+                                transport
+                                    .write_frame(
+                                        play::SERVER_UPDATE_VIEW_DISTANCE_ID,
+                                        &play::encode_update_view_distance(view_distance),
+                                    )
+                                    .await?;
+                                players.set_view_distance(entity_id, view_distance);
+                                entities.sync_viewer(entity_id);
+                                let center = (
+                                    (state.x.floor() as i32).div_euclid(16),
+                                    (state.z.floor() as i32).div_euclid(16),
+                                );
+                                update_chunks(
+                                    transport,
+                                    center,
+                                    &world,
+                                    state.dimension,
+                                    view_distance,
+                                    &mut loaded_chunks,
+                                )
+                                .await?;
+                            }
+                        }
                     } else if frame.id == play::CLIENT_CHAT_COMMAND_ID
                         || frame.id == play::CLIENT_CHAT_COMMAND_SIGNED_ID
                     {
@@ -1367,7 +1429,7 @@ async fn handle_play(
                                 &world,
                                 &mut login,
                                 &mut state,
-                                config.play.view_distance,
+                                view_distance,
                                 &mut loaded_chunks,
                                 next_teleport,
                                 game.snapshot().rules.keep_inventory(),
@@ -1909,7 +1971,7 @@ async fn handle_play(
                                 new_center,
                                 &world,
                                 state.dimension,
-                                config.play.view_distance,
+                                view_distance,
                                 &mut loaded_chunks,
                             )
                             .await?;
@@ -2632,11 +2694,8 @@ async fn update_chunks(
         .collect();
     let removals: Vec<_> = loaded.difference(&area).copied().collect();
     for (x, z) in removals {
-        let mut payload = PacketWriter::new();
-        payload.put_i32(x);
-        payload.put_i32(z);
         transport
-            .write_frame(play::SERVER_UNLOAD_CHUNK_ID, &payload.into_inner())
+            .write_frame(play::SERVER_UNLOAD_CHUNK_ID, &play::encode_unload_chunk(x, z))
             .await?;
     }
     let additions: Vec<_> = terrain::chunk_area(center.0, center.1, view_distance)
@@ -3620,6 +3679,9 @@ mod tests {
                 | play::SERVER_PLAYER_INFO_ID
                 | play::SERVER_UPDATE_TIME_ID
                 | play::SERVER_SET_EXPERIENCE_ID
+                | play::SERVER_UPDATE_VIEW_DISTANCE_ID
+                | play::SERVER_SIMULATION_DISTANCE_ID
+                | play::SERVER_UPDATE_LIGHT_ID
                 | play::SERVER_SOUND_EFFECT_ID
                 | 0x01 | 0x51 | 0x61 // Spawn Entity, head rotation, metadata (players already online)
                 | play::SERVER_GAME_EVENT_ID => continue,
@@ -3735,6 +3797,7 @@ mod tests {
                 play::SERVER_UPDATE_TIME_ID
                     | play::SERVER_PLAYER_INFO_ID
                     | play::SERVER_SET_EXPERIENCE_ID
+                    | play::SERVER_UPDATE_LIGHT_ID
                     | play::SERVER_SOUND_EFFECT_ID
             ) {
                 return frame;
@@ -3836,6 +3899,16 @@ mod tests {
         let server = tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.unwrap();
             let players = Arc::new(PlayerRegistry::new());
+            let players_for_light = players.clone();
+            task_world.set_light_update_hook(Arc::new(move |dim, cx, cz, payload| {
+                players_for_light.broadcast_in_chunk(
+                    dim,
+                    cx,
+                    cz,
+                    players::Packet::new(play::SERVER_UPDATE_LIGHT_ID, payload),
+                    None,
+                );
+            }));
             let entities = crate::entities::EntityManager::new(players.clone(), task_world.clone());
             let _tick = entities.spawn_tick_task();
             handle(
@@ -4101,6 +4174,175 @@ mod tests {
         drop(attacker);
         drop(victim);
         server.await.unwrap();
+        std::fs::remove_dir_all(world.root()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sends_view_and_simulation_distance_unloads_on_shrink_and_emits_update_light() {
+        let mut config = Config {
+            login: crate::config::LoginConfig {
+                online_mode: false,
+                compression_threshold: 8,
+                ..crate::config::LoginConfig::default()
+            },
+            ..Config::default()
+        };
+        config.world.path =
+            std::env::temp_dir().join(format!("rustmc-viewlight-{}", rand::random::<u64>()));
+        config.play.view_distance = 3;
+        config.play.simulation_distance = 5;
+        let world = Arc::new(World::open(config.world.clone()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let login = Arc::new(LoginService::new(config.login.clone()).unwrap());
+        let admin = AdminStore::in_memory(config.admin.whitelist, config.admin.op_permission_level);
+        let config = Arc::new(config);
+        let task_world = world.clone();
+        let (shutdown, _shutdown_rx) = watch::channel(false);
+        let server = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            let players = Arc::new(PlayerRegistry::new());
+            let players_for_light = players.clone();
+            task_world.set_light_update_hook(Arc::new(move |dim, cx, cz, payload| {
+                players_for_light.broadcast_in_chunk(
+                    dim,
+                    cx,
+                    cz,
+                    players::Packet::new(play::SERVER_UPDATE_LIGHT_ID, payload),
+                    None,
+                );
+            }));
+            let entities = crate::entities::EntityManager::new(players.clone(), task_world.clone());
+            handle(
+                stream,
+                config,
+                login,
+                task_world,
+                players,
+                entities,
+                crate::game_state::GameState::in_memory(crate::game_state::LevelState::default()),
+                admin,
+                shutdown,
+                peer.ip(),
+            )
+            .await
+        });
+
+        let mut client = connect_offline(address, "ViewTester").await;
+        // Finish configuration.
+        let _flags = client.read_frame().await.unwrap().unwrap();
+        let select = client.read_frame().await.unwrap().unwrap();
+        let packs = configuration::decode_known_packs(&select.payload).unwrap();
+        client
+            .write_frame(
+                configuration::CLIENT_SELECT_KNOWN_PACKS_ID,
+                &configuration::encode_known_packs(&packs).unwrap(),
+            )
+            .await
+            .unwrap();
+        for _ in registries::SYNCED_REGISTRIES {
+            client.read_frame().await.unwrap().unwrap();
+        }
+        client.read_frame().await.unwrap().unwrap(); // tags
+        client.read_frame().await.unwrap().unwrap(); // finish config
+        client
+            .write_frame(configuration::CLIENT_FINISH_CONFIGURATION_ID, &[])
+            .await
+            .unwrap();
+
+        // Drain initial login until keep-alive and verify view_distance=3 & simulation_distance=5 packets arrive.
+        let mut saw_view_dist = None;
+        let mut saw_sim_dist = None;
+        let mut initial_chunks = 0_usize;
+        loop {
+            let frame = client.read_frame().await.unwrap().unwrap();
+            match frame.id {
+                play::SERVER_POSITION_ID => {
+                    let tid = PacketReader::new(&frame.payload).read_varint().unwrap();
+                    let mut c = PacketWriter::new();
+                    c.put_varint(tid);
+                    client
+                        .write_frame(play::CLIENT_TELEPORT_CONFIRM_ID, &c.into_inner())
+                        .await
+                        .unwrap();
+                }
+                play::SERVER_CHUNK_ID => initial_chunks += 1,
+                play::SERVER_UPDATE_VIEW_DISTANCE_ID => {
+                    saw_view_dist = Some(PacketReader::new(&frame.payload).read_varint().unwrap());
+                }
+                play::SERVER_SIMULATION_DISTANCE_ID => {
+                    saw_sim_dist = Some(PacketReader::new(&frame.payload).read_varint().unwrap());
+                }
+                play::SERVER_KEEP_ALIVE_ID => {
+                    client
+                        .write_frame(play::CLIENT_KEEP_ALIVE_ID, &frame.payload)
+                        .await
+                        .unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(initial_chunks, 49); // (2*3+1)^2
+        assert_eq!(saw_view_dist, Some(3));
+        assert_eq!(saw_sim_dist, Some(5));
+
+        // Send Client Settings lowering view distance from 3 to 2 -> expect 49 - 25 = 24 unloads
+        // with chunkZ written before chunkX.
+        let mut settings = PacketWriter::new();
+        settings.put_string("en_us", 16).unwrap();
+        settings.put_i8(2);
+        settings.put_varint(0);
+        settings.put_bool(true);
+        settings.put_u8(0x7f);
+        settings.put_varint(1);
+        settings.put_bool(false);
+        settings.put_bool(true);
+        settings.put_varint(0);
+        client
+            .write_frame(play::CLIENT_SETTINGS_ID, &settings.into_inner())
+            .await
+            .unwrap();
+
+        let mut new_vd = None;
+        let mut unloaded = HashSet::new();
+        while unloaded.len() < 24 {
+            let frame = client.read_frame().await.unwrap().unwrap();
+            match frame.id {
+                play::SERVER_UPDATE_VIEW_DISTANCE_ID => {
+                    new_vd = Some(PacketReader::new(&frame.payload).read_varint().unwrap());
+                }
+                play::SERVER_UNLOAD_CHUNK_ID => {
+                    let mut r = PacketReader::new(&frame.payload);
+                    let cz = r.read_i32().unwrap();
+                    let cx = r.read_i32().unwrap();
+                    r.finish().unwrap();
+                    assert!(cx.abs() == 3 || cz.abs() == 3, "only outer ring unloaded: ({cx},{cz})");
+                    assert!(unloaded.insert((cx, cz)));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(new_vd, Some(2));
+        assert_eq!(unloaded.len(), 24);
+
+        // Place a torch on the chunk (0, 0) / (1, 0) border and verify Update Light arrives for both chunks.
+        world.set_block(15, 65, 8, crate::blocks::TORCH).await.unwrap();
+        let mut lit_chunks = HashSet::new();
+        while !lit_chunks.contains(&(0, 0)) || !lit_chunks.contains(&(1, 0)) {
+            let frame = client.read_frame().await.unwrap().unwrap();
+            if frame.id == play::SERVER_UPDATE_LIGHT_ID {
+                let mut r = PacketReader::new(&frame.payload);
+                let cx = r.read_varint().unwrap();
+                let cz = r.read_varint().unwrap();
+                lit_chunks.insert((cx, cz));
+            }
+        }
+        assert!(lit_chunks.contains(&(0, 0)));
+        assert!(lit_chunks.contains(&(1, 0)));
+
+        drop(client);
+        server.await.unwrap().unwrap();
         std::fs::remove_dir_all(world.root()).unwrap();
     }
 }

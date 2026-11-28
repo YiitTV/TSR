@@ -516,6 +516,12 @@ pub fn block_at(x: i32, y: i32, z: i32) -> u32 {
     u32::from(chunk[index(x.rem_euclid(16) as usize, y, z.rem_euclid(16) as usize)])
 }
 
+/// Returns a flat copy of generated Overworld block states for `(chunk_x, chunk_z)`,
+/// indexed as `(((y - MIN_Y) as usize) << 8) | (lz << 4) | lx`.
+pub(crate) fn chunk_blocks_copy(chunk_x: i32, chunk_z: i32) -> Vec<u16> {
+    (*chunk_blocks(chunk_x, chunk_z)).clone()
+}
+
 /// Y a player should stand at to spawn on top of the generated terrain.
 pub fn spawn_height(x: f64, z: f64) -> f64 {
     let (bx, bz) = (x.floor() as i32, z.floor() as i32);
@@ -529,6 +535,7 @@ pub fn spawn_height(x: f64, z: f64) -> f64 {
     f64::from(SEA_LEVEL + 1)
 }
 
+#[allow(dead_code)]
 pub fn generate_sections(chunk_x: i32, chunk_z: i32) -> Vec<ChunkSection> {
     let data = chunk_blocks(chunk_x, chunk_z);
     (0..OVERWORLD_SECTIONS)
@@ -547,12 +554,14 @@ pub fn generate_sections(chunk_x: i32, chunk_z: i32) -> Vec<ChunkSection> {
         .collect()
 }
 
+#[allow(dead_code)]
 fn is_fluid(state: u32) -> bool {
     matches!(blocks::by_state(state).map(|b| b.name), Some("water" | "lava"))
 }
 
 /// Encodes sections (generated terrain plus any edits) with real heightmaps
 /// and sky light.
+#[allow(dead_code)]
 pub fn encode_chunk(chunk_x: i32, chunk_z: i32, sections: &[ChunkSection]) -> Vec<u8> {
     let mut flat = vec![0_u16; WORLD_HEIGHT * 256];
     for (section_index, section) in sections.iter().enumerate() {
@@ -570,6 +579,7 @@ pub fn encode_chunk(chunk_x: i32, chunk_z: i32, sections: &[ChunkSection]) -> Ve
     encode_chunk_packet_with_light(chunk_x, chunk_z, &data, &heightmaps, &sky_light)
 }
 
+#[allow(dead_code)]
 fn compute_lighting(flat: &[u16]) -> (Heightmaps, Vec<Vec<u8>>) {
     let mut world_surface = [0_u16; 256];
     let mut motion_blocking = [0_u16; 256];

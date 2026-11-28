@@ -522,8 +522,10 @@ pub fn handle_attack(
                 },
             );
             if outcome.critical {
-                players.broadcast_in_dimension(
+                players.broadcast_near(
                     state.dimension,
+                    victim.x,
+                    victim.z,
                     Packet::new(
                         play::SERVER_ANIMATION_ID,
                         play::encode_entity_animation(target, ANIMATION_CRITICAL_HIT),

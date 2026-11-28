@@ -11,7 +11,7 @@
 //! [`PlayerRegistry::broadcast_system_message`].
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     net::IpAddr,
     sync::{
         Mutex, MutexGuard,
@@ -89,6 +89,9 @@ pub enum PlayersError {
     Codec(#[from] mc_protocol::codec::CodecError),
 }
 
+/// Default per-player view distance (in chunks) when none is specified explicitly.
+pub const DEFAULT_VIEW_DISTANCE: u8 = 8;
+
 /// Public, copyable view of an online player.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayerSnapshot {
@@ -106,6 +109,27 @@ pub struct PlayerSnapshot {
     pub sprinting: bool,
     pub sleeping: Option<(i32, i32, i32)>,
     pub dimension: Dimension,
+    pub view_distance: u8,
+}
+
+impl PlayerSnapshot {
+    pub fn chunk_pos(&self) -> (i32, i32) {
+        (
+            (self.x.floor() as i32).div_euclid(16),
+            (self.z.floor() as i32).div_euclid(16),
+        )
+    }
+
+    /// Returns whether this player's view distance square covers chunk `(chunk_x, chunk_z)`.
+    pub fn covers_chunk(&self, chunk_x: i32, chunk_z: i32) -> bool {
+        let (pcx, pcz) = self.chunk_pos();
+        let radius = i32::from(self.view_distance);
+        (chunk_x - pcx).abs() <= radius && (chunk_z - pcz).abs() <= radius
+    }
+
+    pub fn covers_block(&self, x: i32, z: i32) -> bool {
+        self.covers_chunk(x.div_euclid(16), z.div_euclid(16))
+    }
 }
 
 /// Everything needed to register a player.
@@ -130,6 +154,8 @@ struct Entry {
     ip: Option<IpAddr>,
     /// Position as the other clients currently believe it to be.
     sent: (f64, f64, f64),
+    /// Entity ids of other players currently spawned on this player's client.
+    seeing: HashSet<i32>,
     sender: mpsc::UnboundedSender<Packet>,
     commands: mpsc::UnboundedSender<PlayerCommand>,
 }
@@ -137,6 +163,45 @@ struct Entry {
 impl Entry {
     fn send(&self, id: i32, payload: Vec<u8>) {
         let _ = self.sender.send(Packet { id, payload });
+    }
+}
+
+fn send_player_spawn_to(sender: &mpsc::UnboundedSender<Packet>, subject: &PlayerSnapshot) {
+    let _ = sender.send(Packet::new(
+        play::SERVER_SPAWN_ENTITY_ID,
+        play::encode_spawn_player(
+            subject.entity_id,
+            subject.uuid,
+            subject.x,
+            subject.y,
+            subject.z,
+            subject.yaw,
+            subject.pitch,
+        ),
+    ));
+    let _ = sender.send(Packet::new(
+        play::SERVER_ENTITY_HEAD_ROTATION_ID,
+        play::encode_head_rotation(subject.entity_id, subject.yaw),
+    ));
+    if subject.sleeping.is_some() {
+        let _ = sender.send(Packet::new(
+            play::SERVER_ENTITY_METADATA_ID,
+            play::encode_entity_sleeping_metadata(
+                subject.entity_id,
+                subject.sleeping,
+                subject.sneaking,
+                subject.sprinting,
+            ),
+        ));
+    } else if subject.sneaking || subject.sprinting {
+        let _ = sender.send(Packet::new(
+            play::SERVER_ENTITY_METADATA_ID,
+            play::encode_entity_pose_metadata(
+                subject.entity_id,
+                subject.sneaking,
+                subject.sprinting,
+            ),
+        ));
     }
 }
 
@@ -168,6 +233,108 @@ impl Inner {
 
     fn broadcast_raw_in(&self, dim: Dimension, id: i32, payload: Vec<u8>, except: Option<i32>) {
         self.broadcast_in(dim, &Packet { id, payload }, except);
+    }
+
+    fn broadcast_in_chunk(
+        &self,
+        dim: Dimension,
+        chunk_x: i32,
+        chunk_z: i32,
+        packet: &Packet,
+        except: Option<i32>,
+    ) {
+        for (id, entry) in &self.players {
+            if entry.snapshot.dimension == dim
+                && Some(*id) != except
+                && entry.snapshot.covers_chunk(chunk_x, chunk_z)
+            {
+                let _ = entry.sender.send(packet.clone());
+            }
+        }
+    }
+
+    fn broadcast_to_viewers(&self, subject_id: i32, packet: &Packet, include_self: bool) {
+        for (&id, entry) in &self.players {
+            if (include_self && id == subject_id) || entry.seeing.contains(&subject_id) {
+                let _ = entry.sender.send(packet.clone());
+            }
+        }
+    }
+
+    fn broadcast_raw_to_viewers(
+        &self,
+        subject_id: i32,
+        id: i32,
+        payload: Vec<u8>,
+        include_self: bool,
+    ) {
+        self.broadcast_to_viewers(subject_id, &Packet { id, payload }, include_self);
+    }
+
+    /// Reconciles mutual player visibility between `entity_id` and every other online player.
+    /// If `movement_packets` is non-empty, sends them to viewers who already saw `entity_id`
+    /// and continue to see `entity_id`.
+    fn sync_visibility_for(&mut self, entity_id: i32, movement_packets: &[Packet]) {
+        let Some(subject_snap) = self.players.get(&entity_id).map(|e| e.snapshot.clone()) else {
+            return;
+        };
+        let (scx, scz) = subject_snap.chunk_pos();
+        let destroy_subject = play::encode_remove_entities(&[entity_id]);
+        let other_ids: Vec<i32> = self
+            .players
+            .keys()
+            .copied()
+            .filter(|&id| id != entity_id)
+            .collect();
+
+        let mut to_spawn_for_self: Vec<PlayerSnapshot> = Vec::new();
+        let mut to_destroy_for_self: Vec<i32> = Vec::new();
+
+        for other_id in other_ids {
+            let other_snap = self.players[&other_id].snapshot.clone();
+            let (ocx, ocz) = other_snap.chunk_pos();
+            let same_dim = other_snap.dimension == subject_snap.dimension;
+            let other_should_see = same_dim && other_snap.covers_chunk(scx, scz);
+            let self_should_see = same_dim && subject_snap.covers_chunk(ocx, ocz);
+
+            let other = self.players.get_mut(&other_id).expect("other exists");
+            let other_was_seeing = other.seeing.contains(&entity_id);
+            if other_should_see {
+                if other_was_seeing {
+                    for pkt in movement_packets {
+                        let _ = other.sender.send(pkt.clone());
+                    }
+                } else {
+                    other.seeing.insert(entity_id);
+                    send_player_spawn_to(&other.sender, &subject_snap);
+                }
+            } else if other_was_seeing {
+                other.seeing.remove(&entity_id);
+                other.send(play::SERVER_ENTITY_DESTROY_ID, destroy_subject.clone());
+            }
+
+            let subject = self.players.get_mut(&entity_id).expect("subject exists");
+            let self_was_seeing = subject.seeing.contains(&other_id);
+            if self_should_see && !self_was_seeing {
+                subject.seeing.insert(other_id);
+                to_spawn_for_self.push(other_snap);
+            } else if !self_should_see && self_was_seeing {
+                subject.seeing.remove(&other_id);
+                to_destroy_for_self.push(other_id);
+            }
+        }
+
+        if let Some(subject) = self.players.get(&entity_id) {
+            if !to_destroy_for_self.is_empty() {
+                subject.send(
+                    play::SERVER_ENTITY_DESTROY_ID,
+                    play::encode_remove_entities(&to_destroy_for_self),
+                );
+            }
+            for other_snap in &to_spawn_for_self {
+                send_player_spawn_to(&subject.sender, other_snap);
+            }
+        }
     }
 }
 
@@ -230,6 +397,16 @@ impl PlayerRegistry {
         dimension: Dimension,
         ip: Option<IpAddr>,
     ) -> Result<(PacketReceiver, CommandReceiver), PlayersError> {
+        self.join_with_view_distance_in(info, dimension, DEFAULT_VIEW_DISTANCE, ip)
+    }
+
+    pub fn join_with_view_distance_in(
+        &self,
+        info: JoinInfo,
+        dimension: Dimension,
+        view_distance: u8,
+        ip: Option<IpAddr>,
+    ) -> Result<(PacketReceiver, CommandReceiver), PlayersError> {
         let mut inner = self.lock();
         if inner
             .players
@@ -240,6 +417,7 @@ impl PlayerRegistry {
         }
         let (sender, receiver) = mpsc::unbounded_channel();
         let (commands, command_rx) = mpsc::unbounded_channel();
+        let view_distance = view_distance.clamp(2, 32);
         let snapshot = PlayerSnapshot {
             entity_id: info.entity_id,
             uuid: info.uuid,
@@ -255,6 +433,7 @@ impl PlayerRegistry {
             sprinting: false,
             sleeping: None,
             dimension,
+            view_distance,
         };
         let add = play::encode_player_info_add(
             info.uuid,
@@ -263,15 +442,6 @@ impl PlayerRegistry {
             i32::from(info.game_mode),
             0,
         )?;
-        let spawn = play::encode_spawn_player(
-            info.entity_id,
-            info.uuid,
-            info.x,
-            info.y,
-            info.z,
-            info.yaw,
-            info.pitch,
-        );
         for entry in inner.players.values() {
             let other = &entry.snapshot;
             let other_add = play::encode_player_info_add(
@@ -283,50 +453,6 @@ impl PlayerRegistry {
             )?;
             let _ = sender.send(Packet::new(play::SERVER_PLAYER_INFO_ID, other_add));
             entry.send(play::SERVER_PLAYER_INFO_ID, add.clone());
-            if other.dimension != dimension {
-                continue;
-            }
-            let _ = sender.send(Packet::new(
-                play::SERVER_SPAWN_ENTITY_ID,
-                play::encode_spawn_player(
-                    other.entity_id,
-                    other.uuid,
-                    other.x,
-                    other.y,
-                    other.z,
-                    other.yaw,
-                    other.pitch,
-                ),
-            ));
-            let _ = sender.send(Packet::new(
-                play::SERVER_ENTITY_HEAD_ROTATION_ID,
-                play::encode_head_rotation(other.entity_id, other.yaw),
-            ));
-            if other.sleeping.is_some() {
-                let _ = sender.send(Packet::new(
-                    play::SERVER_ENTITY_METADATA_ID,
-                    play::encode_entity_sleeping_metadata(
-                        other.entity_id,
-                        other.sleeping,
-                        other.sneaking,
-                        other.sprinting,
-                    ),
-                ));
-            } else if other.sneaking || other.sprinting {
-                let _ = sender.send(Packet::new(
-                    play::SERVER_ENTITY_METADATA_ID,
-                    play::encode_entity_pose_metadata(
-                        other.entity_id,
-                        other.sneaking,
-                        other.sprinting,
-                    ),
-                ));
-            }
-            entry.send(play::SERVER_SPAWN_ENTITY_ID, spawn.clone());
-            entry.send(
-                play::SERVER_ENTITY_HEAD_ROTATION_ID,
-                play::encode_head_rotation(info.entity_id, info.yaw),
-            );
         }
         inner.players.insert(
             info.entity_id,
@@ -336,15 +462,32 @@ impl PlayerRegistry {
                 properties: info.properties,
                 latency_ms: 0,
                 ip,
+                seeing: HashSet::new(),
                 sender,
                 commands,
             },
         );
+        inner.sync_visibility_for(info.entity_id, &[]);
         Ok((receiver, command_rx))
     }
 
+    /// Updates a player's effective view distance (in chunks) and reconciles
+    /// player entity visibility accordingly.
+    pub fn set_view_distance(&self, entity_id: i32, view_distance: u8) {
+        let mut inner = self.lock();
+        let view_distance = view_distance.clamp(2, 32);
+        let Some(entry) = inner.players.get_mut(&entity_id) else {
+            return;
+        };
+        if entry.snapshot.view_distance == view_distance {
+            return;
+        }
+        entry.snapshot.view_distance = view_distance;
+        inner.sync_visibility_for(entity_id, &[]);
+    }
+
     /// Moves a player to another dimension, despawning them for players in the
-    /// old dimension and exchanging entity spawns with players in the new dimension.
+    /// old dimension and exchanging entity spawns with players in range in the new dimension.
     #[allow(clippy::too_many_arguments)]
     pub fn set_dimension(
         &self,
@@ -357,7 +500,7 @@ impl PlayerRegistry {
         pitch: f32,
     ) {
         let mut inner = self.lock();
-        let (old_dim, uuid, sneaking, sprinting, self_sender) = {
+        let old_dim = {
             let Some(entry) = inner.players.get_mut(&entity_id) else {
                 return;
             };
@@ -370,97 +513,46 @@ impl PlayerRegistry {
             entry.snapshot.pitch = pitch;
             entry.snapshot.sleeping = None;
             entry.sent = (x, y, z);
-            (
-                old,
-                entry.snapshot.uuid,
-                entry.snapshot.sneaking,
-                entry.snapshot.sprinting,
-                entry.sender.clone(),
-            )
+            // The switching/respawning client cleared all entities on Respawn.
+            entry.seeing.clear();
+            old
         };
         if old_dim != new_dim {
-            inner.broadcast_raw_in(
-                old_dim,
-                play::SERVER_ENTITY_DESTROY_ID,
-                play::encode_remove_entities(&[entity_id]),
-                Some(entity_id),
-            );
-        }
-        let spawn = play::encode_spawn_player(entity_id, uuid, x, y, z, yaw, pitch);
-        let head = play::encode_head_rotation(entity_id, yaw);
-        let pose = (sneaking || sprinting)
-            .then(|| play::encode_entity_pose_metadata(entity_id, sneaking, sprinting));
-        for (&other_id, entry) in &inner.players {
-            if other_id == entity_id || entry.snapshot.dimension != new_dim {
-                continue;
-            }
-            let other = &entry.snapshot;
-            if old_dim != new_dim {
-                entry.send(play::SERVER_SPAWN_ENTITY_ID, spawn.clone());
-                entry.send(play::SERVER_ENTITY_HEAD_ROTATION_ID, head.clone());
-                if let Some(ref p) = pose {
-                    entry.send(play::SERVER_ENTITY_METADATA_ID, p.clone());
+            let destroy = play::encode_remove_entities(&[entity_id]);
+            for (&other_id, entry) in inner.players.iter_mut() {
+                if other_id != entity_id && entry.seeing.remove(&entity_id) {
+                    entry.send(play::SERVER_ENTITY_DESTROY_ID, destroy.clone());
                 }
-            } else {
-                entry.send(
+            }
+            inner.sync_visibility_for(entity_id, &[]);
+        } else {
+            let packets = vec![
+                Packet::new(
                     play::SERVER_SYNC_ENTITY_POSITION_ID,
                     play::encode_entity_sync_position(entity_id, x, y, z, yaw, pitch, true),
-                );
-                entry.send(play::SERVER_ENTITY_HEAD_ROTATION_ID, head.clone());
-            }
-            // The switching client cleared all entities on Respawn, so always send spawns in new_dim.
-            let _ = self_sender.send(Packet::new(
-                play::SERVER_SPAWN_ENTITY_ID,
-                play::encode_spawn_player(
-                    other.entity_id,
-                    other.uuid,
-                    other.x,
-                    other.y,
-                    other.z,
-                    other.yaw,
-                    other.pitch,
                 ),
-            ));
-            let _ = self_sender.send(Packet::new(
-                play::SERVER_ENTITY_HEAD_ROTATION_ID,
-                play::encode_head_rotation(other.entity_id, other.yaw),
-            ));
-            if other.sleeping.is_some() {
-                let _ = self_sender.send(Packet::new(
-                    play::SERVER_ENTITY_METADATA_ID,
-                    play::encode_entity_sleeping_metadata(
-                        other.entity_id,
-                        other.sleeping,
-                        other.sneaking,
-                        other.sprinting,
-                    ),
-                ));
-            } else if other.sneaking || other.sprinting {
-                let _ = self_sender.send(Packet::new(
-                    play::SERVER_ENTITY_METADATA_ID,
-                    play::encode_entity_pose_metadata(
-                        other.entity_id,
-                        other.sneaking,
-                        other.sprinting,
-                    ),
-                ));
-            }
+                Packet::new(
+                    play::SERVER_ENTITY_HEAD_ROTATION_ID,
+                    play::encode_head_rotation(entity_id, yaw),
+                ),
+            ];
+            inner.sync_visibility_for(entity_id, &packets);
         }
     }
 
-    /// Unregisters a player and tells everyone else to forget them.
+    /// Unregisters a player and tells viewers to forget them.
     /// Returns false if the entity was not registered.
     pub fn leave(&self, entity_id: i32) -> bool {
         let mut inner = self.lock();
         let Some(entry) = inner.players.remove(&entity_id) else {
             return false;
         };
-        inner.broadcast_raw_in(
-            entry.snapshot.dimension,
-            play::SERVER_ENTITY_DESTROY_ID,
-            play::encode_remove_entities(&[entity_id]),
-            None,
-        );
+        let destroy = play::encode_remove_entities(&[entity_id]);
+        for other in inner.players.values_mut() {
+            if other.seeing.remove(&entity_id) {
+                other.send(play::SERVER_ENTITY_DESTROY_ID, destroy.clone());
+            }
+        }
         inner.broadcast_raw(
             play::SERVER_PLAYER_REMOVE_ID,
             play::encode_player_info_remove(&[entry.snapshot.uuid]),
@@ -470,7 +562,7 @@ impl PlayerRegistry {
     }
 
     /// Records a new transform and sends the matching relative move / look /
-    /// teleport packets to everyone else.
+    /// teleport packets to players whose view distance covers this player.
     pub fn update_transform(
         &self,
         entity_id: i32,
@@ -541,19 +633,16 @@ impl PlayerRegistry {
                 play::encode_entity_rotation(entity_id, yaw, pitch, on_ground),
             ));
         }
-        let dim = snap.dimension;
         if turned {
             packets.push(Packet::new(
                 play::SERVER_ENTITY_HEAD_ROTATION_ID,
                 play::encode_head_rotation(entity_id, yaw),
             ));
         }
-        for packet in &packets {
-            inner.broadcast_in(dim, packet, Some(entity_id));
-        }
+        inner.sync_visibility_for(entity_id, &packets);
     }
 
-    /// Moves a player to an absolute position for everyone else in the same dimension.
+    /// Moves a player to an absolute position for viewers in range in the same dimension.
     pub fn teleport(&self, entity_id: i32, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) {
         let mut inner = self.lock();
         let Some(entry) = inner.players.get_mut(&entity_id) else {
@@ -567,22 +656,20 @@ impl PlayerRegistry {
         snap.pitch = pitch;
         entry.sent = (x, y, z);
         let on_ground = snap.on_ground;
-        let dim = snap.dimension;
-        inner.broadcast_raw_in(
-            dim,
-            play::SERVER_SYNC_ENTITY_POSITION_ID,
-            play::encode_entity_sync_position(entity_id, x, y, z, yaw, pitch, on_ground),
-            Some(entity_id),
-        );
-        inner.broadcast_raw_in(
-            dim,
-            play::SERVER_ENTITY_HEAD_ROTATION_ID,
-            play::encode_head_rotation(entity_id, yaw),
-            Some(entity_id),
-        );
+        let packets = vec![
+            Packet::new(
+                play::SERVER_SYNC_ENTITY_POSITION_ID,
+                play::encode_entity_sync_position(entity_id, x, y, z, yaw, pitch, on_ground),
+            ),
+            Packet::new(
+                play::SERVER_ENTITY_HEAD_ROTATION_ID,
+                play::encode_head_rotation(entity_id, yaw),
+            ),
+        ];
+        inner.sync_visibility_for(entity_id, &packets);
     }
 
-    /// Updates sneak/sprint state; broadcasts metadata only when it changed.
+    /// Updates sneak/sprint state; broadcasts metadata only when it changed to viewers in range.
     pub fn set_pose(&self, entity_id: i32, sneaking: bool, sprinting: bool) {
         let mut inner = self.lock();
         let Some(entry) = inner.players.get_mut(&entity_id) else {
@@ -596,17 +683,16 @@ impl PlayerRegistry {
         if entry.snapshot.sleeping.is_some() {
             return;
         }
-        let dim = entry.snapshot.dimension;
-        inner.broadcast_raw_in(
-            dim,
+        inner.broadcast_raw_to_viewers(
+            entity_id,
             play::SERVER_ENTITY_METADATA_ID,
             play::encode_entity_pose_metadata(entity_id, sneaking, sprinting),
-            Some(entity_id),
+            false,
         );
     }
 
     /// Updates a player's sleeping bed head position and broadcasts sleeping
-    /// pose + `sleeping_pos` metadata to all players in the same dimension.
+    /// pose + `sleeping_pos` metadata to self and viewers in range.
     pub fn set_sleeping(&self, entity_id: i32, sleeping: Option<(i32, i32, i32)>) {
         let mut inner = self.lock();
         let Some(entry) = inner.players.get_mut(&entity_id) else {
@@ -616,38 +702,36 @@ impl PlayerRegistry {
             return;
         }
         entry.snapshot.sleeping = sleeping;
-        let dim = entry.snapshot.dimension;
         let payload = play::encode_entity_sleeping_metadata(
             entity_id,
             sleeping,
             entry.snapshot.sneaking,
             entry.snapshot.sprinting,
         );
-        inner.broadcast_raw_in(dim, play::SERVER_ENTITY_METADATA_ID, payload, None);
+        inner.broadcast_raw_to_viewers(entity_id, play::SERVER_ENTITY_METADATA_ID, payload, true);
     }
 
-    /// Broadcasts an arm swing (`hand` 0 = main, 1 = off hand) to everyone else in the same dimension.
+    /// Broadcasts an arm swing (`hand` 0 = main, 1 = off hand) to viewers in range.
     pub fn swing(&self, entity_id: i32, hand: i32) {
         let inner = self.lock();
-        let Some(entry) = inner.players.get(&entity_id) else {
+        if !inner.players.contains_key(&entity_id) {
             return;
-        };
-        let dim = entry.snapshot.dimension;
+        }
         let animation = if hand == 0 { 0 } else { 3 };
-        inner.broadcast_raw_in(
-            dim,
+        inner.broadcast_raw_to_viewers(
+            entity_id,
             play::SERVER_ANIMATION_ID,
             play::encode_entity_animation(entity_id, animation),
-            Some(entity_id),
+            false,
         );
     }
 
-    /// Broadcasts a Block Update packet to players in the Overworld.
+    /// Broadcasts a Block Update packet to players in the Overworld whose view distance covers `(x, z)`.
     pub fn broadcast_block_change(&self, x: i32, y: i32, z: i32, state: u32, except: Option<i32>) {
         self.broadcast_block_change_in(Dimension::Overworld, x, y, z, state, except);
     }
 
-    /// Broadcasts a Block Update packet to players in `dim`.
+    /// Broadcasts a Block Update packet to players in `dim` whose view distance covers `(x, z)`.
     pub fn broadcast_block_change_in(
         &self,
         dim: Dimension,
@@ -657,8 +741,10 @@ impl PlayerRegistry {
         state: u32,
         except: Option<i32>,
     ) {
-        self.broadcast_in_dimension(
+        self.broadcast_in_chunk(
             dim,
+            x.div_euclid(16),
+            z.div_euclid(16),
             Packet::new(
                 play::SERVER_BLOCK_CHANGE_ID,
                 play::encode_block_change(x, y, z, state),
@@ -667,14 +753,14 @@ impl PlayerRegistry {
         );
     }
 
-    /// Broadcasts a batch of block changes to players in the Overworld.
+    /// Broadcasts a batch of block changes to players in the Overworld whose view distance covers each section.
     pub fn broadcast_block_changes(&self, changes: &[(i32, i32, i32, u32)], except: Option<i32>) {
         self.broadcast_block_changes_in(Dimension::Overworld, changes, except);
     }
 
-    /// Broadcasts a batch of block changes to players in `dim`, grouping
-    /// multiple edits within the same 16x16x16 section into a single
-    /// `multi_block_change` (`0x52`) packet.
+    /// Broadcasts a batch of block changes to players in `dim` whose view distance
+    /// covers each section, grouping multiple edits within the same 16x16x16 section
+    /// into a single `multi_block_change` (`0x52`) packet.
     pub fn broadcast_block_changes_in(
         &self,
         dim: Dimension,
@@ -709,8 +795,10 @@ impl PlayerRegistry {
                         )
                     })
                     .collect();
-                self.broadcast_in_dimension(
+                self.broadcast_in_chunk(
                     dim,
+                    sx,
+                    sz,
                     Packet::new(
                         play::SERVER_MULTI_BLOCK_CHANGE_ID,
                         play::encode_multi_block_change(sx, sy, sz, &local),
@@ -748,6 +836,39 @@ impl PlayerRegistry {
     /// Sends a packet to every online player in `dim` except `except`.
     pub fn broadcast_in_dimension(&self, dim: Dimension, packet: Packet, except: Option<i32>) {
         self.lock().broadcast_in(dim, &packet, except);
+    }
+
+    /// Sends a packet to every online player in `dim` whose view distance covers
+    /// chunk `(chunk_x, chunk_z)`, excluding `except`.
+    pub fn broadcast_in_chunk(
+        &self,
+        dim: Dimension,
+        chunk_x: i32,
+        chunk_z: i32,
+        packet: Packet,
+        except: Option<i32>,
+    ) {
+        self.lock()
+            .broadcast_in_chunk(dim, chunk_x, chunk_z, &packet, except);
+    }
+
+    /// Sends a packet to every online player in `dim` whose view distance covers
+    /// the chunk containing world position `(x, z)`, excluding `except`.
+    pub fn broadcast_near(
+        &self,
+        dim: Dimension,
+        x: f64,
+        z: f64,
+        packet: Packet,
+        except: Option<i32>,
+    ) {
+        self.broadcast_in_chunk(
+            dim,
+            (x.floor() as i32).div_euclid(16),
+            (z.floor() as i32).div_euclid(16),
+            packet,
+            except,
+        );
     }
 
     /// Snapshot of online players in `dim`, ordered by entity id.
@@ -1200,5 +1321,93 @@ mod tests {
         registry.set_dimension(alice, Dimension::Overworld, 0.0, 64.0, 0.0, 0.0, 0.0);
         let to_bob = drain(&mut rx_bob);
         assert!(to_bob.iter().any(|p| p.id == play::SERVER_ENTITY_DESTROY_ID));
+    }
+
+    #[test]
+    fn view_distance_filters_block_changes_player_visibility_and_broadcast_near() {
+        let registry = PlayerRegistry::new();
+        let join_at = |name: &str, uuid: u128, x: f64, vd: u8| {
+            let id = registry.allocate_entity_id();
+            let (rx, _cmd) = registry
+                .join_with_view_distance_in(
+                    JoinInfo {
+                        entity_id: id,
+                        uuid: Uuid::from_u128(uuid),
+                        username: name.into(),
+                        properties: Vec::new(),
+                        game_mode: 0,
+                        x,
+                        y: 65.0,
+                        z: 8.0,
+                        yaw: 0.0,
+                        pitch: 0.0,
+                    },
+                    Dimension::Overworld,
+                    vd,
+                    None,
+                )
+                .unwrap();
+            (id, rx)
+        };
+
+        let (alice, mut rx_alice) = join_at("Alice", 1, 8.0, 2); // chunk (0, 0), covers -2..=2
+        let (_bob, mut rx_bob) = join_at("Bob", 2, 24.0, 2); // chunk (1, 0), covers -1..=3
+        // Alice and Bob spawn for each other on join.
+        assert!(drain(&mut rx_alice).iter().any(|p| p.id == play::SERVER_SPAWN_ENTITY_ID));
+        assert!(drain(&mut rx_bob).iter().any(|p| p.id == play::SERVER_SPAWN_ENTITY_ID));
+
+        let (carol, mut rx_carol) = join_at("Carol", 3, 168.0, 2); // chunk (10, 0), out of range
+        let to_alice = drain(&mut rx_alice);
+        let to_carol = drain(&mut rx_carol);
+        drain(&mut rx_bob);
+        // Tab list info is still global, but spawn entity is filtered by view distance.
+        assert!(to_alice.iter().any(|p| p.id == play::SERVER_PLAYER_INFO_ID));
+        assert!(!to_alice.iter().any(|p| p.id == play::SERVER_SPAWN_ENTITY_ID));
+        assert!(to_carol.iter().any(|p| p.id == play::SERVER_PLAYER_INFO_ID));
+        assert!(!to_carol.iter().any(|p| p.id == play::SERVER_SPAWN_ENTITY_ID));
+
+        // Block changes in chunk (1, 0) reach Alice and Bob, NOT Carol.
+        registry.broadcast_block_change_in(Dimension::Overworld, 20, 65, 8, 14, None);
+        registry.broadcast_block_changes_in(
+            Dimension::Overworld,
+            &[(20, 66, 8, 14), (21, 66, 8, 14)],
+            None,
+        );
+        assert_eq!(drain(&mut rx_alice).len(), 2);
+        assert_eq!(drain(&mut rx_bob).len(), 2);
+        assert!(drain(&mut rx_carol).is_empty());
+
+        // Block changes in chunk (10, 0) reach ONLY Carol.
+        registry.broadcast_block_change_in(Dimension::Overworld, 165, 65, 8, 14, None);
+        assert!(drain(&mut rx_alice).is_empty());
+        assert!(drain(&mut rx_bob).is_empty());
+        assert_eq!(drain(&mut rx_carol).len(), 1);
+
+        // Player movement, swing, pose, and broadcast_near only reach viewers in range.
+        registry.update_transform(alice, 9.0, 65.0, 8.0, 10.0, 0.0, true);
+        registry.swing(alice, 0);
+        registry.set_pose(alice, true, false);
+        registry.broadcast_near(Dimension::Overworld, 9.0, 8.0, Packet::new(99, vec![1]), None);
+        assert!(!drain(&mut rx_bob).is_empty());
+        assert!(drain(&mut rx_carol).is_empty());
+        drain(&mut rx_alice);
+
+        // When Carol moves into chunk (2, 0), Alice and Carol spawn for each other.
+        registry.update_transform(carol, 36.0, 65.0, 8.0, 0.0, 0.0, true);
+        assert!(drain(&mut rx_alice).iter().any(|p| p.id == play::SERVER_SPAWN_ENTITY_ID));
+        assert!(drain(&mut rx_carol).iter().any(|p| p.id == play::SERVER_SPAWN_ENTITY_ID));
+        drain(&mut rx_bob);
+
+        // When Carol moves back out to chunk (5, 0), Alice and Carol destroy each other.
+        registry.update_transform(carol, 84.0, 65.0, 8.0, 0.0, 0.0, true);
+        assert!(drain(&mut rx_alice).iter().any(|p| p.id == play::SERVER_ENTITY_DESTROY_ID));
+        assert!(drain(&mut rx_carol).iter().any(|p| p.id == play::SERVER_ENTITY_DESTROY_ID));
+
+        // Expanding Alice's view distance from 2 to 6 brings Carol back into Alice's view.
+        registry.set_view_distance(alice, 6);
+        assert!(drain(&mut rx_alice).iter().any(|p| p.id == play::SERVER_SPAWN_ENTITY_ID));
+        // Block change in chunk (5, 0) now reaches Alice too.
+        registry.broadcast_block_change_in(Dimension::Overworld, 84, 65, 8, 14, None);
+        assert_eq!(drain(&mut rx_alice).len(), 1);
     }
 }

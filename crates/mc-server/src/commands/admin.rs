@@ -325,10 +325,15 @@ pub fn cmd_deop(ctx: &CommandContext, args: &[parser::Token]) -> CommandOutput {
 pub async fn cmd_save_all(ctx: &CommandContext) -> CommandOutput {
     let waiters = ctx.players.request_save_all();
     let game = ctx.game.clone();
-    let game_save = tokio::task::spawn_blocking(move || game.save())
-        .await
-        .map_err(|e| format!("Save task failed: {e}"))?;
-    game_save.map_err(|e| format!("Could not save level state: {e}"))?;
+    let entities = ctx.entities.clone();
+    let save_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        game.save()?;
+        entities.save()?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Save task failed: {e}"))?;
+    save_res.map_err(|e| format!("Could not save world state: {e}"))?;
     let _ = tokio::time::timeout(Duration::from_secs(3), async {
         for waiter in waiters {
             let _ = waiter.await;

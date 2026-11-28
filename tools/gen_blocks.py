@@ -163,6 +163,7 @@ def main():
             f'requires_tool: {str(requires).lower()}, min_level: {level}, drop_item: {d_item}, '
             f'drop_count: {lo}, drop_count_max: {hi}, solid: {str(solid).lower()}, '
             f'transparent: {str(b["transparent"]).lower()}, filter_light: {b["filterLight"]}, '
+            f'emit_light: {b["emitLight"]}, '
             f'replaceable: {str(name in REPLACEABLE).lower()}, placement: Placement::{placement}, '
             f'props: &[{", ".join(props)}] }},')
     with open(out, "w", encoding="utf-8", newline="\n") as f:

@@ -74,6 +74,7 @@ const FALLING_BLOCK_HALF_WIDTH: f64 = 0.49;
 const FALLING_BLOCK_HEIGHT: f64 = 0.98;
 const FALLING_BLOCK_MAX_AGE: u32 = 600;
 const SYNC_INTERVAL: u64 = 60;
+const ENTITY_SAVE_INTERVAL_TICKS: u64 = 1200;
 const VOID_Y: f64 = -128.0;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -602,13 +603,127 @@ impl EntityManager {
         world: Arc<World>,
         game: Arc<GameState>,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let manager = Arc::new(Self {
             players,
             world,
             game,
             inner: Mutex::new(Inner::default()),
             hurt: Mutex::new(std::collections::HashMap::new()),
-        })
+        });
+        if let Err(error) = manager.load_persisted() {
+            tracing::warn!(%error, "could not load persisted entities");
+        }
+        manager
+    }
+
+    /// Reloads persisted mobs and item entities from `<world>/entities.bin`.
+    pub fn load_persisted(&self) -> std::io::Result<usize> {
+        let records = crate::entity_store::load_file(self.world.root())?;
+        let mut inner = self.lock();
+        let tick = inner.tick;
+        let mut loaded = 0_usize;
+        for record in records {
+            let kind = match record.kind {
+                crate::entity_store::PersistedKind::Item {
+                    stack,
+                    pickup_delay,
+                    age,
+                } => EntityKind::Item {
+                    stack,
+                    pickup_delay,
+                    age,
+                },
+                crate::entity_store::PersistedKind::Mob {
+                    kind,
+                    persistent,
+                    wool_color,
+                    panic_ticks,
+                    attack_cooldown,
+                } => EntityKind::Mob(crate::entity_store::PersistedEntity::into_mob_state(
+                    kind,
+                    persistent,
+                    wool_color,
+                    panic_ticks,
+                    attack_cooldown,
+                )),
+            };
+            let id = self.players.allocate_entity_id();
+            inner.entities.insert(
+                id,
+                Entity {
+                    id,
+                    uuid: record.uuid,
+                    kind,
+                    dimension: record.dimension,
+                    pos: record.pos,
+                    vel: record.vel,
+                    yaw: record.yaw,
+                    pitch: record.pitch,
+                    on_ground: record.on_ground,
+                    health: record.health,
+                    dying_ticks: None,
+                    blocked_horizontally: false,
+                    viewers: HashSet::new(),
+                    sent_q: quantize(record.pos),
+                    sent_yaw: play::angle_byte(record.yaw),
+                    sent_pitch: play::angle_byte(record.pitch),
+                    last_sync: tick,
+                    spawned_tick: tick,
+                },
+            );
+            loaded += 1;
+        }
+        Ok(loaded)
+    }
+
+    /// Atomically persists all live mobs and item entities to `<world>/entities.bin`
+    /// (projectiles, falling blocks, experience orbs, and dying mobs are dropped).
+    pub fn save(&self) -> std::io::Result<()> {
+        let records: Vec<crate::entity_store::PersistedEntity> = {
+            let inner = self.lock();
+            inner
+                .entities
+                .values()
+                .filter_map(|e| {
+                    if e.dying_ticks.is_some() {
+                        return None;
+                    }
+                    let kind = match &e.kind {
+                        EntityKind::Item {
+                            stack,
+                            pickup_delay,
+                            age,
+                        } => crate::entity_store::PersistedKind::Item {
+                            stack: *stack,
+                            pickup_delay: *pickup_delay,
+                            age: *age,
+                        },
+                        EntityKind::Mob(mob) => crate::entity_store::PersistedKind::Mob {
+                            kind: mob.kind,
+                            persistent: mob.persistent,
+                            wool_color: mob.wool_color,
+                            panic_ticks: mob.panic_ticks,
+                            attack_cooldown: mob.attack_cooldown,
+                        },
+                        EntityKind::FallingBlock { .. }
+                        | EntityKind::Projectile(_)
+                        | EntityKind::ExperienceOrb { .. } => return None,
+                    };
+                    Some(crate::entity_store::PersistedEntity {
+                        uuid: e.uuid,
+                        dimension: e.dimension,
+                        pos: e.pos,
+                        vel: e.vel,
+                        yaw: e.yaw,
+                        pitch: e.pitch,
+                        on_ground: e.on_ground,
+                        health: e.health,
+                        kind,
+                    })
+                })
+                .collect()
+        };
+        crate::entity_store::save_atomic(self.world.root(), &records)
     }
 
     /// Player entity ids that currently have entity `id` spawned.
@@ -1664,12 +1779,17 @@ impl EntityManager {
                 self.merge_xp_orbs(&mut inner);
             }
 
-            // Visibility and movement (strictly per dimension).
+            // Visibility and movement (strictly per dimension and view distance).
             let online: HashSet<i32> = players.iter().map(|player| player.entity_id).collect();
             for entity in inner.entities.values_mut() {
+                let ecx = (entity.pos[0].floor() as i32).div_euclid(16);
+                let ecz = (entity.pos[2].floor() as i32).div_euclid(16);
                 let in_range: HashSet<i32> = players_for(entity.dimension)
                     .iter()
                     .filter(|player| {
+                        if !player.covers_chunk(ecx, ecz) {
+                            return false;
+                        }
                         let dx = player.x - entity.pos[0];
                         let dz = player.z - entity.pos[2];
                         dx * dx + dz * dz <= VIEW_RANGE * VIEW_RANGE
@@ -1934,8 +2054,10 @@ impl EntityManager {
                                 },
                             );
                             if critical {
-                                self.players.broadcast_in_dimension(
+                                self.players.broadcast_near(
                                     dim,
+                                    victim.x,
+                                    victim.z,
                                     Packet::new(
                                         play::SERVER_ANIMATION_ID,
                                         play::encode_entity_animation(
@@ -2197,17 +2319,65 @@ impl EntityManager {
         }
     }
 
-    /// Runs [`EntityManager::tick`] at 20 TPS.
+    /// Immediately synchronizes entity visibility for `player_id` (spawning all
+    /// entities within view distance / tracking range and removing any out of range).
+    pub fn sync_viewer(&self, player_id: i32) {
+        let Some(player) = self.players.find_by_entity(player_id) else {
+            return;
+        };
+        let mut inner = self.lock();
+        let mut to_destroy = Vec::new();
+        for entity in inner.entities.values_mut() {
+            let ecx = (entity.pos[0].floor() as i32).div_euclid(16);
+            let ecz = (entity.pos[2].floor() as i32).div_euclid(16);
+            let dx = player.x - entity.pos[0];
+            let dz = player.z - entity.pos[2];
+            let visible = entity.dimension == player.dimension
+                && player.covers_chunk(ecx, ecz)
+                && dx * dx + dz * dz <= VIEW_RANGE * VIEW_RANGE;
+            if visible {
+                if entity.viewers.insert(player_id) {
+                    for packet in spawn_packets(entity) {
+                        self.players.send_to_entity(player_id, packet);
+                    }
+                }
+            } else if entity.viewers.remove(&player_id) {
+                to_destroy.push(entity.id);
+            }
+        }
+        if !to_destroy.is_empty() {
+            self.players.send_to_entity(
+                player_id,
+                Packet::new(
+                    play::SERVER_ENTITY_DESTROY_ID,
+                    play::encode_remove_entities(&to_destroy),
+                ),
+            );
+        }
+    }
+
+    /// Runs [`EntityManager::tick`] at 20 TPS and autosaves entities every minute.
     pub fn spawn_tick_task(self: &Arc<Self>) -> JoinHandle<()> {
         let manager = self.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(50));
             interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let mut ticks = 0_u64;
             loop {
                 interval.tick().await;
+                ticks += 1;
+                let save_now = ticks % ENTITY_SAVE_INTERVAL_TICKS == 0;
                 let manager = manager.clone();
                 // Block lookups may generate terrain, keep them off the reactor.
-                let _ = tokio::task::spawn_blocking(move || manager.tick()).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    manager.tick();
+                    if save_now {
+                        if let Err(error) = manager.save() {
+                            tracing::warn!(%error, "could not autosave entities");
+                        }
+                    }
+                })
+                .await;
             }
         })
     }
@@ -3024,6 +3194,158 @@ mod tests {
             "overworld mobs must not spawn in the nether"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn entities_save_and_reload_round_trip_and_preserve_despawn_rules() {
+        let dir = std::env::temp_dir().join(format!("rustmc-ent-persist-{}", rand::random::<u64>()));
+        let world = Arc::new(
+            World::open(WorldConfig {
+                path: dir.clone(),
+                ..WorldConfig::default()
+            })
+            .unwrap(),
+        );
+        let players = Arc::new(PlayerRegistry::new());
+        let game = GameState::in_memory(LevelState {
+            time_of_day: 18_000, // night so zombie doesn't despawn from daylight
+            ..LevelState::default()
+        });
+        let manager = EntityManager::with_game(players.clone(), world.clone(), game.clone());
+
+        let sheep_id = manager.spawn_mob_in(Dimension::Overworld, MobKind::Sheep, [4.5, 65.0, 2.5], true);
+        let zombie_id = manager.spawn_mob_in(Dimension::Overworld, MobKind::Zombie, [10.5, 65.0, 2.5], false);
+        let pig_nether_id = manager.spawn_mob_in(Dimension::Nether, MobKind::Pig, [3.5, 64.0, 3.5], true);
+        let item_id = manager
+            .spawn_item_in(Dimension::Overworld, ItemStack::new(28, 9), [1.5, 65.0, 1.5], [0.0; 3], 15)
+            .unwrap();
+        // Customize sheep wool color and damage it slightly.
+        {
+            let mut inner = manager.lock();
+            if let Some(sheep) = inner.entities.get_mut(&sheep_id) {
+                if let EntityKind::Mob(ref mut m) = sheep.kind {
+                    m.wool_color = 11;
+                }
+                sheep.health = 6.0;
+            }
+        }
+        let sheep_uuid = manager.get(sheep_id).unwrap().uuid;
+        let zombie_uuid = manager.get(zombie_id).unwrap().uuid;
+        let pig_uuid = manager.get(pig_nether_id).unwrap().uuid;
+        let item_uuid = manager.get(item_id).unwrap().uuid;
+
+        // Transient entities (falling block, projectile, xp orb) must be dropped on save.
+        manager.spawn_falling_block(2, 70, 2, crate::blocks::SAND);
+        manager.spawn_projectile(
+            ProjectileState::arrow(0, "test".into(), false, false, false, 2.0),
+            [0.5, 68.0, 0.5],
+            [0.5, 0.0, 0.0],
+        );
+        manager.spawn_xp_orb([0.5, 65.0, 0.5], [0.0; 3], 5);
+
+        manager.save().unwrap();
+        drop(manager);
+
+        // Reload in a brand-new EntityManager from the same world folder.
+        let players2 = Arc::new(PlayerRegistry::new());
+        let reloaded = EntityManager::with_game(players2.clone(), world.clone(), game);
+        let list = reloaded.list();
+        assert_eq!(list.len(), 4, "only mobs and items should reload");
+
+        let sheep = list.iter().find(|e| e.uuid == sheep_uuid).expect("sheep reloaded");
+        assert_eq!(sheep.dimension, Dimension::Overworld);
+        assert_eq!(sheep.health, 6.0);
+        match &sheep.kind {
+            EntityKind::Mob(m) => {
+                assert_eq!(m.kind, MobKind::Sheep);
+                assert!(m.persistent);
+                assert_eq!(m.wool_color, 11);
+            }
+            other => panic!("expected sheep, got {other:?}"),
+        }
+
+        let item = list.iter().find(|e| e.uuid == item_uuid).expect("item reloaded");
+        match &item.kind {
+            EntityKind::Item { stack, pickup_delay, .. } => {
+                assert_eq!(*stack, ItemStack::new(28, 9));
+                assert_eq!(*pickup_delay, 15);
+            }
+            other => panic!("expected item, got {other:?}"),
+        }
+
+        assert!(list.iter().any(|e| e.uuid == pig_uuid && e.dimension == Dimension::Nether));
+        assert!(list.iter().any(|e| e.uuid == zombie_uuid));
+
+        // Distance despawn rules still apply: place a player > 128 blocks from the non-persistent zombie.
+        let pid = players2.allocate_entity_id();
+        let _rx = players2
+            .join(JoinInfo {
+                entity_id: pid,
+                uuid: Uuid::from_u128(500),
+                username: "FarPlayer".into(),
+                properties: Vec::new(),
+                game_mode: 0,
+                x: 300.0,
+                y: 65.0,
+                z: 0.0,
+                yaw: 0.0,
+                pitch: 0.0,
+            })
+            .unwrap();
+        reloaded.tick();
+        let after = reloaded.list();
+        assert!(
+            !after.iter().any(|e| e.uuid == zombie_uuid),
+            "non-persistent hostile mob >128 blocks from player must still despawn"
+        );
+        assert!(
+            after.iter().any(|e| e.uuid == sheep_uuid),
+            "persistent sheep must stay"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn entity_visibility_respects_player_view_distance() {
+        let (entities, players) = manager();
+        let pid = players.allocate_entity_id();
+        let (mut rx, _cmd) = players
+            .join_with_view_distance_in(
+                JoinInfo {
+                    entity_id: pid,
+                    uuid: Uuid::from_u128(777),
+                    username: "ShortView".into(),
+                    properties: Vec::new(),
+                    game_mode: 0,
+                    x: 8.0,
+                    y: 65.0,
+                    z: 8.0,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                },
+                Dimension::Overworld,
+                2, // covers chunks -2..=2 (x in -32..48)
+                None,
+            )
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+
+        let near = entities.spawn_item(stone(1), [20.0, 65.0, 8.0], [0.0; 3], 0).unwrap(); // chunk (1, 0)
+        let far = entities.spawn_item(stone(2), [52.0, 65.0, 8.0], [0.0; 3], 0).unwrap(); // chunk (3, 0), < 64 blocks but outside vd=2
+
+        entities.sync_viewer(pid);
+        assert_eq!(entities.viewers_of(near), vec![pid]);
+        assert!(entities.viewers_of(far).is_empty(), "entity outside view distance chunk must not spawn");
+
+        entities.tick();
+        assert_eq!(entities.viewers_of(near), vec![pid]);
+        assert!(entities.viewers_of(far).is_empty());
+
+        // Increasing view distance to 4 brings chunk (3, 0) into range.
+        players.set_view_distance(pid, 4);
+        entities.sync_viewer(pid);
+        assert_eq!(entities.viewers_of(far), vec![pid]);
     }
 }
 

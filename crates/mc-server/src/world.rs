@@ -25,6 +25,7 @@ type BlockPos = (i32, i32, i32);
 type ChunkChanges = BTreeMap<BlockPos, u32>;
 type WorldChanges = HashMap<ChunkPos, ChunkChanges>;
 pub type BlockChangeHook = Arc<dyn Fn(Dimension, i32, i32, i32, u32, u32) + Send + Sync>;
+pub type LightUpdateHook = Arc<dyn Fn(Dimension, i32, i32, Vec<u8>) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum Dimension {
@@ -317,6 +318,8 @@ pub struct World {
     nether_changes: RwLock<WorldChanges>,
     storage_lock: Mutex<()>,
     on_block_change: RwLock<Option<BlockChangeHook>>,
+    lighting: crate::lighting::LightEngine,
+    on_light_update: RwLock<Option<LightUpdateHook>>,
 }
 
 impl World {
@@ -336,6 +339,8 @@ impl World {
             nether_changes: RwLock::new(nether_changes),
             storage_lock: Mutex::new(()),
             on_block_change: RwLock::new(None),
+            lighting: crate::lighting::LightEngine::new(),
+            on_light_update: RwLock::new(None),
         })
     }
 
@@ -359,6 +364,59 @@ impl World {
             .on_block_change
             .write()
             .unwrap_or_else(|error| error.into_inner()) = Some(hook);
+    }
+
+    pub fn set_light_update_hook(&self, hook: LightUpdateHook) {
+        *self
+            .on_light_update
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(hook);
+    }
+
+    fn emit_light_updates(&self, dim: Dimension, updates: Vec<(i32, i32, Vec<u8>)>) {
+        if updates.is_empty() {
+            return;
+        }
+        let hook = self
+            .on_light_update
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            for (cx, cz, payload) in updates {
+                hook(dim, cx, cz, payload);
+            }
+        }
+    }
+
+    fn chunk_changes_clone(&self, dim: Dimension, cx: i32, cz: i32) -> Option<ChunkChanges> {
+        self.changes_for(dim)
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&(cx, cz))
+            .cloned()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn sky_light_sync(&self, x: i32, y: i32, z: i32) -> u8 {
+        self.sky_light_sync_in(Dimension::Overworld, x, y, z)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn sky_light_sync_in(&self, dim: Dimension, x: i32, y: i32, z: i32) -> u8 {
+        self.lighting
+            .sky_light(dim, x, y, z, |cx, cz| self.chunk_changes_clone(dim, cx, cz))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn block_light_sync(&self, x: i32, y: i32, z: i32) -> u8 {
+        self.block_light_sync_in(Dimension::Overworld, x, y, z)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn block_light_sync_in(&self, dim: Dimension, x: i32, y: i32, z: i32) -> u8 {
+        self.lighting
+            .block_light(dim, x, y, z, |cx, cz| self.chunk_changes_clone(dim, cx, cz))
     }
 
     #[allow(dead_code)]
@@ -583,28 +641,13 @@ impl World {
         chunk_x: i32,
         chunk_z: i32,
     ) -> Result<Vec<u8>, WorldError> {
-        let mut sections = match dim {
-            Dimension::Overworld => terrain::generate_sections(chunk_x, chunk_z),
-            Dimension::Nether => nether::generate_sections(chunk_x, chunk_z),
-        };
-        let min_y = dim.min_y();
-        let changes = self
-            .changes_for(dim)
-            .read()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some(chunk) = changes.get(&(chunk_x, chunk_z)) {
-            for (&(x, y, z), &state) in chunk {
-                let rel_y = (y - min_y) as usize;
-                let section = rel_y >> 4;
-                if section < sections.len() {
-                    sections[section].set_block(x as usize, rel_y & 15, z as usize, state);
-                }
-            }
-        }
-        Ok(match dim {
-            Dimension::Overworld => terrain::encode_chunk(chunk_x, chunk_z, &sections),
-            Dimension::Nether => nether::encode_chunk(chunk_x, chunk_z, &sections),
-        })
+        let (packet, neighbor_updates) = self
+            .lighting
+            .encode_chunk_packet(dim, chunk_x, chunk_z, |cx, cz| {
+                self.chunk_changes_clone(dim, cx, cz)
+            });
+        self.emit_light_updates(dim, neighbor_updates);
+        Ok(packet)
     }
 
     pub(crate) fn block_state_sync(&self, x: i32, y: i32, z: i32) -> Result<u32, WorldError> {
@@ -679,6 +722,16 @@ impl World {
             }
             previous
         };
+        let light_updates = self.lighting.on_block_change(
+            dim,
+            x,
+            y,
+            z,
+            previous,
+            state,
+            |cx, cz| self.chunk_changes_clone(dim, cx, cz),
+        );
+        self.emit_light_updates(dim, light_updates);
         self.notify_block_change_in(dim, x, y, z, previous, state);
         Ok(previous)
     }
@@ -752,7 +805,6 @@ impl World {
         append_record(&self.player_path(uuid), &state.encode())
     }
 
-    #[cfg(test)]
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
