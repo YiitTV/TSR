@@ -21,6 +21,7 @@ use tracing::{debug, warn};
 use crate::{
     anvil,
     connection::ConnectionError,
+    brewing::{self, BrewingStore},
     enchant, enchanting,
     furnace::{self, FurnaceStore},
     inventory::{self, Inventory, ItemStack, armor_slot, craft},
@@ -197,6 +198,8 @@ pub enum Kind {
     Anvil,
     /// Grindstone: slots 0 top, 1 bottom, 2 result, 3-29 main, 30-38 hotbar.
     Grindstone,
+    /// Brewing stand: slots 0-2 bottles, 3 ingredient, 4 fuel, 5-31 main, 32-40 hotbar.
+    Brewing,
 }
 
 /// State of the enchanting table / anvil / grindstone windows.
@@ -266,6 +269,7 @@ impl Menu {
             Kind::Chest => CHEST_SIZE + 36,
             Kind::Furnace(_) | Kind::Anvil | Kind::Grindstone => 3 + 36,
             Kind::Enchanting => 2 + 36,
+            Kind::Brewing => 5 + 36,
         }
     }
 
@@ -291,6 +295,11 @@ impl Menu {
                 0..=1 => Loc::Top(slot),
                 2..=28 => Loc::Inv(slot - 2 + 9),
                 _ => Loc::Inv(slot - 29 + 36),
+            },
+            Kind::Brewing => match slot {
+                0..=4 => Loc::Top(slot),
+                5..=31 => Loc::Inv(slot - 5 + 9),
+                _ => Loc::Inv(slot - 32 + 36),
             },
         }
     }
@@ -337,6 +346,13 @@ impl Menu {
         if let (Kind::Enchanting, Loc::Top(1)) = (self.kind, loc) {
             return stack.item_id == enchant::ITEM_LAPIS;
         }
+        if let (Kind::Brewing, Loc::Top(index)) = (self.kind, loc) {
+            return match index {
+                0..=2 => brewing::is_bottle_item(stack.item_id),
+                3 => brewing::is_ingredient(stack.item_id),
+                _ => stack.item_id == brewing::BLAZE_POWDER,
+            };
+        }
         if let (Kind::Grindstone, Loc::Top(0 | 1)) = (self.kind, loc) {
             return anvil::grindable(&stack);
         }
@@ -344,7 +360,9 @@ impl Menu {
     }
 
     fn limit(&self, loc: Loc, stack: ItemStack) -> u8 {
-        if let (Kind::Player, Loc::Inv(5..=8)) | (Kind::Enchanting, Loc::Top(0)) = (self.kind, loc) {
+        if let (Kind::Player, Loc::Inv(5..=8)) | (Kind::Enchanting, Loc::Top(0)) | (Kind::Brewing, Loc::Top(0..=2)) =
+            (self.kind, loc)
+        {
             1
         } else {
             stack.max()
@@ -355,7 +373,7 @@ impl Menu {
         match self.kind {
             Kind::Player => Some(((1..5).map(Loc::Inv).collect(), 2)),
             Kind::Crafting => Some(((1..10).map(Loc::Top).collect(), 3)),
-            Kind::Chest | Kind::Furnace(_) | Kind::Enchanting | Kind::Anvil | Kind::Grindstone => None,
+            Kind::Chest | Kind::Furnace(_) | Kind::Enchanting | Kind::Anvil | Kind::Grindstone | Kind::Brewing => None,
         }
     }
 
@@ -612,6 +630,23 @@ impl Menu {
             (Kind::Furnace(_) | Kind::Anvil | Kind::Grindstone, 2) => (3..3 + 36, true),
             (Kind::Furnace(_) | Kind::Anvil | Kind::Grindstone, 0 | 1) => (3..3 + 36, false),
             (Kind::Enchanting, 0 | 1) => (2..2 + 36, false),
+            (Kind::Brewing, 0..=4) => (5..5 + 36, true),
+            (Kind::Brewing, _) => {
+                let fuel = self.top[4];
+                if stack.item_id == brewing::BLAZE_POWDER
+                    && (fuel.is_empty() || (fuel.same_item(stack) && fuel.count < fuel.max()))
+                {
+                    (4..5, false)
+                } else if brewing::is_ingredient(stack.item_id) {
+                    (3..4, false)
+                } else if brewing::is_bottle_item(stack.item_id) {
+                    (0..3, false)
+                } else if slot < 32 {
+                    (32..41, false)
+                } else {
+                    (5..32, false)
+                }
+            }
             (Kind::Enchanting, _) => {
                 if stack.item_id == enchant::ITEM_LAPIS {
                     (1..2, false)
@@ -958,8 +993,11 @@ pub struct Session {
     pub menu: Menu,
     store: Arc<ChestStore>,
     furnaces: Arc<FurnaceStore>,
+    brewing: Arc<BrewingStore>,
     /// Last furnace slots/properties sent to the client (live updates).
     furnace_sent: Option<([ItemStack; 3], [i16; 4])>,
+    /// Last brewing stand slots/properties sent to the client.
+    brewing_sent: Option<([ItemStack; 5], [i16; 2])>,
     /// Accumulated XP released when taking smelted output from a furnace.
     earned_xp: i32,
     next_window_id: i32,
@@ -986,11 +1024,14 @@ fn claim_matches(claim: Option<&HashedStack>, server: ItemStack) -> bool {
 impl Session {
     pub fn new(store: Arc<ChestStore>) -> Self {
         let furnaces = FurnaceStore::shared(store.path.parent().unwrap_or(Path::new(".")));
+        let brewing = BrewingStore::shared(store.path.parent().unwrap_or(Path::new(".")));
         Self {
             menu: Menu::player(0),
             store,
             furnaces,
+            brewing,
             furnace_sent: None,
+            brewing_sent: None,
             earned_xp: 0,
             next_window_id: 1,
             player_state_id: 0,
@@ -1003,7 +1044,9 @@ impl Session {
     pub fn set_dimension_root(&mut self, root: &Path) {
         self.store = ChestStore::shared(root);
         self.furnaces = FurnaceStore::shared(root);
+        self.brewing = BrewingStore::shared(root);
         self.furnace_sent = None;
+        self.brewing_sent = None;
     }
 
     /// Drains any furnace XP released by recent container clicks.
@@ -1029,13 +1072,17 @@ impl Session {
             self.menu.top = self.furnaces.edit(pos, kind, |f| f.slots.to_vec());
             return;
         }
+        if let (Kind::Brewing, Some(pos)) = (self.menu.kind, self.menu.chest_pos) {
+            self.menu.top = self.brewing.edit(pos, |b| b.slots.to_vec());
+            return;
+        }
         if let Some(pos) = self.menu.chest_pos {
             self.menu.top = self.store.get(pos).to_vec();
         }
     }
 
     fn save_chest(&self) {
-        if matches!(self.menu.kind, Kind::Furnace(_)) {
+        if matches!(self.menu.kind, Kind::Furnace(_) | Kind::Brewing) {
             return;
         }
         if let Some(pos) = self.menu.chest_pos {
@@ -1072,6 +1119,14 @@ impl Session {
                 if valid && f.slots[2].count < output_before.count {
                     furnace_xp = f.take_stored_xp();
                 }
+                valid
+            })
+        } else if let (Kind::Brewing, Some(pos)) = (self.menu.kind, self.menu.chest_pos) {
+            let brewing = self.brewing.clone();
+            brewing.edit(pos, |b| {
+                self.menu.top = b.slots.to_vec();
+                let valid = self.menu.click(inv, creative, click.slot, click.button, click.mode);
+                b.slots.copy_from_slice(&self.menu.top);
                 valid
             })
         } else {
@@ -1178,7 +1233,9 @@ impl Session {
         self.menu.state_id = 0;
         self.menu.chest_pos = chest_pos;
         self.furnace_sent = None;
+        self.brewing_sent = None;
         match kind {
+            Kind::Brewing => self.sync_chest_from_store(),
             Kind::Chest => self.sync_chest_from_store(),
             Kind::Crafting => self.menu.top = vec![ItemStack::EMPTY; 10],
             Kind::Furnace(_) => self.sync_chest_from_store(),
@@ -1411,6 +1468,9 @@ impl Session {
         if matches!(self.menu.kind, Kind::Enchanting | Kind::Anvil) {
             return self.special_sync(transport).await;
         }
+        if self.menu.kind == Kind::Brewing {
+            return self.brewing_sync(transport).await;
+        }
         let (Kind::Furnace(kind), Some(pos)) = (self.menu.kind, self.menu.chest_pos) else {
             return Ok(());
         };
@@ -1451,9 +1511,57 @@ impl Session {
         Ok(())
     }
 
+    /// Brewing stand counterpart of `furnace_sync`: slots 0-4 and the two
+    /// window properties (brew time, fuel).
+    async fn brewing_sync(&mut self, transport: &mut ServerTransport) -> Result<(), ConnectionError> {
+        let Some(pos) = self.menu.chest_pos else {
+            return Ok(());
+        };
+        let (slots, props) = match self.brewing.snapshot(pos) {
+            Some(b) => (b.slots, b.properties()),
+            None => ([ItemStack::EMPTY; 5], [0, 0]),
+        };
+        let first = self.brewing_sent.is_none();
+        let (sent_slots, sent_props) = self.brewing_sent.unwrap_or((slots, [i16::MIN; 2]));
+        for index in 0..5 {
+            if !first && slots[index] != sent_slots[index] {
+                self.menu.top[index] = slots[index];
+                let state_id = self.bump_state();
+                transport
+                    .write_frame(
+                        play::SERVER_SET_CONTAINER_SLOT_ID,
+                        &play_slot::encode_container_slot_data(
+                            self.menu.window_id,
+                            state_id,
+                            index as i16,
+                            &enchant::to_slot(&slots[index]),
+                        ),
+                    )
+                    .await?;
+            }
+        }
+        for (index, value) in props.into_iter().enumerate() {
+            if value != sent_props[index] {
+                transport
+                    .write_frame(
+                        play::SERVER_SET_CONTAINER_PROPERTY_ID,
+                        &play::encode_container_property(self.menu.window_id, index as i16, value),
+                    )
+                    .await?;
+            }
+        }
+        self.brewing_sent = Some((slots, props));
+        Ok(())
+    }
+
     /// After a click the client knows the window top slots as the menu holds
     /// them; later server-side changes are diffed against that.
     fn note_furnace_slots(&mut self) {
+        if let (Kind::Brewing, Some((sent, _))) = (self.menu.kind, self.brewing_sent.as_mut()) {
+            for index in 0..5 {
+                sent[index] = self.menu.top[index];
+            }
+        }
         if let (Kind::Furnace(_), Some((sent, _))) = (self.menu.kind, self.furnace_sent.as_mut()) {
             for index in 0..3 {
                 sent[index] = self.menu.top[index];
@@ -1495,6 +1603,7 @@ impl Session {
         } else if let Some(special) = crate::blocks::by_state(state).map(|block| block.name).and_then(|name| match name {
             "enchanting_table" => Some((Kind::Enchanting, play::MENU_ENCHANTMENT, "Enchant")),
             "grindstone" => Some((Kind::Grindstone, play::MENU_GRINDSTONE, "Repair & Disenchant")),
+            "brewing_stand" => Some((Kind::Brewing, play::MENU_BREWING_STAND, "Brewing Stand")),
             "anvil" | "chipped_anvil" | "damaged_anvil" => Some((Kind::Anvil, play::MENU_ANVIL, "Repair & Name")),
             _ => None,
         }) {
@@ -1511,7 +1620,7 @@ impl Session {
         self.open(
             &mut player.inventory,
             kind,
-            (kind == Kind::Chest || furnace_kind.is_some()).then_some(pos),
+            (kind == Kind::Chest || kind == Kind::Brewing || furnace_kind.is_some()).then_some(pos),
         );
         self.menu.special.bookshelves = bookshelves;
         self.menu.special.levels = player.xp_level;
@@ -2084,6 +2193,47 @@ mod special_menu_tests {
         assert!(broke.click(&mut inv, false, 2, 0, 0));
         assert!(broke.cursor.is_empty());
         assert_eq!(broke.special.spent_levels, 0);
+    }
+
+    #[test]
+    fn brewing_stand_window_routes_and_limits_items() {
+        use crate::brewing::{self, id};
+        let mut inv = Inventory::default();
+        let mut stand = menu(Kind::Brewing, 5);
+        let water = brewing::potion_stack(brewing::POTION, id::WATER);
+        let wart = ItemStack::new(1119, 4);
+        let powder = ItemStack::new(brewing::BLAZE_POWDER, 3);
+        inv.slots[9] = water;
+        inv.slots[10] = wart;
+        inv.slots[11] = powder;
+        inv.slots[12] = ItemStack::new(brewing::GLASS_BOTTLE, 1);
+        inv.slots[13] = ItemStack::new(1, 5);
+        // window slot 5 = main inventory slot 9
+        assert!(stand.quick_move(&mut inv, 5));
+        assert_eq!(stand.top[0], water);
+        assert!(stand.quick_move(&mut inv, 6));
+        assert_eq!(stand.top[3], wart);
+        assert!(stand.quick_move(&mut inv, 7));
+        assert_eq!(stand.top[4], powder);
+        assert!(stand.quick_move(&mut inv, 8));
+        assert_eq!(stand.top[1], ItemStack::new(brewing::GLASS_BOTTLE, 1));
+        // other items go to the hotbar, never into the stand
+        assert!(stand.quick_move(&mut inv, 9));
+        assert!(stand.top[2].is_empty());
+        assert_eq!(inv.slots[36], ItemStack::new(1, 5));
+        // bottle slots hold one item and refuse foreign items
+        stand.cursor = ItemStack::new(1, 1);
+        stand.click_normal(&mut inv, Loc::Top(2), false);
+        assert!(stand.top[2].is_empty());
+        stand.cursor = ItemStack::new(brewing::GLASS_BOTTLE, 2);
+        stand.click_normal(&mut inv, Loc::Top(2), false);
+        assert_eq!(stand.top[2], ItemStack::new(brewing::GLASS_BOTTLE, 1));
+        assert_eq!(stand.cursor.count, 1);
+        // shift-click out of the stand
+        assert!(stand.quick_move(&mut inv, 0));
+        assert!(stand.top[0].is_empty());
+        assert!(inv.slots.contains(&water));
+        assert_eq!(stand.len(), 41);
     }
 
     #[test]

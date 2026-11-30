@@ -42,7 +42,13 @@ pub enum EffectType {
     Regeneration,
     Resistance,
     FireResistance,
+    WaterBreathing,
+    Invisibility,
     NightVision,
+    Weakness,
+    Poison,
+    Luck,
+    SlowFalling,
 }
 
 impl EffectType {
@@ -57,7 +63,13 @@ impl EffectType {
         Self::Regeneration,
         Self::Resistance,
         Self::FireResistance,
+        Self::WaterBreathing,
+        Self::Invisibility,
         Self::NightVision,
+        Self::Weakness,
+        Self::Poison,
+        Self::Luck,
+        Self::SlowFalling,
     ];
 
     /// 0-based `minecraft:mob_effect` registry protocol id for 1.21.11.
@@ -73,7 +85,13 @@ impl EffectType {
             Self::Regeneration => 9,
             Self::Resistance => 10,
             Self::FireResistance => 11,
+            Self::WaterBreathing => 12,
+            Self::Invisibility => 13,
             Self::NightVision => 15,
+            Self::Weakness => 17,
+            Self::Poison => 18,
+            Self::Luck => 25,
+            Self::SlowFalling => 27,
         }
     }
 
@@ -89,7 +107,13 @@ impl EffectType {
             Self::Regeneration => "regeneration",
             Self::Resistance => "resistance",
             Self::FireResistance => "fire_resistance",
+            Self::WaterBreathing => "water_breathing",
+            Self::Invisibility => "invisibility",
             Self::NightVision => "night_vision",
+            Self::Weakness => "weakness",
+            Self::Poison => "poison",
+            Self::Luck => "luck",
+            Self::SlowFalling => "slow_falling",
         }
     }
 
@@ -105,7 +129,13 @@ impl EffectType {
             Self::Regeneration => "Regeneration",
             Self::Resistance => "Resistance",
             Self::FireResistance => "Fire Resistance",
+            Self::WaterBreathing => "Water Breathing",
+            Self::Invisibility => "Invisibility",
             Self::NightVision => "Night Vision",
+            Self::Weakness => "Weakness",
+            Self::Poison => "Poison",
+            Self::Luck => "Luck",
+            Self::SlowFalling => "Slow Falling",
         }
     }
 
@@ -132,7 +162,13 @@ impl EffectType {
             "regeneration" => Some(Self::Regeneration),
             "resistance" => Some(Self::Resistance),
             "fire_resistance" => Some(Self::FireResistance),
+            "water_breathing" => Some(Self::WaterBreathing),
+            "invisibility" => Some(Self::Invisibility),
             "night_vision" => Some(Self::NightVision),
+            "weakness" => Some(Self::Weakness),
+            "poison" => Some(Self::Poison),
+            "luck" => Some(Self::Luck),
+            "slow_falling" => Some(Self::SlowFalling),
             _ => None,
         }
     }
@@ -148,6 +184,32 @@ pub fn instant_health_amount(amplifier: u8) -> f32 {
 pub fn instant_damage_amount(amplifier: u8) -> f32 {
     let shift = i32::from(amplifier.min(20));
     6.0 * 2.0_f32.powi(shift)
+}
+
+/// Instant effects (healing / harming) ignore their duration, so splash
+/// potions pass the hit intensity in it: `INTENSITY_BASE + percent`.
+pub const INTENSITY_BASE: i32 = 1_000_000_000;
+
+pub fn instant_intensity_duration(intensity: f32) -> i32 {
+    INTENSITY_BASE + (intensity.clamp(0.0, 1.0) * 100.0).round() as i32
+}
+
+/// Intensity (0..=1) encoded in the duration of an instant effect command.
+pub fn instant_intensity(duration_ticks: i32) -> f32 {
+    if duration_ticks >= INTENSITY_BASE {
+        ((duration_ticks - INTENSITY_BASE) as f32 / 100.0).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Instant effect amount at `intensity` (`(int)(amount * intensity + 0.5)`).
+pub fn scaled_instant(amount: f32, intensity: f32) -> f32 {
+    if intensity >= 1.0 {
+        amount
+    } else {
+        (amount * intensity + 0.5).floor()
+    }
 }
 
 /// Command sent to a player's connection task from `/effect`.
@@ -330,10 +392,16 @@ impl ActiveEffects {
 
     /// Flat melee damage bonus from Strength (`+3.0 * (amplifier + 1)`).
     pub fn melee_damage_bonus(&self) -> f32 {
-        match self.amplifier(EffectType::Strength) {
+        let strength = match self.amplifier(EffectType::Strength) {
             Some(amp) => 3.0 * f32::from(u16::from(amp) + 1),
             None => 0.0,
-        }
+        };
+        // Weakness removes 4 attack damage per level.
+        let weakness = match self.amplifier(EffectType::Weakness) {
+            Some(amp) => 4.0 * f32::from(u16::from(amp) + 1),
+            None => 0.0,
+        };
+        strength - weakness
     }
 
     /// Incoming damage after Resistance (`-20% * (amplifier + 1)`, clamped to `>= 0`).
@@ -349,6 +417,10 @@ impl ActiveEffects {
 
     /// Fall distance reduction in blocks from Jump Boost (`amplifier + 1`).
     pub fn fall_distance_reduction(&self) -> f64 {
+        // Slow Falling cancels fall damage entirely.
+        if self.has(EffectType::SlowFalling) {
+            return 1.0e9;
+        }
         match self.amplifier(EffectType::JumpBoost) {
             Some(amp) => f64::from(u16::from(amp) + 1),
             None => 0.0,
@@ -380,6 +452,22 @@ impl ActiveEffects {
                 };
                 if should_heal && *health < 20.0 {
                     *health = (*health + 1.0).min(20.0);
+                    out.health_changed = true;
+                }
+            }
+        }
+
+        // Poison deals 1 damage every `max(25 >> amplifier, 1)` ticks but never kills.
+        if alive {
+            if let Some(poison) = self.effects.get(&EffectType::Poison) {
+                let interval = (25_u64 >> poison.amplifier.min(5)).max(1);
+                let should_hurt = if poison.duration_ticks == INFINITE_DURATION {
+                    self.tick_counter % interval == 0
+                } else {
+                    (poison.duration_ticks.max(0) as u64) % interval == 0
+                };
+                if should_hurt && *health > 1.0 {
+                    *health = (*health - 1.0).max(1.0);
                     out.health_changed = true;
                 }
             }
@@ -483,6 +571,29 @@ mod tests {
             assert!(effects.tick(1, &mut hp, true).packets.is_empty());
         }
         assert!(effects.has(EffectType::NightVision));
+    }
+
+    #[test]
+    fn potion_effect_ids_poison_weakness_and_slow_falling() {
+        assert_eq!(EffectType::WaterBreathing.id(), 12);
+        assert_eq!(EffectType::Invisibility.id(), 13);
+        assert_eq!(EffectType::Weakness.id(), 17);
+        assert_eq!(EffectType::Poison.id(), 18);
+        assert_eq!(EffectType::SlowFalling.id(), 27);
+        assert_eq!(EffectType::parse("minecraft:poison"), Some(EffectType::Poison));
+        let mut effects = ActiveEffects::default();
+        effects.apply(1, ActiveEffect::new(EffectType::Poison, 100, 0, false));
+        let mut hp = 3.0;
+        for _ in 0..100 {
+            effects.tick(1, &mut hp, true);
+        }
+        // Poison I: 1 damage per 25 ticks, never below 1 HP.
+        assert_eq!(hp, 1.0);
+        effects.apply(1, ActiveEffect::new(EffectType::Weakness, 100, 0, false));
+        effects.apply(1, ActiveEffect::new(EffectType::Strength, 100, 0, false));
+        assert_eq!(effects.melee_damage_bonus(), -1.0);
+        effects.apply(1, ActiveEffect::new(EffectType::SlowFalling, 100, 0, false));
+        assert!(effects.fall_distance_reduction() > 1000.0);
     }
 
     #[test]

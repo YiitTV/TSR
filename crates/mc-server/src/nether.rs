@@ -170,6 +170,9 @@ fn generate_blocks(chunk_x: i32, chunk_z: i32) -> ChunkBlocks {
     // 4. Glowstone clusters hanging from the ceiling.
     place_glowstone(&mut data, chunk_x, chunk_z);
 
+    // 5. Nether fortress pieces (deterministic per region, clipped per chunk).
+    crate::nether_fortress::apply_to_chunk(&mut data, chunk_x, chunk_z);
+
     data
 }
 

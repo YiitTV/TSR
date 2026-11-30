@@ -297,6 +297,11 @@ enum ActiveUse {
         slot: usize,
         ticks: u32,
     },
+    /// Drinking a potion (32 ticks, see `brewing`).
+    Drinking {
+        slot: usize,
+        ticks_left: u32,
+    },
 }
 
 /// Result of releasing a charged bow.
@@ -313,6 +318,9 @@ pub struct BowRelease {
 pub struct Interaction {
     active: Option<ActiveUse>,
     pub flying: bool,
+    /// Potion id of a potion that was just finished (taken by the connection
+    /// to apply its effects).
+    drunk: Option<u8>,
 }
 
 impl Interaction {
@@ -335,12 +343,24 @@ impl Interaction {
         self.active = None;
     }
 
+    /// The potion drunk since the last call, if any.
+    pub fn take_drunk(&mut self) -> Option<u8> {
+        self.drunk.take()
+    }
+
     /// Starts eating the held item when it is food the player can eat now.
     pub fn start_eating(&mut self, state: &PlayerState) -> bool {
         if self.active.is_some() || state.health <= 0.0 {
             return false;
         }
         let stack = state.inventory.selected_slot();
+        if stack.item_id == crate::brewing::POTION && !stack.is_empty() {
+            self.active = Some(ActiveUse::Drinking {
+                slot: state.inventory.selected_index(),
+                ticks_left: 32,
+            });
+            return true;
+        }
         let Some(food) = food_for(stack.item_id).filter(|_| !stack.is_empty()) else {
             return false;
         };
@@ -440,6 +460,34 @@ impl Interaction {
                 }
                 Some(slot)
             }
+            ActiveUse::Drinking { slot, ticks_left } => {
+                let slot = *slot;
+                let stack = state.inventory.slots[slot];
+                if state.inventory.selected_index() != slot
+                    || stack.item_id != crate::brewing::POTION
+                    || stack.is_empty()
+                    || state.health <= 0.0
+                {
+                    self.active = None;
+                    return None;
+                }
+                *ticks_left = ticks_left.saturating_sub(1);
+                if *ticks_left > 0 {
+                    return None;
+                }
+                self.active = None;
+                self.drunk = stack.potion();
+                if state.game_mode != 1 {
+                    let slot_stack = &mut state.inventory.slots[slot];
+                    slot_stack.shrink(1);
+                    if slot_stack.is_empty() {
+                        *slot_stack = ItemStack::new(crate::brewing::GLASS_BOTTLE, 1);
+                    } else {
+                        state.inventory.add(crate::brewing::GLASS_BOTTLE, 1);
+                    }
+                }
+                Some(slot)
+            }
             ActiveUse::Bow { slot, ticks } => {
                 let slot = *slot;
                 let stack = state.inventory.slots[slot];
@@ -459,6 +507,42 @@ impl Interaction {
 }
 
 // ---------------------------------------------------------------- buckets
+
+/// Right-click with a glass bottle: filling it from a water source gives a
+/// water bottle (`minecraft:potion` with `minecraft:water`). Returns the
+/// inventory slots that changed.
+pub async fn use_glass_bottle_in(
+    world: &Arc<World>,
+    dim: Dimension,
+    player: &mut PlayerState,
+    yaw: f32,
+    pitch: f32,
+) -> Result<Option<Vec<usize>>, WorldError> {
+    let held = player.inventory.selected_slot();
+    if held.is_empty() || held.item_id != crate::brewing::GLASS_BOTTLE {
+        return Ok(None);
+    }
+    let Some((hit, _)) = raycast(world, dim, player, yaw, pitch, true).await? else {
+        return Ok(None);
+    };
+    if world.block_state_in(dim, hit.0, hit.1, hit.2).await? != blocks::WATER {
+        return Ok(None);
+    }
+    let slot = player.inventory.selected_index();
+    let water = crate::brewing::potion_stack(crate::brewing::POTION, crate::brewing::id::WATER);
+    if player.game_mode == 1 {
+        return Ok(Some(player.inventory.insert(water).1));
+    }
+    let slot_stack = &mut player.inventory.slots[slot];
+    slot_stack.shrink(1);
+    if slot_stack.is_empty() {
+        *slot_stack = water;
+        return Ok(Some(vec![slot]));
+    }
+    let (_, mut changed) = player.inventory.insert(water);
+    changed.push(slot);
+    Ok(Some(changed))
+}
 
 /// Blocks hit by the player's look ray, from the eye. Returns `(hit, previous)` cells.
 async fn raycast(

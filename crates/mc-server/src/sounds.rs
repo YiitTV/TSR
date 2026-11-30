@@ -508,6 +508,13 @@ pub fn mob_ambient_sound(kind: MobKind) -> Option<&'static str> {
         MobKind::Skeleton => Some("minecraft:entity.skeleton.ambient"),
         MobKind::Spider => Some("minecraft:entity.spider.ambient"),
         MobKind::Creeper => None,
+        MobKind::ZombifiedPiglin => Some("minecraft:entity.zombified_piglin.ambient"),
+        MobKind::Ghast => Some("minecraft:entity.ghast.ambient"),
+        MobKind::Blaze => Some("minecraft:entity.blaze.ambient"),
+        MobKind::MagmaCube => None,
+        MobKind::WitherSkeleton => Some("minecraft:entity.wither_skeleton.ambient"),
+        MobKind::Piglin => Some("minecraft:entity.piglin.ambient"),
+        MobKind::Hoglin => Some("minecraft:entity.hoglin.ambient"),
     }
 }
 
@@ -521,6 +528,13 @@ pub fn mob_hurt_sound(kind: MobKind) -> &'static str {
         MobKind::Skeleton => "minecraft:entity.skeleton.hurt",
         MobKind::Creeper => "minecraft:entity.creeper.hurt",
         MobKind::Spider => "minecraft:entity.spider.hurt",
+        MobKind::ZombifiedPiglin => "minecraft:entity.zombified_piglin.hurt",
+        MobKind::Ghast => "minecraft:entity.ghast.hurt",
+        MobKind::Blaze => "minecraft:entity.blaze.hurt",
+        MobKind::MagmaCube => "minecraft:entity.magma_cube.hurt",
+        MobKind::WitherSkeleton => "minecraft:entity.wither_skeleton.hurt",
+        MobKind::Piglin => "minecraft:entity.piglin.hurt",
+        MobKind::Hoglin => "minecraft:entity.hoglin.hurt",
     }
 }
 
@@ -534,6 +548,13 @@ pub fn mob_death_sound(kind: MobKind) -> &'static str {
         MobKind::Skeleton => "minecraft:entity.skeleton.death",
         MobKind::Creeper => "minecraft:entity.creeper.death",
         MobKind::Spider => "minecraft:entity.spider.death",
+        MobKind::ZombifiedPiglin => "minecraft:entity.zombified_piglin.death",
+        MobKind::Ghast => "minecraft:entity.ghast.death",
+        MobKind::Blaze => "minecraft:entity.blaze.death",
+        MobKind::MagmaCube => "minecraft:entity.magma_cube.death",
+        MobKind::WitherSkeleton => "minecraft:entity.wither_skeleton.death",
+        MobKind::Piglin => "minecraft:entity.piglin.death",
+        MobKind::Hoglin => "minecraft:entity.hoglin.death",
     }
 }
 
@@ -684,7 +705,7 @@ mod tests {
         for &kind in MobKind::ALL {
             assert!(mob_hurt_sound(kind).starts_with("minecraft:entity."));
             assert!(mob_death_sound(kind).starts_with("minecraft:entity."));
-            if kind == MobKind::Creeper {
+            if matches!(kind, MobKind::Creeper | MobKind::MagmaCube) {
                 assert!(mob_ambient_sound(kind).is_none());
             } else {
                 assert!(mob_ambient_sound(kind).is_some());

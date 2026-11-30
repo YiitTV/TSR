@@ -438,6 +438,7 @@ pub fn hurt_entity(entities: &EntityManager, id: i32, amount: f32, now: u64) -> 
         EntityKind::Item { .. }
             | EntityKind::FallingBlock { .. }
             | EntityKind::Projectile(_)
+            | EntityKind::Fireball(_)
             | EntityKind::ExperienceOrb { .. }
     ) || entities.is_dying(id)
     {
@@ -550,6 +551,14 @@ pub fn handle_attack(
                 );
             }
         }
+    } else if entities.get(target).is_some_and(|e| {
+        matches!(&e.kind, EntityKind::Fireball(f) if f.large) && e.dimension == state.dimension
+    }) {
+        // Hitting a ghast fireball sends it back along the player's look direction.
+        let look = crate::projectiles::look_direction(state.yaw, state.pitch);
+        if !entities.deflect_fireball(target, entity_id, name, look, eye) {
+            return false;
+        }
     } else if let Some(entity) = entities.get(target) {
         if entity.dimension != state.dimension
             || matches!(
@@ -557,6 +566,7 @@ pub fn handle_attack(
                 EntityKind::Item { .. }
                     | EntityKind::FallingBlock { .. }
                     | EntityKind::Projectile(_)
+                    | EntityKind::Fireball(_)
                     | EntityKind::ExperienceOrb { .. }
             )
             || entities.is_dying(target)
@@ -577,6 +587,7 @@ pub fn handle_attack(
         };
         let damage = outcome.damage + crate::enchant::melee_bonus(&weapon, tag) * cooldown;
         crate::enchant::note_looting(target, crate::enchant::looting_level(&weapon));
+        entities.provoke(target, entity_id);
         if let Some(hit) = hurt_entity(entities, target, damage, now) {
             let damage_event = encode_damage_event(target, DamageSource::PlayerAttack, Some(entity_id));
             let status = play::encode_entity_status(target, ENTITY_STATUS_DEATH);

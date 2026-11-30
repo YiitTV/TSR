@@ -11,6 +11,8 @@ use crate::codec::{CodecError, PacketReader, PacketWriter};
 pub const COMPONENT_CUSTOM_NAME: i32 = 6;
 pub const COMPONENT_DAMAGE: i32 = 3;
 pub const COMPONENT_ENCHANTMENTS: i32 = 13;
+/// `minecraft:potion_contents` (protocol.json SlotComponentType 49).
+pub const COMPONENT_POTION_CONTENTS: i32 = 49;
 pub const COMPONENT_REPAIR_COST: i32 = 19;
 pub const COMPONENT_STORED_ENCHANTMENTS: i32 = 41;
 
@@ -26,6 +28,8 @@ pub struct SlotMeta {
     pub enchants: Vec<(u32, u32)>,
     pub stored: Vec<(u32, u32)>,
     pub name: Option<String>,
+    /// Potion registry id of `minecraft:potion_contents` (no custom effects/colour).
+    pub potion: Option<u32>,
 }
 
 impl SlotMeta {
@@ -35,6 +39,7 @@ impl SlotMeta {
             && self.enchants.is_empty()
             && self.stored.is_empty()
             && self.name.is_none()
+            && self.potion.is_none()
     }
 }
 
@@ -85,7 +90,8 @@ pub fn put_slot_data(writer: &mut PacketWriter, slot: &SlotData) {
         + i32::from(meta.repair_cost > 0)
         + i32::from(!meta.enchants.is_empty())
         + i32::from(!meta.stored.is_empty())
-        + i32::from(meta.name.is_some());
+        + i32::from(meta.name.is_some())
+        + i32::from(meta.potion.is_some());
     writer.put_varint(added);
     writer.put_varint(0);
     if let Some(name) = &meta.name {
@@ -108,6 +114,62 @@ pub fn put_slot_data(writer: &mut PacketWriter, slot: &SlotData) {
         writer.put_varint(COMPONENT_STORED_ENCHANTMENTS);
         put_enchants(writer, &meta.stored);
     }
+    if let Some(potion) = meta.potion {
+        writer.put_varint(COMPONENT_POTION_CONTENTS);
+        put_potion_contents(writer, potion);
+    }
+}
+
+/// `potion_contents`: optional potion id, no custom colour, no custom effects,
+/// no custom name.
+pub fn put_potion_contents(writer: &mut PacketWriter, potion: u32) {
+    writer.put_u8(1);
+    writer.put_varint(potion as i32);
+    writer.put_u8(0);
+    writer.put_varint(0);
+    writer.put_u8(0);
+}
+
+/// Reads `potion_contents`, keeping only the potion id (custom colour, custom
+/// effects and custom name are parsed and dropped).
+fn read_potion_contents(reader: &mut PacketReader<'_>) -> Result<Option<u32>, CodecError> {
+    let potion = if reader.read_u8()? != 0 {
+        let id = reader.read_varint()?;
+        if id < 0 {
+            return Err(CodecError::InvalidValue("invalid potion id"));
+        }
+        Some(id as u32)
+    } else {
+        None
+    };
+    if reader.read_u8()? != 0 {
+        reader.read_i32()?;
+    }
+    let effects = reader.read_varint()?;
+    if !(0..=32).contains(&effects) {
+        return Err(CodecError::InvalidValue("invalid potion effect count"));
+    }
+    for _ in 0..effects {
+        reader.read_varint()?; // effect id
+        reader.read_varint()?; // amplifier
+        reader.read_varint()?; // duration
+        reader.read_u8()?; // ambient
+        reader.read_u8()?; // show particles
+        reader.read_u8()?; // show icon
+        if reader.read_u8()? != 0 {
+            return Err(CodecError::InvalidValue("hidden potion effects are not supported"));
+        }
+    }
+    if reader.read_u8()? != 0 {
+        let length = reader.read_varint()?;
+        if !(0..=MAX_NAME_BYTES as i32).contains(&length) {
+            return Err(CodecError::InvalidValue("potion name too long"));
+        }
+        for _ in 0..length {
+            reader.read_u8()?;
+        }
+    }
+    Ok(potion)
 }
 
 pub fn encode_container_content_data(window_id: i32, state_id: i32, items: &[SlotData], carried: &SlotData) -> Vec<u8> {
@@ -176,6 +238,7 @@ pub fn apply_component(meta: &mut SlotMeta, component: i32, data: &[u8]) -> Resu
             meta.repair_cost = value.max(0) as u32;
         }
         COMPONENT_ENCHANTMENTS => meta.enchants = read_enchants(&mut reader)?,
+        COMPONENT_POTION_CONTENTS => meta.potion = read_potion_contents(&mut reader)?,
         COMPONENT_STORED_ENCHANTMENTS => meta.stored = read_enchants(&mut reader)?,
         COMPONENT_CUSTOM_NAME => {
             if reader.read_u8()? != 8 {
@@ -218,6 +281,7 @@ pub fn read_slot_data(reader: &mut PacketReader<'_>) -> Result<SlotData, CodecEr
             COMPONENT_DAMAGE => meta.damage = reader.read_varint()?.max(0) as u32,
             COMPONENT_REPAIR_COST => meta.repair_cost = reader.read_varint()?.max(0) as u32,
             COMPONENT_ENCHANTMENTS => meta.enchants = read_enchants(reader)?,
+            COMPONENT_POTION_CONTENTS => meta.potion = read_potion_contents(reader)?,
             COMPONENT_STORED_ENCHANTMENTS => meta.stored = read_enchants(reader)?,
             COMPONENT_CUSTOM_NAME => {
                 if reader.read_u8()? != 8 {
@@ -263,6 +327,7 @@ mod tests {
                 enchants: vec![(8, 5), (40, 3)],
                 stored: vec![(13, 2)],
                 name: Some("Digger".into()),
+                potion: None,
             },
         };
         let mut writer = PacketWriter::new();
@@ -283,6 +348,32 @@ mod tests {
         let mut writer = PacketWriter::new();
         put_slot_data(&mut writer, &slot);
         assert_eq!(writer.into_inner(), vec![1, 5, 2, 0, 3, 2, 13, 1, 33, 1]);
+    }
+
+    #[test]
+    fn potion_contents_bytes_and_round_trip() {
+        let slot = SlotData {
+            item_id: 1121,
+            count: 1,
+            meta: SlotMeta { potion: Some(13), ..SlotMeta::default() },
+        };
+        let mut writer = PacketWriter::new();
+        put_slot_data(&mut writer, &slot);
+        let bytes = writer.into_inner();
+        // count 1, item 1121 (varint e1 08), 1 added, 0 removed, component 49,
+        // has potion, potion id 13, no colour, 0 effects, no name.
+        assert_eq!(bytes, vec![1, 0xe1, 0x08, 1, 0, 49, 1, 13, 0, 0, 0]);
+        let mut reader = PacketReader::new(&bytes);
+        assert_eq!(read_slot_data(&mut reader).unwrap(), slot);
+        reader.finish().unwrap();
+        let mut meta = SlotMeta::default();
+        apply_component(&mut meta, COMPONENT_POTION_CONTENTS, &[1, 0, 0, 0, 0]).unwrap();
+        assert_eq!(meta.potion, Some(0));
+        // custom colour, one effect and a name are parsed and ignored
+        let mut meta = SlotMeta::default();
+        let data = [0, 1, 0, 0, 0, 0, 1, 1, 0, 100, 0, 1, 1, 0, 1, 2, b'h', b'i'];
+        apply_component(&mut meta, COMPONENT_POTION_CONTENTS, &data).unwrap();
+        assert_eq!(meta.potion, None);
     }
 
     #[test]

@@ -65,6 +65,10 @@ impl PersistedEntity {
         attack_cooldown: u16,
     ) -> MobState {
         let mut mob = MobState::new(kind, persistent);
+        if kind == MobKind::MagmaCube {
+            // Magma cubes persist their size in the (otherwise unused) wool byte.
+            mob.size = crate::nether_mobs::valid_size(wool_color);
+        }
         mob.wool_color = wool_color & 0x0f;
         mob.panic_ticks = panic_ticks;
         mob.attack_cooldown = attack_cooldown;
@@ -254,7 +258,11 @@ pub fn decode_entities(bytes: &[u8]) -> io::Result<Vec<PersistedEntity>> {
         }
         let clamped_health = match &kind {
             PersistedKind::Item { .. } => health.min(crate::entities::DEFAULT_ITEM_HEALTH),
-            PersistedKind::Mob { kind, .. } => health.min(kind.max_health()),
+            PersistedKind::Mob { kind, wool_color, .. } => health.min(if *kind == MobKind::MagmaCube {
+                crate::nether_mobs::magma_health(*wool_color)
+            } else {
+                kind.max_health()
+            }),
         };
         out.push(PersistedEntity {
             uuid,

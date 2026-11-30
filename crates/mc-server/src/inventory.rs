@@ -99,6 +99,8 @@ pub struct ItemMeta {
     /// `(enchantment id << 8) | level`, 0 = unused. Enchanted books keep their
     /// enchantments here too (sent as `stored_enchantments`).
     pub enchants: [u16; MAX_ENCHANTS],
+    /// `minecraft:potion_contents` potion: registry id + 1 (0 = none), see `brewing`.
+    pub potion: u8,
 }
 
 impl ItemMeta {
@@ -107,6 +109,7 @@ impl ItemMeta {
         repair_cost: 0,
         name: 0,
         enchants: [0; MAX_ENCHANTS],
+        potion: 0,
     };
 
     pub fn is_default(&self) -> bool {

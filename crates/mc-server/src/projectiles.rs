@@ -25,6 +25,13 @@ pub const ENTITY_TYPE_ARROW: i32 = 6;
 pub const ENTITY_TYPE_EGG: i32 = 39;
 pub const ENTITY_TYPE_ENDER_PEARL: i32 = 44;
 pub const ENTITY_TYPE_SNOWBALL: i32 = 120;
+pub const ENTITY_TYPE_SPLASH_POTION: i32 = 105;
+pub const ENTITY_TYPE_LINGERING_POTION: i32 = 106;
+/// Thrown potions fall faster than other thrown items (vanilla 0.05).
+pub const POTION_GRAVITY: f64 = 0.05;
+/// Thrown potion launch speed and upward pitch offset (vanilla 0.5, -20 degrees).
+pub const POTION_THROW_SPEED: f64 = 0.5;
+pub const POTION_THROW_PITCH_OFFSET: f32 = -20.0;
 
 pub const ITEM_BOW: u32 = 894;
 pub const ITEM_ARROW: u32 = 895;
@@ -69,6 +76,9 @@ pub enum ProjectileKind {
     Snowball,
     Egg,
     EnderPearl,
+    SplashPotion,
+    /// Behaves like a splash potion (no lingering cloud entity).
+    LingeringPotion,
 }
 
 impl ProjectileKind {
@@ -78,6 +88,8 @@ impl ProjectileKind {
             Self::Snowball => ENTITY_TYPE_SNOWBALL,
             Self::Egg => ENTITY_TYPE_EGG,
             Self::EnderPearl => ENTITY_TYPE_ENDER_PEARL,
+            Self::SplashPotion => ENTITY_TYPE_SPLASH_POTION,
+            Self::LingeringPotion => ENTITY_TYPE_LINGERING_POTION,
         }
     }
 
@@ -85,20 +97,21 @@ impl ProjectileKind {
         match self {
             Self::Arrow => ARROW_GRAVITY,
             Self::Snowball | Self::Egg | Self::EnderPearl => THROWN_GRAVITY,
+            Self::SplashPotion | Self::LingeringPotion => POTION_GRAVITY,
         }
     }
 
     pub fn half_width(self) -> f64 {
         match self {
             Self::Arrow => 0.25,
-            Self::Snowball | Self::Egg | Self::EnderPearl => 0.125,
+            Self::Snowball | Self::Egg | Self::EnderPearl | Self::SplashPotion | Self::LingeringPotion => 0.125,
         }
     }
 
     pub fn height(self) -> f64 {
         match self {
             Self::Arrow => 0.5,
-            Self::Snowball | Self::Egg | Self::EnderPearl => 0.25,
+            Self::Snowball | Self::Egg | Self::EnderPearl | Self::SplashPotion | Self::LingeringPotion => 0.25,
         }
     }
 
@@ -108,6 +121,8 @@ impl ProjectileKind {
             ITEM_SNOWBALL => Some(Self::Snowball),
             ITEM_EGG | ITEM_BLUE_EGG | ITEM_BROWN_EGG => Some(Self::Egg),
             ITEM_ENDER_PEARL => Some(Self::EnderPearl),
+            crate::brewing::SPLASH_POTION => Some(Self::SplashPotion),
+            crate::brewing::LINGERING_POTION => Some(Self::LingeringPotion),
             _ => None,
         }
     }
@@ -133,6 +148,8 @@ pub struct ProjectileState {
     pub base_damage: f64,
     /// Arrow-only: punch enchantment level of the bow that shot it.
     pub punch: u8,
+    /// Potions only: potion registry id carried by the thrown potion.
+    pub potion: u8,
 }
 
 impl ProjectileState {
@@ -157,6 +174,7 @@ impl ProjectileState {
             pickup_allowed,
             base_damage,
             punch: 0,
+            potion: 0,
         }
     }
 
@@ -179,6 +197,7 @@ impl ProjectileState {
             pickup_allowed: false,
             base_damage: 0.0,
             punch: 0,
+            potion: 0,
         }
     }
 }
@@ -243,6 +262,12 @@ pub fn bow_launch_velocity(yaw: f32, pitch: f32, power: f32) -> [f64; 3] {
 }
 
 /// Initial velocity for a thrown item (snowball, egg, ender pearl).
+/// Launch velocity of a thrown potion (slower, aimed 20 degrees upwards).
+pub fn potion_launch_velocity(yaw: f32, pitch: f32) -> [f64; 3] {
+    let dir = look_direction(yaw, pitch + POTION_THROW_PITCH_OFFSET);
+    [dir[0] * POTION_THROW_SPEED, dir[1] * POTION_THROW_SPEED, dir[2] * POTION_THROW_SPEED]
+}
+
 pub fn thrown_launch_velocity(yaw: f32, pitch: f32) -> [f64; 3] {
     let dir = look_direction(yaw, pitch);
     [dir[0] * THROWN_SPEED, dir[1] * THROWN_SPEED, dir[2] * THROWN_SPEED]
@@ -480,6 +505,13 @@ pub enum ProjectileEffect {
     SpawnChicken {
         pos: [f64; 3],
     },
+    /// A thrown splash/lingering potion broke at `pos`.
+    PotionShatter {
+        pos: [f64; 3],
+        potion: u8,
+        lingering: bool,
+        direct_hit: Option<i32>,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -583,10 +615,21 @@ pub fn step_projectile(
                 DamageSource::Arrow,
                 proj.critical,
             ),
-            ProjectileKind::Snowball | ProjectileKind::Egg | ProjectileKind::EnderPearl => {
-                (0.0, DamageSource::Thrown, false)
-            }
+            ProjectileKind::Snowball
+            | ProjectileKind::Egg
+            | ProjectileKind::EnderPearl
+            | ProjectileKind::SplashPotion
+            | ProjectileKind::LingeringPotion => (0.0, DamageSource::Thrown, false),
         };
+        if matches!(proj.kind, ProjectileKind::SplashPotion | ProjectileKind::LingeringPotion) {
+            outcome.effects.push(ProjectileEffect::PotionShatter {
+                pos: hit_pos,
+                potion: proj.potion,
+                lingering: proj.kind == ProjectileKind::LingeringPotion,
+                direct_hit: Some(target.id),
+            });
+            return outcome;
+        }
         let knockback = vec![Knockback {
             strength: PROJECTILE_KNOCKBACK + 0.6 * f64::from(proj.punch),
             dx: -vel[0],
@@ -653,6 +696,16 @@ pub fn step_projectile(
                         pos: safe_hit_pos(&hit, 0.2, 0.7),
                     });
                 }
+            }
+            ProjectileKind::SplashPotion | ProjectileKind::LingeringPotion => {
+                *pos = hit.pos;
+                outcome.remove = true;
+                outcome.effects.push(ProjectileEffect::PotionShatter {
+                    pos: hit.pos,
+                    potion: proj.potion,
+                    lingering: proj.kind == ProjectileKind::LingeringPotion,
+                    direct_hit: None,
+                });
             }
             ProjectileKind::EnderPearl => {
                 *pos = hit.pos;
@@ -756,6 +809,44 @@ mod tests {
         assert!(pos[1] < 100.0);
         assert!(pos[0] > 5.9);
         assert!(pitch < 0.0, "pitch should tilt downward as arrow falls: {pitch}");
+    }
+
+    #[test]
+    fn thrown_potions_shatter_on_blocks_and_entities() {
+        let mut rng = StdRng::seed_from_u64(3);
+        let wall = |x: i32, _y: i32, _z: i32| x >= 5;
+        let mut potion = ProjectileState::thrown(ProjectileKind::SplashPotion, 1, "Alice".into(), true);
+        potion.potion = 24;
+        assert_eq!(ProjectileKind::from_thrown_item(1291), Some(ProjectileKind::SplashPotion));
+        assert_eq!(ProjectileKind::from_thrown_item(1294), Some(ProjectileKind::LingeringPotion));
+        assert_eq!(ProjectileKind::SplashPotion.type_id(), 105);
+        assert_eq!(ProjectileKind::LingeringPotion.type_id(), 106);
+        let (mut yaw, mut pitch, mut ground) = (0.0, 0.0, false);
+        let mut pos = [4.0, 70.5, 0.5];
+        let mut vel = [1.0, 0.0, 0.0];
+        let out = step_projectile(&mut potion, &mut pos, &mut vel, &mut yaw, &mut pitch, &mut ground, &[], &wall, &mut rng);
+        assert!(out.remove);
+        let [ProjectileEffect::PotionShatter { potion: id, lingering, direct_hit, .. }] = out.effects.as_slice() else {
+            panic!("expected one shatter effect, got {:?}", out.effects);
+        };
+        assert_eq!((*id, *lingering, *direct_hit), (24, false, None));
+        // a direct entity hit carries the entity id
+        let mut lingering_potion = ProjectileState::thrown(ProjectileKind::LingeringPotion, 1, "Alice".into(), true);
+        let target = TargetBox { id: 9, is_player: false, pos: [3.0, 70.0, 0.5], half_width: 0.3, height: 1.8 };
+        let mut pos = [0.5, 70.5, 0.5];
+        let mut vel = [2.0, 0.0, 0.0];
+        let out = step_projectile(
+            &mut lingering_potion, &mut pos, &mut vel, &mut yaw, &mut pitch, &mut ground, &[target], &|_, _, _| false, &mut rng,
+        );
+        assert!(out.remove);
+        assert!(matches!(
+            out.effects.as_slice(),
+            [ProjectileEffect::PotionShatter { lingering: true, direct_hit: Some(9), .. }]
+        ));
+        // thrown slower and higher than other items
+        let v = potion_launch_velocity(0.0, 0.0);
+        assert!(v[1] > 0.1 && v[1] < 0.2 && v[2] > 0.4 && v[2] < 0.5);
+        assert_eq!(ProjectileKind::SplashPotion.gravity(), POTION_GRAVITY);
     }
 
     #[test]

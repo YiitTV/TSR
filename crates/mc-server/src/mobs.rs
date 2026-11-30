@@ -14,6 +14,7 @@ use crate::{
     blocks,
     combat::{Attacker, DamageSource, Knockback},
     inventory::ItemStack,
+    nether_mobs,
     players::{Packet, PlayerCommand, PlayerRegistry, PlayerSnapshot},
     terrain,
     world::{Dimension, World},
@@ -108,6 +109,14 @@ pub enum MobKind {
     Skeleton,
     Creeper,
     Spider,
+    // Nether mobs (see `nether_mobs`).
+    ZombifiedPiglin,
+    Ghast,
+    Blaze,
+    MagmaCube,
+    WitherSkeleton,
+    Piglin,
+    Hoglin,
 }
 
 impl MobKind {
@@ -120,6 +129,13 @@ impl MobKind {
         MobKind::Skeleton,
         MobKind::Creeper,
         MobKind::Spider,
+        MobKind::ZombifiedPiglin,
+        MobKind::Ghast,
+        MobKind::Blaze,
+        MobKind::MagmaCube,
+        MobKind::WitherSkeleton,
+        MobKind::Piglin,
+        MobKind::Hoglin,
     ];
 
     pub const PASSIVE: &'static [MobKind] = &[
@@ -149,6 +165,13 @@ impl MobKind {
             "skeleton" => Some(Self::Skeleton),
             "creeper" => Some(Self::Creeper),
             "spider" => Some(Self::Spider),
+            "zombified_piglin" => Some(Self::ZombifiedPiglin),
+            "ghast" => Some(Self::Ghast),
+            "blaze" => Some(Self::Blaze),
+            "magma_cube" => Some(Self::MagmaCube),
+            "wither_skeleton" => Some(Self::WitherSkeleton),
+            "piglin" => Some(Self::Piglin),
+            "hoglin" => Some(Self::Hoglin),
             _ => None,
         }
     }
@@ -163,6 +186,13 @@ impl MobKind {
             Self::Skeleton => "skeleton",
             Self::Creeper => "creeper",
             Self::Spider => "spider",
+            Self::ZombifiedPiglin => "zombified_piglin",
+            Self::Ghast => "ghast",
+            Self::Blaze => "blaze",
+            Self::MagmaCube => "magma_cube",
+            Self::WitherSkeleton => "wither_skeleton",
+            Self::Piglin => "piglin",
+            Self::Hoglin => "hoglin",
         }
     }
 
@@ -176,6 +206,13 @@ impl MobKind {
             Self::Skeleton => "Skeleton",
             Self::Creeper => "Creeper",
             Self::Spider => "Spider",
+            Self::ZombifiedPiglin => "Zombified Piglin",
+            Self::Ghast => "Ghast",
+            Self::Blaze => "Blaze",
+            Self::MagmaCube => "Magma Cube",
+            Self::WitherSkeleton => "Wither Skeleton",
+            Self::Piglin => "Piglin",
+            Self::Hoglin => "Hoglin",
         }
     }
 
@@ -189,6 +226,13 @@ impl MobKind {
             Self::Skeleton => ENTITY_TYPE_SKELETON,
             Self::Creeper => ENTITY_TYPE_CREEPER,
             Self::Spider => ENTITY_TYPE_SPIDER,
+            Self::ZombifiedPiglin => nether_mobs::ENTITY_TYPE_ZOMBIFIED_PIGLIN,
+            Self::Ghast => nether_mobs::ENTITY_TYPE_GHAST,
+            Self::Blaze => nether_mobs::ENTITY_TYPE_BLAZE,
+            Self::MagmaCube => nether_mobs::ENTITY_TYPE_MAGMA_CUBE,
+            Self::WitherSkeleton => nether_mobs::ENTITY_TYPE_WITHER_SKELETON,
+            Self::Piglin => nether_mobs::ENTITY_TYPE_PIGLIN,
+            Self::Hoglin => nether_mobs::ENTITY_TYPE_HOGLIN,
         }
     }
 
@@ -199,6 +243,13 @@ impl MobKind {
             Self::Cow | Self::Pig | Self::Sheep => 0.9,
             Self::Zombie | Self::Skeleton | Self::Creeper => 0.6,
             Self::Spider => 1.4,
+            Self::ZombifiedPiglin | Self::Piglin => 0.6,
+            Self::Ghast => 4.0,
+            Self::Blaze => 0.6,
+            // Base (size 1) box; scaled by size via `MobState::half_width`.
+            Self::MagmaCube => 0.52,
+            Self::WitherSkeleton => 0.7,
+            Self::Hoglin => 1.3964844,
         }
     }
 
@@ -213,6 +264,12 @@ impl MobKind {
             Self::Skeleton => 1.99,
             Self::Creeper => 1.7,
             Self::Spider => 0.9,
+            Self::ZombifiedPiglin | Self::Piglin => 1.95,
+            Self::Ghast => 4.0,
+            Self::Blaze => 1.8,
+            Self::MagmaCube => 0.52,
+            Self::WitherSkeleton => 2.4,
+            Self::Hoglin => 1.4,
         }
     }
 
@@ -227,13 +284,29 @@ impl MobKind {
             Self::Chicken => 4.0,
             Self::Zombie | Self::Skeleton | Self::Creeper => 20.0,
             Self::Spider => 16.0,
+            Self::ZombifiedPiglin | Self::Blaze | Self::WitherSkeleton => 20.0,
+            Self::Ghast => 10.0,
+            // Base (size 1) health; scaled by size via `MobState::max_health`.
+            Self::MagmaCube => 1.0,
+            Self::Piglin => 16.0,
+            Self::Hoglin => 40.0,
         }
     }
 
     pub fn is_hostile(self) -> bool {
         matches!(
             self,
-            Self::Zombie | Self::Skeleton | Self::Creeper | Self::Spider
+            Self::Zombie
+                | Self::Skeleton
+                | Self::Creeper
+                | Self::Spider
+                | Self::ZombifiedPiglin
+                | Self::Ghast
+                | Self::Blaze
+                | Self::MagmaCube
+                | Self::WitherSkeleton
+                | Self::Piglin
+                | Self::Hoglin
         )
     }
 
@@ -253,6 +326,12 @@ impl MobKind {
             Self::Zombie | Self::Creeper => 0.115,
             Self::Skeleton => 0.12,
             Self::Spider => 0.15,
+            Self::ZombifiedPiglin | Self::Piglin => 0.115,
+            Self::Ghast => 0.07,
+            Self::Blaze => 0.09,
+            Self::MagmaCube => 0.11,
+            Self::WitherSkeleton => 0.12,
+            Self::Hoglin => 0.14,
         }
     }
 
@@ -266,6 +345,9 @@ impl MobKind {
         match self {
             Self::Zombie => 3.0,
             Self::Skeleton | Self::Spider => 2.0,
+            Self::ZombifiedPiglin | Self::Piglin => 5.0,
+            Self::WitherSkeleton => 8.0,
+            Self::Hoglin => 6.0,
             _ => 0.0,
         }
     }
@@ -317,6 +399,10 @@ pub struct MobState {
     pub swelling: bool,
     /// Sheep wool color (0 = white, unsheared).
     pub wool_color: u8,
+    /// Magma cube size (1, 2 or 4); unused for other kinds.
+    pub size: u8,
+    /// Nether mob AI state (anger, flying, volleys, hops).
+    pub nether: nether_mobs::NetherMobState,
 }
 
 impl MobState {
@@ -332,6 +418,8 @@ impl MobState {
             fuse: 0,
             swelling: false,
             wool_color: 0,
+            size: if kind == MobKind::MagmaCube { nether_mobs::DEFAULT_MAGMA_SIZE } else { 1 },
+            nether: Default::default(),
         }
     }
 
@@ -368,6 +456,7 @@ pub fn encode_mob_spawn_metadata(id: i32, mob: &MobState, health: f32) -> Vec<u8
         writer.put_varint(SERIALIZER_INT);
         writer.put_varint(1);
     }
+    nether_mobs::put_spawn_metadata(&mut writer, mob);
     writer.put_u8(0xff);
     writer.into_inner()
 }
@@ -400,6 +489,9 @@ pub fn encode_creeper_swell_metadata(id: i32, swelling: bool) -> Vec<u8> {
 
 /// Rolls death loot stacks for `kind`.
 pub fn roll_loot(kind: MobKind, rng: &mut impl Rng) -> Vec<ItemStack> {
+    if nether_mobs::is_nether_kind(kind) {
+        return nether_mobs::roll_loot(kind, nether_mobs::DEFAULT_MAGMA_SIZE, rng);
+    }
     let mut out = Vec::new();
     let mut push = |item_id: u32, min: u8, max: u8| {
         let count = if min == max {
@@ -440,6 +532,7 @@ pub fn roll_loot(kind: MobKind, rng: &mut impl Rng) -> Vec<ItemStack> {
         MobKind::Creeper => {
             push(ITEM_GUNPOWDER, 0, 2);
         }
+        _ => {}
     }
     out
 }
@@ -549,6 +642,20 @@ pub fn step_mob_ai_with_world(
     rng: &mut impl Rng,
 ) -> MobStepOutcome {
     mob.attack_cooldown = mob.attack_cooldown.saturating_sub(1);
+
+    if let Some(outcome) = nether_mobs::step_nether_ai(
+        mob,
+        mob_id,
+        pos,
+        current_yaw,
+        players,
+        difficulty,
+        blocked_horizontally,
+        solid,
+        rng,
+    ) {
+        return outcome;
+    }
 
     if mob.kind.is_hostile() {
         if let Some(target) = find_hostile_target(pos, players, AGGRO_RANGE) {
@@ -808,7 +915,7 @@ fn step_creeper_target(
     }
 }
 
-fn step_wander(
+pub(crate) fn step_wander(
     mob: &mut MobState,
     current_yaw: f32,
     blocked_horizontally: bool,

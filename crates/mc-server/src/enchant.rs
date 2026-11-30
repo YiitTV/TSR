@@ -184,6 +184,15 @@ impl ItemStack {
         !self.is_empty() && self.max_damage() > 0
     }
 
+    /// Potion registry id of a potion item (`minecraft:potion_contents`).
+    pub fn potion(&self) -> Option<u8> {
+        self.meta.potion.checked_sub(1)
+    }
+
+    pub fn set_potion(&mut self, potion: Option<u8>) {
+        self.meta.potion = potion.map_or(0, |p| p + 1);
+    }
+
     pub fn custom_name(&self) -> Option<String> {
         name_of(self.meta.name)
     }
@@ -261,6 +270,7 @@ pub fn to_slot(stack: &ItemStack) -> SlotData {
             enchants,
             stored,
             name: stack.custom_name(),
+            potion: stack.potion().map(u32::from),
         },
     }
 }
@@ -286,6 +296,9 @@ pub fn from_slot(item_id: u32, count: u8, meta: &SlotMeta) -> ItemStack {
     if let Some(name) = &meta.name {
         let name: String = name.chars().take(100).collect();
         stack.set_custom_name(Some(&name));
+    }
+    if let Some(potion) = meta.potion.filter(|&p| crate::brewing::is_potion_item(item_id) && p < crate::brewing::POTION_COUNT as u32) {
+        stack.set_potion(Some(potion as u8));
     }
     stack
 }
@@ -316,7 +329,9 @@ pub fn write_meta_tail(writer: &mut PacketWriter, stack: &ItemStack) {
     if stack.meta.is_default() {
         return;
     }
-    writer.put_varint(i32::from(stack.meta.damage));
+    // The potion (id + 1) rides in the bits above the 16 damage bits so older
+    // files (damage only) stay readable.
+    writer.put_varint(i32::from(stack.meta.damage) | (i32::from(stack.meta.potion) << 16));
     writer.put_varint(i32::from(stack.meta.repair_cost));
     let name = stack.custom_name().unwrap_or_default();
     let bytes = &name.as_bytes()[..name.len().min(400)];
@@ -334,7 +349,9 @@ pub fn read_meta_tail(reader: &mut PacketReader<'_>) -> Result<ItemMeta, CodecEr
     let damage = reader.read_varint()?;
     let repair = reader.read_varint()?;
     let name_len = reader.read_varint()?;
-    if !(0..=400).contains(&name_len) || !(0..=i32::from(u16::MAX)).contains(&damage) || !(0..=i32::from(u16::MAX)).contains(&repair) {
+    let potion = damage >> 16;
+    let damage = damage & 0xffff;
+    if !(0..=400).contains(&name_len) || !(0..=255).contains(&potion) || !(0..=i32::from(u16::MAX)).contains(&repair) {
         return Err(CodecError::InvalidValue("invalid item metadata"));
     }
     let mut bytes = Vec::with_capacity(name_len as usize);
@@ -356,6 +373,7 @@ pub fn read_meta_tail(reader: &mut PacketReader<'_>) -> Result<ItemMeta, CodecEr
     }
     stack.set_enchantments(&list);
     stack.meta.damage = damage as u16;
+    stack.meta.potion = potion as u8;
     stack.meta.repair_cost = repair as u16;
     if let Ok(name) = String::from_utf8(bytes) {
         stack.set_custom_name(Some(&name));
@@ -495,7 +513,10 @@ pub enum MobTag {
 
 pub fn mob_tag(kind: MobKind) -> MobTag {
     match kind {
-        MobKind::Zombie | MobKind::Skeleton => MobTag::Undead,
+        MobKind::Zombie
+        | MobKind::Skeleton
+        | MobKind::ZombifiedPiglin
+        | MobKind::WitherSkeleton => MobTag::Undead,
         MobKind::Spider => MobTag::Arthropod,
         _ => MobTag::None,
     }

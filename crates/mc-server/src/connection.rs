@@ -537,6 +537,13 @@ async fn handle_play(
         .ensure_ticker_in(Dimension::Overworld, world.clone(), players.clone());
     crate::furnace::FurnaceStore::shared(&world.dim_root(Dimension::Nether))
         .ensure_ticker_in(Dimension::Nether, world.clone(), players.clone());
+    for dim in [Dimension::Overworld, Dimension::Nether] {
+        crate::brewing::BrewingStore::shared(&world.dim_root(dim)).ensure_ticker_in(
+            dim,
+            world.clone(),
+            players.clone(),
+        );
+    }
     let mut portal_tracker = crate::portals::PortalTracker::default();
     let mut active_dig = None;
     let mut interaction = crate::interact::Interaction::default();
@@ -946,10 +953,14 @@ async fn handle_play(
                                 crate::effects::EffectCommand::Give {
                                     effect: crate::effects::EffectType::InstantHealth,
                                     amplifier,
+                                    duration_ticks,
                                     ..
                                 } => {
                                     if state.health > 0.0 {
-                                        let heal = crate::effects::instant_health_amount(amplifier);
+                                        let heal = crate::effects::scaled_instant(
+                                            crate::effects::instant_health_amount(amplifier),
+                                            crate::effects::instant_intensity(duration_ticks),
+                                        );
                                         state.health = (state.health + heal).min(20.0);
                                         transport
                                             .write_frame(
@@ -962,10 +973,14 @@ async fn handle_play(
                                 crate::effects::EffectCommand::Give {
                                     effect: crate::effects::EffectType::InstantDamage,
                                     amplifier,
+                                    duration_ticks,
                                     ..
                                 } => {
                                     if state.health > 0.0 && matches!(state.game_mode, 0 | 2) {
-                                        let raw_dmg = crate::effects::instant_damage_amount(amplifier);
+                                        let raw_dmg = crate::effects::scaled_instant(
+                                            crate::effects::instant_damage_amount(amplifier),
+                                            crate::effects::instant_intensity(duration_ticks),
+                                        );
                                         let dealt = active_effects.reduce_damage(raw_dmg);
                                         state.health = (state.health - dealt).max(0.0);
                                         players.broadcast_near(
@@ -1146,7 +1161,13 @@ async fn handle_play(
                             )
                             .await?;
                         sync_inventory_slot(transport, &state, slot).await?;
-                        crate::sounds::play_eat_burp(&players, [state.x, state.y + 1.5, state.z]);
+                        if let Some(potion) = interaction.take_drunk() {
+                            for command in crate::brewing::drink_commands(potion) {
+                                players.send_command(entity_id, players::PlayerCommand::Effect(command));
+                            }
+                        } else {
+                            crate::sounds::play_eat_burp(&players, [state.x, state.y + 1.5, state.z]);
+                        }
                     }
                     if state.health > 0.0 && state.game_mode != 3 {
                         let position = [state.x, state.y, state.z];
@@ -1687,6 +1708,14 @@ async fn handle_play(
                                         }
                                     }
                                 }
+                                if crate::brewing::is_brewing_state(removed_state) {
+                                    crate::brewing::drop_contents_in(
+                                        &crate::brewing::BrewingStore::shared(&world.dim_root(state.dimension)),
+                                        &entities,
+                                        state.dimension,
+                                        (dig.x, dig.y, dig.z),
+                                    );
+                                }
                                 if crate::furnace::kind_of_state(removed_state).is_some() {
                                     let dim_furnaces = crate::furnace::FurnaceStore::shared(
                                         &world.dim_root(state.dimension),
@@ -2111,24 +2140,43 @@ async fn handle_play(
                             && !interaction.start_eating(&state)
                             && !interaction.start_bow(&state)
                         {
+                            let held_potion = state.inventory.selected_slot().potion();
                             if let Some((kind, changed_slot)) = crate::projectiles::consume_thrown_item(
                                 &mut state.inventory,
                                 state.game_mode == 1,
                             ) {
                                 let origin = crate::projectiles::player_launch_origin(state.x, state.y, state.z);
-                                let vel = crate::projectiles::thrown_launch_velocity(use_item.yaw, use_item.pitch);
-                                entities.spawn_projectile_in(
-                                    state.dimension,
-                                    crate::projectiles::ProjectileState::thrown(
-                                        kind,
-                                        entity_id,
-                                        profile.username.clone(),
-                                        true,
-                                    ),
-                                    origin,
-                                    vel,
+                                let is_potion = matches!(
+                                    kind,
+                                    crate::projectiles::ProjectileKind::SplashPotion
+                                        | crate::projectiles::ProjectileKind::LingeringPotion
                                 );
+                                let vel = if is_potion {
+                                    crate::projectiles::potion_launch_velocity(use_item.yaw, use_item.pitch)
+                                } else {
+                                    crate::projectiles::thrown_launch_velocity(use_item.yaw, use_item.pitch)
+                                };
+                                let mut projectile = crate::projectiles::ProjectileState::thrown(
+                                    kind,
+                                    entity_id,
+                                    profile.username.clone(),
+                                    true,
+                                );
+                                projectile.potion = held_potion.unwrap_or(0);
+                                entities.spawn_projectile_in(state.dimension, projectile, origin, vel);
                                 if let Some(slot) = changed_slot {
+                                    sync_inventory_slot(transport, &state, slot).await?;
+                                }
+                            } else if let Some(changed) = crate::interact::use_glass_bottle_in(
+                                &world,
+                                state.dimension,
+                                &mut state,
+                                use_item.yaw,
+                                use_item.pitch,
+                            )
+                            .await?
+                            {
+                                for slot in changed {
                                     sync_inventory_slot(transport, &state, slot).await?;
                                 }
                             } else if let Some(outcome) = crate::interact::use_bucket_in(

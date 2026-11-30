@@ -1051,6 +1051,8 @@ pub const CLIENT_SET_CREATIVE_SLOT_ID: i32 = 0x37;
 /// Menu type registry ids (vanilla registration order).
 pub const MENU_GENERIC_9X3: i32 = 2;
 pub const MENU_ANVIL: i32 = 8;
+/// `brewing_stand` (index 11 of the jar's MenuType registration order).
+pub const MENU_BREWING_STAND: i32 = 11;
 pub const MENU_ENCHANTMENT: i32 = 13;
 pub const MENU_GRINDSTONE: i32 = 15;
 /// Container Button Click (enchanting table option): window id, button id.
