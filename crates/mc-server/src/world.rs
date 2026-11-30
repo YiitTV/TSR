@@ -167,8 +167,9 @@ impl PlayerState {
         writer.put_f32(self.exhaustion);
         writer.put_varint(i32::from(self.food_tick_timer));
         for slot in self.inventory.slots {
-            writer.put_varint(slot.item_id as i32);
+            writer.put_varint(crate::enchant::stored_id(&slot));
             writer.put_varint(i32::from(slot.count));
+            crate::enchant::write_meta_tail(&mut writer, &slot);
         }
         writer.put_u8(self.inventory.selected);
         writer.put_varint(self.xp_level);
@@ -233,13 +234,18 @@ impl PlayerState {
                 crate::inventory::HOTBAR
             };
             for slot in &mut state.inventory.slots[range] {
-                let item_id = reader.read_varint()?;
+                let (item_id, has_meta) = crate::enchant::split_stored_id(reader.read_varint()?)
+                    .ok_or(WorldError::InvalidData("invalid inventory stack"))?;
                 let count = reader.read_varint()?;
-                if item_id < 0 || !(0..=64).contains(&count) {
+                if !(0..=64).contains(&count) {
                     return Err(WorldError::InvalidData("invalid inventory stack"));
                 }
-                slot.item_id = item_id as u32;
+                slot.item_id = item_id;
                 slot.count = count as u8;
+                if has_meta {
+                    slot.meta = crate::enchant::read_meta_tail(&mut reader)
+                        .map_err(|_| WorldError::InvalidData("invalid inventory stack"))?;
+                }
             }
             state.inventory.selected = reader.read_u8()?;
         }
@@ -1009,6 +1015,23 @@ mod tests {
         world.save_player_sync(uuid, &state).unwrap();
         assert_eq!(world.load_player_sync(uuid).unwrap(), state);
         fs::remove_dir_all(world.root()).unwrap();
+    }
+
+    #[test]
+    fn enchanted_and_damaged_items_round_trip_in_player_saves() {
+        let mut state = PlayerState::at_spawn(&WorldConfig::default());
+        let mut pick = crate::inventory::ItemStack::new(933, 1);
+        pick.meta.damage = 42;
+        pick.meta.repair_cost = 3;
+        pick.set_enchant(crate::enchant::ids::EFFICIENCY, 5);
+        pick.set_enchant(crate::enchant::ids::MENDING, 1);
+        pick.set_custom_name(Some("Pick"));
+        state.inventory.slots[36] = pick;
+        state.inventory.slots[37] = crate::inventory::ItemStack::new(28, 5);
+        let loaded = PlayerState::decode(&state.encode()).unwrap();
+        assert_eq!(loaded.inventory.slots[36], pick);
+        assert_eq!(loaded.inventory.slots[37], crate::inventory::ItemStack::new(28, 5));
+        assert_eq!(loaded, state);
     }
 
     #[test]

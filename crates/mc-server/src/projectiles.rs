@@ -131,6 +131,8 @@ pub struct ProjectileState {
     pub pickup_allowed: bool,
     /// Arrow-only: vanilla base damage multiplier (2.0 for standard arrows).
     pub base_damage: f64,
+    /// Arrow-only: punch enchantment level of the bow that shot it.
+    pub punch: u8,
 }
 
 impl ProjectileState {
@@ -154,6 +156,7 @@ impl ProjectileState {
             critical,
             pickup_allowed,
             base_damage,
+            punch: 0,
         }
     }
 
@@ -175,6 +178,7 @@ impl ProjectileState {
             critical: false,
             pickup_allowed: false,
             base_damage: 0.0,
+            punch: 0,
         }
     }
 }
@@ -584,7 +588,7 @@ pub fn step_projectile(
             }
         };
         let knockback = vec![Knockback {
-            strength: PROJECTILE_KNOCKBACK,
+            strength: PROJECTILE_KNOCKBACK + 0.6 * f64::from(proj.punch),
             dx: -vel[0],
             dz: -vel[2],
         }];

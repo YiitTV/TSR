@@ -83,23 +83,56 @@ pub fn armor_slot(item_id: u32) -> Option<u8> {
         .map(|&(_, slot)| slot)
 }
 
+/// Maximum number of distinct enchantments one stack can carry.
+pub const MAX_ENCHANTS: usize = 8;
+
+/// Data components of a stack that are tracked by the server (see `enchant`):
+/// damage, anvil repair cost, custom name and enchantments. Kept `Copy` so
+/// that `ItemStack` stays a plain value; names are interned.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub struct ItemMeta {
+    pub damage: u16,
+    /// Anvil "prior work" cost (`minecraft:repair_cost`).
+    pub repair_cost: u16,
+    /// Interned custom name (0 = none).
+    pub name: u32,
+    /// `(enchantment id << 8) | level`, 0 = unused. Enchanted books keep their
+    /// enchantments here too (sent as `stored_enchantments`).
+    pub enchants: [u16; MAX_ENCHANTS],
+}
+
+impl ItemMeta {
+    pub const NONE: ItemMeta = ItemMeta {
+        damage: 0,
+        repair_cost: 0,
+        name: 0,
+        enchants: [0; MAX_ENCHANTS],
+    };
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::NONE
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ItemStack {
     pub item_id: u32,
     pub count: u8,
+    pub meta: ItemMeta,
 }
 
 impl ItemStack {
     pub const EMPTY: ItemStack = ItemStack {
         item_id: 0,
         count: 0,
+        meta: ItemMeta::NONE,
     };
 
     pub fn new(item_id: u32, count: u8) -> Self {
         if item_id == 0 || count == 0 {
             Self::EMPTY
         } else {
-            Self { item_id, count }
+            Self { item_id, count, meta: ItemMeta::NONE }
         }
     }
 
@@ -107,12 +140,22 @@ impl ItemStack {
         self.count == 0 || self.item_id == 0
     }
 
+    /// Same item with another count (components are kept).
+    pub fn with_count(self, count: u8) -> Self {
+        if self.item_id == 0 || count == 0 {
+            Self::EMPTY
+        } else {
+            Self { count, ..self }
+        }
+    }
+
     pub fn max(self) -> u8 {
         max_stack(self.item_id)
     }
 
+    /// Stackable with `other`: same item and identical components.
     pub fn same_item(self, other: ItemStack) -> bool {
-        self.item_id == other.item_id
+        self.item_id == other.item_id && self.meta == other.meta
     }
 
     /// Removes `amount` items, normalizing to the empty stack at zero.
@@ -181,7 +224,7 @@ impl Inventory {
                     continue;
                 }
                 if slot.is_empty() {
-                    *slot = ItemStack::new(stack.item_id, moved);
+                    *slot = stack.with_count(moved);
                 } else {
                     slot.count += moved;
                 }

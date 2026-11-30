@@ -3,6 +3,7 @@
 
 mod admin;
 mod basic;
+mod enchant_cmd;
 mod extra;
 mod gameplay;
 pub mod items;
@@ -191,6 +192,13 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         min_level: 2,
         usage: "give <player> <item> [count]",
         summary: "Give items to a player",
+    },
+    CommandSpec {
+        name: "enchant",
+        aliases: &[],
+        min_level: 2,
+        usage: "enchant <targets> <enchantment> [level]",
+        summary: "Enchant the held item of players",
     },
     CommandSpec {
         name: "time",
@@ -436,6 +444,7 @@ pub async fn dispatch(
         "gamemode" => gameplay::cmd_gamemode(ctx, sender, args),
         "tp" => gameplay::cmd_tp(ctx, sender, args),
         "give" => gameplay::cmd_give(ctx, sender, args),
+        "enchant" => enchant_cmd::cmd_enchant(ctx, sender, args),
         "time" => gameplay::cmd_time(ctx, args),
         "weather" => gameplay::cmd_weather(ctx, args),
         "difficulty" => gameplay::cmd_difficulty(ctx, args),

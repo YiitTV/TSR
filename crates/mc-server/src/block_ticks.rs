@@ -22,6 +22,7 @@ use crate::{
     entities::EntityManager,
     inventory::ItemStack,
     players::PlayerRegistry,
+    redstone::RedstoneEngine,
     world::{Dimension, World},
 };
 
@@ -310,6 +311,7 @@ pub struct BlockTickManager {
     players: Arc<PlayerRegistry>,
     entities: Arc<EntityManager>,
     queue: Mutex<QueueState>,
+    redstone: Arc<RedstoneEngine>,
 }
 
 impl BlockTickManager {
@@ -319,11 +321,13 @@ impl BlockTickManager {
         players: Arc<PlayerRegistry>,
         entities: Arc<EntityManager>,
     ) -> Arc<Self> {
+        let redstone = RedstoneEngine::new(world.clone(), players.clone(), entities.clone());
         let manager = Arc::new(Self {
             world: world.clone(),
             players,
             entities,
             queue: Mutex::new(QueueState::default()),
+            redstone,
         });
         let weak: Weak<Self> = Arc::downgrade(&manager);
         world.set_block_change_hook(Arc::new(move |dim, x, y, z, old_state, new_state| {
@@ -332,6 +336,11 @@ impl BlockTickManager {
             }
         }));
         manager
+    }
+
+    /// The redstone engine driven by this manager's tick and block-change hook.
+    pub fn redstone(&self) -> &Arc<RedstoneEngine> {
+        &self.redstone
     }
 
     /// Current server tick processed by this manager.
@@ -377,9 +386,10 @@ impl BlockTickManager {
         x: i32,
         y: i32,
         z: i32,
-        _old_state: u32,
-        _new_state: u32,
+        old_state: u32,
+        new_state: u32,
     ) {
+        self.redstone.on_block_change(dim, x, y, z, old_state, new_state);
         self.inspect_and_schedule(dim, x, y, z);
         for (dx, dy, dz) in SIX_NEIGHBORS {
             self.inspect_and_schedule(dim, x + dx, y + dy, z + dz);
@@ -411,6 +421,7 @@ impl BlockTickManager {
     /// Advances the block-tick scheduler by one 50 ms tick, processing all due
     /// ticks and broadcasting any resulting block changes (batched per section & dimension).
     pub fn tick(&self) {
+        self.redstone.tick();
         let mut due_positions = Vec::new();
         {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());

@@ -14,11 +14,14 @@ use mc_protocol::{
     play::{self, ContainerClick, CreativeSlot, HashedStack},
     transport::Transport,
 };
+use mc_protocol::slot as play_slot;
 use tokio::net::TcpStream;
 use tracing::{debug, warn};
 
 use crate::{
+    anvil,
     connection::ConnectionError,
+    enchant, enchanting,
     furnace::{self, FurnaceStore},
     inventory::{self, Inventory, ItemStack, armor_slot, craft},
     recipes::CookKind,
@@ -128,8 +131,9 @@ fn encode_chests(chests: &HashMap<BlockPos, [ItemStack; CHEST_SIZE]>) -> Vec<u8>
         writer.put_i32(pos.1);
         writer.put_i32(pos.2);
         for stack in chests[&pos] {
-            writer.put_varint(stack.item_id as i32);
+            writer.put_varint(enchant::stored_id(&stack));
             writer.put_varint(i32::from(stack.count));
+            enchant::write_meta_tail(&mut writer, &stack);
         }
     }
     writer.into_inner()
@@ -153,12 +157,18 @@ fn decode_chests(bytes: &[u8]) -> Option<HashMap<BlockPos, [ItemStack; CHEST_SIZ
         );
         let mut items = [ItemStack::EMPTY; CHEST_SIZE];
         for stack in &mut items {
-            let item_id = reader.read_varint().ok()?;
+            let (item_id, has_meta) = enchant::split_stored_id(reader.read_varint().ok()?)?;
             let amount = reader.read_varint().ok()?;
-            if item_id < 0 || !(0..=64).contains(&amount) {
+            if !(0..=64).contains(&amount) {
                 return None;
             }
-            *stack = ItemStack::new(item_id as u32, amount as u8);
+            *stack = ItemStack::new(item_id, amount as u8);
+            if has_meta {
+                let meta = enchant::read_meta_tail(&mut reader).ok()?;
+                if !stack.is_empty() {
+                    stack.meta = meta;
+                }
+            }
         }
         chests.insert(pos, items);
     }
@@ -181,6 +191,31 @@ pub enum Kind {
     /// Furnace / blast furnace / smoker: slots 0 input, 1 fuel, 2 output,
     /// 3-29 main, 30-38 hotbar.
     Furnace(CookKind),
+    /// Enchanting table: slots 0 item, 1 lapis, 2-28 main, 29-37 hotbar.
+    Enchanting,
+    /// Anvil: slots 0 left, 1 right, 2 result, 3-29 main, 30-38 hotbar.
+    Anvil,
+    /// Grindstone: slots 0 top, 1 bottom, 2 result, 3-29 main, 30-38 hotbar.
+    Grindstone,
+}
+
+/// State of the enchanting table / anvil / grindstone windows.
+#[derive(Clone, Debug, Default)]
+pub struct Special {
+    /// Anvil rename field.
+    pub name: String,
+    pub anvil: anvil::AnvilResult,
+    pub grind: anvil::GrindResult,
+    pub seed: i32,
+    pub bookshelves: i32,
+    pub offers: [enchanting::Offer; 3],
+    /// Player experience level and creative flag (set before each click).
+    pub levels: i32,
+    pub creative: bool,
+    /// Levels the player must pay after the last action.
+    pub spent_levels: i32,
+    /// Experience points released by the grindstone.
+    pub xp_reward: i32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -203,6 +238,7 @@ pub struct Menu {
     pub cursor: ItemStack,
     top: Vec<ItemStack>,
     pub chest_pos: Option<BlockPos>,
+    pub special: Special,
     drag: Option<Drag>,
     /// Stacks thrown out of the window (click outside, drop key); the
     /// connection turns them into item entities after each click.
@@ -218,6 +254,7 @@ impl Menu {
             cursor: ItemStack::EMPTY,
             top: Vec::new(),
             chest_pos: None,
+            special: Special::default(),
             drag: None,
             dropped: Vec::new(),
         }
@@ -227,7 +264,8 @@ impl Menu {
         match self.kind {
             Kind::Player | Kind::Crafting => inventory::SLOT_COUNT,
             Kind::Chest => CHEST_SIZE + 36,
-            Kind::Furnace(_) => 3 + 36,
+            Kind::Furnace(_) | Kind::Anvil | Kind::Grindstone => 3 + 36,
+            Kind::Enchanting => 2 + 36,
         }
     }
 
@@ -244,10 +282,15 @@ impl Menu {
                 27..=53 => Loc::Inv(slot - 27 + 9),
                 _ => Loc::Inv(slot - 54 + 36),
             },
-            Kind::Furnace(_) => match slot {
+            Kind::Furnace(_) | Kind::Anvil | Kind::Grindstone => match slot {
                 0..=2 => Loc::Top(slot),
                 3..=29 => Loc::Inv(slot - 3 + 9),
                 _ => Loc::Inv(slot - 30 + 36),
+            },
+            Kind::Enchanting => match slot {
+                0..=1 => Loc::Top(slot),
+                2..=28 => Loc::Inv(slot - 2 + 9),
+                _ => Loc::Inv(slot - 29 + 36),
             },
         }
     }
@@ -274,7 +317,10 @@ impl Menu {
     fn is_output(&self, loc: Loc) -> bool {
         matches!(
             (self.kind, loc),
-            (Kind::Player, Loc::Inv(0)) | (Kind::Crafting, Loc::Top(0)) | (Kind::Furnace(_), Loc::Top(2))
+            (Kind::Player, Loc::Inv(0))
+                | (Kind::Crafting, Loc::Top(0))
+                | (Kind::Furnace(_), Loc::Top(2))
+                | (Kind::Anvil | Kind::Grindstone, Loc::Top(2))
         )
     }
 
@@ -288,11 +334,17 @@ impl Menu {
         if let (Kind::Player, Loc::Inv(index @ 5..=8)) = (self.kind, loc) {
             return armor_slot(stack.item_id) == Some((index - 5) as u8);
         }
+        if let (Kind::Enchanting, Loc::Top(1)) = (self.kind, loc) {
+            return stack.item_id == enchant::ITEM_LAPIS;
+        }
+        if let (Kind::Grindstone, Loc::Top(0 | 1)) = (self.kind, loc) {
+            return anvil::grindable(&stack);
+        }
         true
     }
 
     fn limit(&self, loc: Loc, stack: ItemStack) -> u8 {
-        if let (Kind::Player, Loc::Inv(5..=8)) = (self.kind, loc) {
+        if let (Kind::Player, Loc::Inv(5..=8)) | (Kind::Enchanting, Loc::Top(0)) = (self.kind, loc) {
             1
         } else {
             stack.max()
@@ -303,11 +355,98 @@ impl Menu {
         match self.kind {
             Kind::Player => Some(((1..5).map(Loc::Inv).collect(), 2)),
             Kind::Crafting => Some(((1..10).map(Loc::Top).collect(), 3)),
-            Kind::Chest | Kind::Furnace(_) => None,
+            Kind::Chest | Kind::Furnace(_) | Kind::Enchanting | Kind::Anvil | Kind::Grindstone => None,
         }
     }
 
+    fn output_blocked(&self) -> bool {
+        self.kind == Kind::Anvil
+            && !anvil::may_take(&self.special.anvil, self.special.levels, self.special.creative)
+    }
+
+    /// Recomputes the anvil / grindstone result and the enchanting offers.
+    fn refresh_special(&mut self) {
+        match self.kind {
+            Kind::Anvil => {
+                self.special.anvil =
+                    anvil::compute(&self.top[0], &self.top[1], &self.special.name, self.special.creative);
+                self.top[2] = self.special.anvil.output;
+            }
+            Kind::Grindstone => {
+                self.special.grind = anvil::grind(&self.top[0], &self.top[1]);
+                self.top[2] = self.special.grind.output;
+            }
+            Kind::Enchanting => {
+                self.special.offers =
+                    enchanting::offers(self.special.seed, &self.top[0], self.special.bookshelves);
+            }
+            _ => {}
+        }
+    }
+
+    /// Consumes the anvil / grindstone inputs after the result was taken.
+    fn finish_special(&mut self) {
+        match self.kind {
+            Kind::Anvil => {
+                let result = self.special.anvil;
+                self.top[0] = ItemStack::EMPTY;
+                if result.material_used > 0 && self.top[1].count > result.material_used {
+                    self.top[1].shrink(result.material_used);
+                } else {
+                    self.top[1] = ItemStack::EMPTY;
+                }
+                if !self.special.creative {
+                    self.special.spent_levels += result.cost;
+                }
+            }
+            Kind::Grindstone => {
+                let xp = anvil::grind_xp(self.special.grind.xp_base, &mut rand::thread_rng());
+                self.special.xp_reward += xp;
+                self.top[0] = ItemStack::EMPTY;
+                self.top[1] = ItemStack::EMPTY;
+            }
+            _ => {}
+        }
+    }
+
+    /// Enchanting table button `button` (0-2). Returns whether it was applied.
+    pub fn enchant(&mut self, button: usize) -> bool {
+        if self.kind != Kind::Enchanting || button > 2 {
+            return false;
+        }
+        let offer = self.special.offers[button];
+        let item = self.top[0];
+        if offer.cost <= 0 || item.is_empty() {
+            return false;
+        }
+        let creative = self.special.creative;
+        if !creative {
+            let lapis = self.top[1];
+            if lapis.item_id != enchant::ITEM_LAPIS
+                || usize::from(lapis.count) < button + 1
+                || self.special.levels < offer.cost
+            {
+                return false;
+            }
+        }
+        let Some(result) = enchanting::enchant_item(self.special.seed, button, &item, offer) else {
+            return false;
+        };
+        self.top[0] = result;
+        if !creative {
+            self.top[1].shrink(button as u8 + 1);
+            self.special.spent_levels += button as i32 + 1;
+        }
+        self.special.seed = rand::Rng::r#gen(&mut rand::thread_rng());
+        self.refresh_special();
+        true
+    }
+
     pub fn refresh_output(&mut self, inv: &mut Inventory) {
+        if matches!(self.kind, Kind::Anvil | Kind::Grindstone | Kind::Enchanting) {
+            self.refresh_special();
+            return;
+        }
         let Some((locs, width)) = self.grid() else {
             return;
         };
@@ -322,6 +461,10 @@ impl Menu {
     }
 
     fn consume_grid(&mut self, inv: &mut Inventory) {
+        if matches!(self.kind, Kind::Anvil | Kind::Grindstone) {
+            self.finish_special();
+            return;
+        }
         if let Some((locs, _)) = self.grid() {
             for loc in locs {
                 let mut stack = self.get(inv, loc);
@@ -353,7 +496,7 @@ impl Menu {
                     let room = self.limit(loc, *stack).saturating_sub(current.count);
                     let moved = room.min(stack.count);
                     if moved > 0 {
-                        self.set(inv, loc, ItemStack::new(current.item_id, current.count + moved));
+                        self.set(inv, loc, current.with_count(current.count + moved));
                         stack.shrink(moved);
                     }
                 } else {
@@ -361,7 +504,7 @@ impl Menu {
                         continue;
                     }
                     let moved = self.limit(loc, *stack).min(stack.count);
-                    self.set(inv, loc, ItemStack::new(stack.item_id, moved));
+                    self.set(inv, loc, stack.with_count(moved));
                     stack.shrink(moved);
                 }
             }
@@ -370,7 +513,7 @@ impl Menu {
 
     fn take_output(&mut self, inv: &mut Inventory, loc: Loc) {
         let output = self.get(inv, loc);
-        if output.is_empty() {
+        if output.is_empty() || self.output_blocked() {
             return;
         }
         if self.cursor.is_empty() {
@@ -402,11 +545,11 @@ impl Menu {
             }
             let wanted = if right { 1 } else { cursor.count };
             let amount = wanted.min(self.limit(loc, cursor));
-            self.set(inv, loc, ItemStack::new(cursor.item_id, amount));
+            self.set(inv, loc, cursor.with_count(amount));
             self.cursor.shrink(amount);
         } else if cursor.is_empty() {
             let amount = if right { current.count.div_ceil(2) } else { current.count };
-            self.cursor = ItemStack::new(current.item_id, amount);
+            self.cursor = current.with_count(amount);
             let mut rest = current;
             rest.shrink(amount);
             self.set(inv, loc, rest);
@@ -415,7 +558,7 @@ impl Menu {
             let wanted = if right { 1 } else { cursor.count };
             let amount = wanted.min(room);
             if amount > 0 {
-                self.set(inv, loc, ItemStack::new(current.item_id, current.count + amount));
+                self.set(inv, loc, current.with_count(current.count + amount));
                 self.cursor.shrink(amount);
             }
         } else if self.may_place(loc, cursor) && cursor.count <= self.limit(loc, cursor) {
@@ -440,7 +583,7 @@ impl Menu {
                 if let Some(armor) = armor_slot(stack.item_id) {
                     let target = Loc::Inv(5 + usize::from(armor));
                     if self.get(inv, target).is_empty() {
-                        self.set(inv, target, ItemStack::new(stack.item_id, 1));
+                        self.set(inv, target, stack.with_count(1));
                         stack.shrink(1);
                         self.set(inv, loc, stack);
                         return true;
@@ -452,7 +595,7 @@ impl Menu {
                 if let Some(armor) = armor_slot(stack.item_id) {
                     let target = Loc::Inv(5 + usize::from(armor));
                     if self.get(inv, target).is_empty() {
-                        self.set(inv, target, ItemStack::new(stack.item_id, 1));
+                        self.set(inv, target, stack.with_count(1));
                         stack.shrink(1);
                         self.set(inv, loc, stack);
                         return true;
@@ -466,8 +609,32 @@ impl Menu {
             (Kind::Crafting, _) => (10..37, false),
             (Kind::Chest, 0..=26) => (27..CHEST_SIZE + 36, true),
             (Kind::Chest, _) => (0..CHEST_SIZE, false),
-            (Kind::Furnace(_), 2) => (3..3 + 36, true),
-            (Kind::Furnace(_), 0 | 1) => (3..3 + 36, false),
+            (Kind::Furnace(_) | Kind::Anvil | Kind::Grindstone, 2) => (3..3 + 36, true),
+            (Kind::Furnace(_) | Kind::Anvil | Kind::Grindstone, 0 | 1) => (3..3 + 36, false),
+            (Kind::Enchanting, 0 | 1) => (2..2 + 36, false),
+            (Kind::Enchanting, _) => {
+                if stack.item_id == enchant::ITEM_LAPIS {
+                    (1..2, false)
+                } else if self.top[0].is_empty() {
+                    self.set(inv, Loc::Top(0), stack.with_count(1));
+                    stack.shrink(1);
+                    self.set(inv, loc, stack);
+                    return true;
+                } else if slot < 29 {
+                    (29..38, false)
+                } else {
+                    (2..29, false)
+                }
+            }
+            (Kind::Anvil | Kind::Grindstone, _) => {
+                if self.top[0].is_empty() || self.top[1].is_empty() {
+                    (0..2, false)
+                } else if slot < 30 {
+                    (30..39, false)
+                } else {
+                    (3..30, false)
+                }
+            }
             (Kind::Furnace(kind), _) => {
                 if furnace::is_smeltable(kind, stack.item_id) {
                     (0..1, false)
@@ -481,6 +648,9 @@ impl Menu {
             }
         };
         if self.is_output(loc) && !matches!(self.kind, Kind::Furnace(_)) {
+            if self.output_blocked() {
+                return false;
+            }
             let saved_top = self.top.clone();
             let saved_inv = inv.clone();
             self.move_to(inv, &mut stack, range, reverse);
@@ -513,7 +683,7 @@ impl Menu {
         let a = self.get(inv, loc);
         let b = self.get(inv, hot);
         if self.is_output(loc) {
-            if b.is_empty() && !a.is_empty() {
+            if b.is_empty() && !a.is_empty() && !self.output_blocked() {
                 self.set(inv, hot, a);
                 if matches!(self.kind, Kind::Furnace(_)) {
                     self.set(inv, loc, ItemStack::EMPTY);
@@ -529,7 +699,7 @@ impl Menu {
         if a.is_empty() {
             if self.may_place(loc, b) {
                 let amount = b.count.min(self.limit(loc, b));
-                self.set(inv, loc, ItemStack::new(b.item_id, amount));
+                self.set(inv, loc, b.with_count(amount));
                 let mut rest = b;
                 rest.shrink(amount);
                 self.set(inv, hot, rest);
@@ -625,12 +795,12 @@ impl Menu {
             if put == 0 {
                 continue;
             }
-            self.set(inv, loc, ItemStack::new(cursor.item_id, current.count + put));
+            self.set(inv, loc, cursor.with_count(current.count + put));
             if drag.kind != 2 {
                 remaining -= put;
             }
         }
-        self.cursor = ItemStack::new(cursor.item_id, remaining);
+        self.cursor = cursor.with_count(remaining);
     }
 
     fn double_click(&mut self, inv: &mut Inventory) {
@@ -679,7 +849,7 @@ impl Menu {
                 if outside {
                     if !self.cursor.is_empty() {
                         let amount = if button == 0 { self.cursor.count } else { 1 };
-                        self.dropped.push(ItemStack::new(self.cursor.item_id, amount));
+                        self.dropped.push(self.cursor.with_count(amount));
                         self.cursor.shrink(amount);
                     }
                 } else if let Some(loc) = valid_slot {
@@ -717,7 +887,7 @@ impl Menu {
                     if let Some(loc) = valid_slot {
                         let stack = self.get(inv, loc);
                         if !stack.is_empty() {
-                            self.cursor = ItemStack::new(stack.item_id, stack.max());
+                            self.cursor = stack.with_count(stack.max());
                         }
                     }
                 }
@@ -728,7 +898,12 @@ impl Menu {
                     return false;
                 }
                 if let Some(loc) = valid_slot {
-                    if self.cursor.is_empty() {
+                    if self.cursor.is_empty()
+                        && matches!(self.kind, Kind::Anvil | Kind::Grindstone)
+                        && self.is_output(loc)
+                    {
+                        // the result cannot be thrown out of the slot
+                    } else if self.cursor.is_empty() {
                         if self.is_output(loc) && !matches!(self.kind, Kind::Furnace(_)) {
                             self.consume_grid(inv);
                             self.refresh_output(inv);
@@ -736,7 +911,7 @@ impl Menu {
                             let mut stack = self.get(inv, loc);
                             if !stack.is_empty() {
                                 let amount = if button == 0 { 1 } else { stack.count };
-                                self.dropped.push(ItemStack::new(stack.item_id, amount));
+                                self.dropped.push(stack.with_count(amount));
                             }
                             stack.shrink(if button == 0 { 1 } else { stack.count });
                             self.set(inv, loc, stack);
@@ -789,6 +964,10 @@ pub struct Session {
     earned_xp: i32,
     next_window_id: i32,
     player_state_id: i32,
+    /// Enchantment seed of the player (changes after each enchanting).
+    enchant_seed: i32,
+    /// Last window properties sent for the enchanting table / anvil.
+    special_sent: Option<Vec<i16>>,
 }
 
 fn claim_matches(claim: Option<&HashedStack>, server: ItemStack) -> bool {
@@ -799,8 +978,7 @@ fn claim_matches(claim: Option<&HashedStack>, server: ItemStack) -> bool {
             !server.is_empty()
                 && claim.item_id == server.item_id as i32
                 && claim.count == i32::from(server.count)
-                && claim.components == 0
-                && claim.removed_components == 0
+                && ((claim.components == 0 && claim.removed_components == 0) || !server.meta.is_default())
         }
     }
 }
@@ -816,6 +994,8 @@ impl Session {
             earned_xp: 0,
             next_window_id: 1,
             player_state_id: 0,
+            enchant_seed: rand::Rng::r#gen(&mut rand::thread_rng()),
+            special_sent: None,
         }
     }
 
@@ -899,6 +1079,8 @@ impl Session {
                 .click(inv, creative, click.slot, click.button, click.mode)
         };
         self.earned_xp = self.earned_xp.saturating_add(furnace_xp);
+        let grind_xp = std::mem::take(&mut self.menu.special.xp_reward);
+        self.earned_xp = self.earned_xp.saturating_add(grind_xp);
         self.save_chest();
         let mut outcome = ClickOutcome::default();
         if !valid {
@@ -939,15 +1121,13 @@ impl Session {
     }
 
     fn is_output_slot(&self, slot: usize) -> bool {
-        slot == 0 && matches!(self.menu.kind, Kind::Player | Kind::Crafting)
+        (slot == 0 && matches!(self.menu.kind, Kind::Player | Kind::Crafting))
+            || (slot == 2 && matches!(self.menu.kind, Kind::Anvil | Kind::Grindstone))
     }
 
-    pub fn content(&self, inv: &Inventory) -> Vec<(u32, u8)> {
+    pub fn content(&self, inv: &Inventory) -> Vec<play_slot::SlotData> {
         (0..self.menu.len())
-            .map(|slot| {
-                let stack = self.menu.slot(inv, slot);
-                (stack.item_id, stack.count)
-            })
+            .map(|slot| enchant::to_slot(&self.menu.slot(inv, slot)))
             .collect()
     }
 
@@ -955,11 +1135,23 @@ impl Session {
     /// the inventory (what does not fit is deleted).
     pub fn close(&mut self, inv: &mut Inventory) {
         self.save_chest();
+        let mut dropped = std::mem::take(&mut self.menu.dropped);
         if self.menu.kind == Kind::Crafting {
             for slot in 1..10 {
                 let stack = std::mem::take(&mut self.menu.top[slot]);
                 if !stack.is_empty() {
                     inv.insert(stack);
+                }
+            }
+        }
+        if matches!(self.menu.kind, Kind::Enchanting | Kind::Anvil | Kind::Grindstone) {
+            for slot in 0..2 {
+                let stack = std::mem::take(&mut self.menu.top[slot]);
+                if !stack.is_empty() {
+                    let (rest, _) = inv.insert(stack);
+                    if !rest.is_empty() {
+                        dropped.push(rest);
+                    }
                 }
             }
         }
@@ -969,6 +1161,8 @@ impl Session {
             inv.insert(cursor);
         }
         self.menu = Menu::player(self.player_state_id);
+        self.menu.dropped = dropped;
+        self.special_sent = None;
     }
 
     fn open(&mut self, inv: &mut Inventory, kind: Kind, chest_pos: Option<BlockPos>) {
@@ -988,19 +1182,25 @@ impl Session {
             Kind::Chest => self.sync_chest_from_store(),
             Kind::Crafting => self.menu.top = vec![ItemStack::EMPTY; 10],
             Kind::Furnace(_) => self.sync_chest_from_store(),
+            Kind::Enchanting => {
+                self.menu.top = vec![ItemStack::EMPTY; 2];
+                self.menu.special.seed = self.enchant_seed;
+            }
+            Kind::Anvil | Kind::Grindstone => self.menu.top = vec![ItemStack::EMPTY; 3],
             Kind::Player => {}
         }
+        self.special_sent = None;
     }
 
     // -- packet glue ---------------------------------------------------------
 
     async fn send_content(&mut self, transport: &mut ServerTransport, inv: &Inventory) -> Result<(), ConnectionError> {
         let state_id = self.bump_state();
-        let cursor = (self.menu.cursor.item_id, self.menu.cursor.count);
+        let cursor = enchant::to_slot(&self.menu.cursor);
         transport
             .write_frame(
                 play::SERVER_SET_CONTAINER_CONTENT_ID,
-                &play::encode_container_content(self.menu.window_id, state_id, &self.content(inv), cursor),
+                &play_slot::encode_container_content_data(self.menu.window_id, state_id, &self.content(inv), &cursor),
             )
             .await?;
         Ok(())
@@ -1014,7 +1214,10 @@ impl Session {
     ) -> Result<(), ConnectionError> {
         let click = ContainerClick::decode(payload)?;
         let creative = player.game_mode == 1;
+        self.menu.special.levels = player.xp_level;
+        self.menu.special.creative = creative;
         let outcome = self.apply_click(&mut player.inventory, creative, &click);
+        self.pay_levels(transport, player).await?;
         if outcome.resync {
             self.send_content(transport, &player.inventory).await?;
             self.note_furnace_slots();
@@ -1022,20 +1225,124 @@ impl Session {
         }
         self.note_furnace_slots();
         for slot in outcome.slot_updates {
-            let state_id = self.bump_state();
-            let stack = self.menu.slot(&player.inventory, slot);
+            self.send_slot(transport, &player.inventory, slot).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_slot(
+        &mut self,
+        transport: &mut ServerTransport,
+        inv: &Inventory,
+        slot: usize,
+    ) -> Result<(), ConnectionError> {
+        let state_id = self.bump_state();
+        let stack = enchant::to_slot(&self.menu.slot(inv, slot));
+        transport
+            .write_frame(
+                play::SERVER_SET_CONTAINER_SLOT_ID,
+                &play_slot::encode_container_slot_data(self.menu.window_id, state_id, slot as i16, &stack),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Takes experience levels spent by the last action (enchanting, anvil).
+    async fn pay_levels(
+        &mut self,
+        transport: &mut ServerTransport,
+        player: &mut PlayerState,
+    ) -> Result<(), ConnectionError> {
+        let paid = std::mem::take(&mut self.menu.special.spent_levels);
+        if paid > 0 {
+            crate::experience::add_levels(player, -paid);
             transport
                 .write_frame(
-                    play::SERVER_SET_CONTAINER_SLOT_ID,
-                    &play::encode_container_slot(
-                        self.menu.window_id,
-                        state_id,
-                        slot as i16,
-                        (stack.item_id, stack.count),
-                    ),
+                    play::SERVER_SET_EXPERIENCE_ID,
+                    &play::encode_set_experience(player.xp_progress, player.xp_level, player.xp_total),
                 )
                 .await?;
+            self.menu.special.levels = player.xp_level;
+            let mut inv = std::mem::take(&mut player.inventory);
+            self.menu.refresh_output(&mut inv);
+            player.inventory = inv;
         }
+        Ok(())
+    }
+
+    /// Container Button Click: an enchanting table option.
+    pub async fn handle_enchant_button(
+        &mut self,
+        transport: &mut ServerTransport,
+        player: &mut PlayerState,
+        payload: &[u8],
+    ) -> Result<(), ConnectionError> {
+        let mut reader = PacketReader::new(payload);
+        let window_id = reader.read_varint()?;
+        let button = reader.read_varint()?;
+        if window_id != self.menu.window_id || self.menu.kind != Kind::Enchanting {
+            return Ok(());
+        }
+        self.menu.special.levels = player.xp_level;
+        self.menu.special.creative = player.game_mode == 1;
+        if (0..3).contains(&button) && self.menu.enchant(button as usize) {
+            self.enchant_seed = self.menu.special.seed;
+            self.pay_levels(transport, player).await?;
+            self.send_content(transport, &player.inventory).await?;
+        }
+        Ok(())
+    }
+
+    /// Rename Item: the anvil text field changed.
+    pub async fn handle_name_item(
+        &mut self,
+        transport: &mut ServerTransport,
+        player: &mut PlayerState,
+        payload: &[u8],
+    ) -> Result<(), ConnectionError> {
+        let mut reader = PacketReader::new(payload);
+        let name = reader.read_string(64)?;
+        if self.menu.kind != Kind::Anvil {
+            return Ok(());
+        }
+        self.menu.special.name = name.chars().take(50).collect();
+        self.menu.special.levels = player.xp_level;
+        self.menu.special.creative = player.game_mode == 1;
+        self.menu.refresh_output(&mut player.inventory);
+        self.send_slot(transport, &player.inventory, 2).await?;
+        self.furnace_sync(transport).await
+    }
+
+    /// Window properties of the enchanting table (costs, seed, clues) and the
+    /// anvil (level cost); only changed values are sent.
+    async fn special_sync(&mut self, transport: &mut ServerTransport) -> Result<(), ConnectionError> {
+        let props: Vec<i16> = match self.menu.kind {
+            Kind::Enchanting => {
+                let offers = self.menu.special.offers;
+                let mut props = vec![0_i16; 10];
+                for (i, offer) in offers.iter().enumerate() {
+                    props[i] = offer.cost as i16;
+                    props[4 + i] = offer.clue.map_or(-1, |(id, _)| i16::from(id));
+                    props[7 + i] = offer.clue.map_or(-1, |(_, level)| i16::from(level));
+                }
+                props[3] = (self.menu.special.seed & 0xffff) as i16;
+                props
+            }
+            Kind::Anvil => vec![self.menu.special.anvil.cost as i16],
+            _ => return Ok(()),
+        };
+        let sent = self.special_sent.clone().unwrap_or_default();
+        for (index, &value) in props.iter().enumerate() {
+            if sent.get(index) != Some(&value) {
+                transport
+                    .write_frame(
+                        play::SERVER_SET_CONTAINER_PROPERTY_ID,
+                        &play::encode_container_property(self.menu.window_id, index as i16, value),
+                    )
+                    .await?;
+            }
+        }
+        self.special_sent = Some(props);
         Ok(())
     }
 
@@ -1064,13 +1371,13 @@ impl Session {
             return self.send_content(transport, &player.inventory).await;
         }
         if request.had_components {
-            debug!("creative item components were dropped");
+            debug!("creative item components other than damage/enchantments/name were dropped");
         }
         if request.slot == -1 {
             if let Some((item_id, count)) = request.item {
                 if item_id > 0 && item_id as u32 <= inventory::MAX_ITEM_ID && count > 0 {
-                    let stack = ItemStack::new(item_id as u32, count.min(64) as u8);
-                    self.menu.dropped.push(ItemStack::new(stack.item_id, stack.count.min(stack.max())));
+                    let stack = enchant::from_slot(item_id as u32, count.min(64) as u8, &request.meta);
+                    self.menu.dropped.push(stack.with_count(stack.count.min(stack.max())));
                 }
             }
             return Ok(());
@@ -1084,8 +1391,8 @@ impl Session {
                 if item_id <= 0 || item_id as u32 > inventory::MAX_ITEM_ID || count <= 0 {
                     return self.send_content(transport, &player.inventory).await;
                 }
-                let stack = ItemStack::new(item_id as u32, count.min(64) as u8);
-                ItemStack::new(stack.item_id, stack.count.min(stack.max()))
+                let stack = enchant::from_slot(item_id as u32, count.min(64) as u8, &request.meta);
+                stack.with_count(stack.count.min(stack.max()))
             }
         };
         let slot = request.slot as usize;
@@ -1101,6 +1408,9 @@ impl Session {
     /// fuel, progress bars) to the client. Called every 50 ms by the
     /// connection; sends nothing when nothing changed.
     pub async fn furnace_sync(&mut self, transport: &mut ServerTransport) -> Result<(), ConnectionError> {
+        if matches!(self.menu.kind, Kind::Enchanting | Kind::Anvil) {
+            return self.special_sync(transport).await;
+        }
         let (Kind::Furnace(kind), Some(pos)) = (self.menu.kind, self.menu.chest_pos) else {
             return Ok(());
         };
@@ -1117,11 +1427,11 @@ impl Session {
                 transport
                     .write_frame(
                         play::SERVER_SET_CONTAINER_SLOT_ID,
-                        &play::encode_container_slot(
+                        &play_slot::encode_container_slot_data(
                             self.menu.window_id,
                             state_id,
                             index as i16,
-                            (slots[index].item_id, slots[index].count),
+                            &enchant::to_slot(&slots[index]),
                         ),
                     )
                     .await?;
@@ -1182,15 +1492,30 @@ impl Session {
             (Kind::Crafting, play::MENU_CRAFTING, "Crafting")
         } else if is_chest(state) {
             (Kind::Chest, play::MENU_GENERIC_9X3, "Chest")
+        } else if let Some(special) = crate::blocks::by_state(state).map(|block| block.name).and_then(|name| match name {
+            "enchanting_table" => Some((Kind::Enchanting, play::MENU_ENCHANTMENT, "Enchant")),
+            "grindstone" => Some((Kind::Grindstone, play::MENU_GRINDSTONE, "Repair & Disenchant")),
+            "anvil" | "chipped_anvil" | "damaged_anvil" => Some((Kind::Anvil, play::MENU_ANVIL, "Repair & Name")),
+            _ => None,
+        }) {
+            special
         } else {
             return Ok(false);
         };
         let pos = (place.x, place.y, place.z);
+        let bookshelves = if kind == Kind::Enchanting {
+            bookshelves_around(world, player.dimension, pos).await?
+        } else {
+            0
+        };
         self.open(
             &mut player.inventory,
             kind,
             (kind == Kind::Chest || furnace_kind.is_some()).then_some(pos),
         );
+        self.menu.special.bookshelves = bookshelves;
+        self.menu.special.levels = player.xp_level;
+        self.menu.special.creative = player.game_mode == 1;
         transport
             .write_frame(
                 play::SERVER_ACKNOWLEDGE_DIGGING_ID,
@@ -1207,6 +1532,31 @@ impl Session {
         self.furnace_sync(transport).await?;
         Ok(true)
     }
+}
+
+/// Number of bookshelves that power the enchanting table at `pos`.
+async fn bookshelves_around(
+    world: &Arc<World>,
+    dimension: crate::world::Dimension,
+    pos: BlockPos,
+) -> Result<i32, ConnectionError> {
+    let shelf = crate::blocks::by_name("bookshelf").map(|block| (block.min_state, block.max_state));
+    let mut states: HashMap<[i32; 3], u32> = HashMap::new();
+    for dy in 0..=1 {
+        for dz in -2..=2 {
+            for dx in -2..=2 {
+                let state = world.block_state_in(dimension, pos.0 + dx, pos.1 + dy, pos.2 + dz).await?;
+                states.insert([dx, dy, dz], state);
+            }
+        }
+    }
+    Ok(enchanting::count_bookshelves(
+        |p| states.get(&p) == Some(&0),
+        |p| match (shelf, states.get(&p)) {
+            (Some((low, high)), Some(state)) => (low..=high).contains(state),
+            _ => false,
+        },
+    ))
 }
 
 /// Sends the whole player inventory with Set Player Inventory packets: the 9
@@ -1243,7 +1593,7 @@ pub async fn send_player_slot(
     transport
         .write_frame(
             play::SERVER_SET_PLAYER_INVENTORY_ID,
-            &play::encode_player_inventory_slot(index as i32, stack.item_id, stack.count),
+            &play_slot::encode_player_inventory_slot_data(index as i32, &enchant::to_slot(&stack)),
         )
         .await?;
     Ok(())
@@ -1660,5 +2010,150 @@ mod tests {
         assert_eq!(play::encode_container_property(3, 2, 150), vec![3, 0, 2, 0, 150]);
         assert_eq!(play::encode_container_property(1, 0, -1), vec![1, 0, 0, 0xff, 0xff]);
         assert_eq!(play::SERVER_SET_CONTAINER_PROPERTY_ID, 0x13);
+    }
+}
+
+#[cfg(test)]
+mod special_menu_tests {
+    use super::*;
+    use crate::enchant::{ids, ITEM_ENCHANTED_BOOK};
+
+    fn menu(kind: Kind, top: usize) -> Menu {
+        let mut menu = Menu::player(0);
+        menu.kind = kind;
+        menu.window_id = 1;
+        menu.top = vec![ItemStack::EMPTY; top];
+        menu
+    }
+
+    #[test]
+    fn enchanting_table_spends_lapis_and_levels() {
+        let mut inv = Inventory::default();
+        let mut table = menu(Kind::Enchanting, 2);
+        table.special.seed = 4242;
+        table.special.bookshelves = 15;
+        table.special.levels = 30;
+        table.top[0] = ItemStack::new(931, 1);
+        table.top[1] = ItemStack::new(enchant::ITEM_LAPIS, 5);
+        table.refresh_output(&mut inv);
+        assert_eq!(table.special.offers[2].cost, 30);
+        let clue = table.special.offers[2].clue.expect("clue");
+        assert!(table.enchant(2));
+        assert_eq!(table.top[1].count, 2);
+        assert_eq!(table.special.spent_levels, 3);
+        assert_eq!(table.top[0].enchant_level(clue.0), clue.1);
+        // an enchanted item has no further offers
+        assert_eq!(table.special.offers[0].cost, 0);
+        // not enough levels
+        let mut poor = menu(Kind::Enchanting, 2);
+        poor.special.seed = 4242;
+        poor.special.bookshelves = 15;
+        poor.special.levels = 5;
+        poor.top[0] = ItemStack::new(931, 1);
+        poor.top[1] = ItemStack::new(enchant::ITEM_LAPIS, 5);
+        poor.refresh_output(&mut inv);
+        assert!(!poor.enchant(2));
+        assert_eq!(poor.top[0], ItemStack::new(931, 1));
+        // lapis only in the lapis slot
+        assert!(!poor.may_place(Loc::Top(1), ItemStack::new(28, 1)));
+        assert!(poor.may_place(Loc::Top(1), ItemStack::new(enchant::ITEM_LAPIS, 1)));
+    }
+
+    #[test]
+    fn anvil_takes_levels_and_consumes_inputs() {
+        let mut inv = Inventory::default();
+        let mut anvil = menu(Kind::Anvil, 3);
+        anvil.special.levels = 10;
+        let mut book = ItemStack::new(ITEM_ENCHANTED_BOOK, 1);
+        book.set_enchant(ids::SHARPNESS, 3);
+        anvil.top[0] = ItemStack::new(931, 1);
+        anvil.top[1] = book;
+        anvil.refresh_output(&mut inv);
+        assert_eq!(anvil.top[2].enchant_level(ids::SHARPNESS), 3);
+        assert_eq!(anvil.special.anvil.cost, 3);
+        assert!(anvil.click(&mut inv, false, 2, 0, 0));
+        assert_eq!(anvil.cursor.enchant_level(ids::SHARPNESS), 3);
+        assert_eq!(anvil.special.spent_levels, 3);
+        assert!(anvil.top[0].is_empty() && anvil.top[1].is_empty() && anvil.top[2].is_empty());
+        // too little experience: the result cannot be taken
+        let mut broke = menu(Kind::Anvil, 3);
+        broke.special.levels = 1;
+        broke.top[0] = ItemStack::new(931, 1);
+        broke.top[1] = book;
+        broke.refresh_output(&mut inv);
+        assert!(broke.click(&mut inv, false, 2, 0, 0));
+        assert!(broke.cursor.is_empty());
+        assert_eq!(broke.special.spent_levels, 0);
+    }
+
+    #[test]
+    fn grindstone_returns_a_plain_item_and_experience() {
+        let mut inv = Inventory::default();
+        let mut stone = menu(Kind::Grindstone, 3);
+        let mut sword = ItemStack::new(931, 1);
+        sword.set_enchant(ids::SHARPNESS, 5);
+        stone.top[0] = sword;
+        stone.refresh_output(&mut inv);
+        assert!(!stone.top[2].is_enchanted());
+        assert!(stone.click(&mut inv, false, 2, 0, 0));
+        assert_eq!(stone.cursor.item_id, 931);
+        assert!(!stone.cursor.is_enchanted());
+        assert!(stone.special.xp_reward > 0);
+        assert!(stone.top[0].is_empty());
+    }
+
+    #[test]
+    fn enchanted_stacks_keep_their_components_when_moved() {
+        let mut inv = Inventory::default();
+        let mut sword = ItemStack::new(931, 1);
+        sword.set_enchant(ids::SHARPNESS, 2);
+        sword.meta.damage = 9;
+        inv.slots[36] = sword;
+        let mut menu = Menu::player(0);
+        assert!(menu.click(&mut inv, false, 36, 0, 0)); // pick up
+        assert_eq!(menu.cursor, sword);
+        assert!(menu.click(&mut inv, false, 20, 0, 0)); // put down elsewhere
+        assert_eq!(inv.slots[20], sword);
+        assert!(menu.click(&mut inv, false, 20, 0, 1)); // shift-click into the hotbar
+        assert_eq!(inv.slots[36], sword);
+        // a damaged sword does not merge with a fresh one
+        assert!(!ItemStack::new(931, 1).same_item(sword));
+    }
+
+    #[test]
+    fn claims_with_components_are_accepted_for_enchanted_stacks() {
+        let mut sword = ItemStack::new(931, 1);
+        sword.set_enchant(ids::SHARPNESS, 2);
+        let claim = HashedStack { item_id: 931, count: 1, components: 1, removed_components: 0 };
+        assert!(claim_matches(Some(&claim), sword));
+        assert!(!claim_matches(Some(&claim), ItemStack::new(931, 1)));
+    }
+
+    #[test]
+    fn chest_files_round_trip_enchanted_items_and_stay_backward_compatible() {
+        let mut items = [ItemStack::EMPTY; CHEST_SIZE];
+        items[0] = ItemStack::new(28, 5);
+        let mut sword = ItemStack::new(931, 1);
+        sword.set_enchant(ids::FORTUNE, 3);
+        sword.meta.damage = 4;
+        sword.set_custom_name(Some("Chest Sword"));
+        items[1] = sword;
+        let mut chests = HashMap::new();
+        chests.insert((1, 2, 3), items);
+        let decoded = decode_chests(&encode_chests(&chests)).unwrap();
+        assert_eq!(decoded[&(1, 2, 3)], items);
+        // old format (plain id/count pairs) still loads
+        let mut writer = PacketWriter::new();
+        writer.put_u8(CHEST_FILE_VERSION);
+        writer.put_varint(1);
+        writer.put_i32(0);
+        writer.put_i32(0);
+        writer.put_i32(0);
+        for index in 0..CHEST_SIZE {
+            writer.put_varint(if index == 0 { 35 } else { 0 });
+            writer.put_varint(if index == 0 { 64 } else { 0 });
+        }
+        let old = decode_chests(&writer.into_inner()).unwrap();
+        assert_eq!(old[&(0, 0, 0)][0], ItemStack::new(35, 64));
     }
 }

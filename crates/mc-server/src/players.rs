@@ -57,6 +57,11 @@ pub enum PlayerCommand {
         count: u32,
     },
     ClearInventory,
+    /// `/enchant`: add an enchantment to the held item.
+    Enchant {
+        id: u8,
+        level: u8,
+    },
     Kill,
     Kick(Text),
     UpdatePermissionLevel(u8),

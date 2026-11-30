@@ -675,6 +675,24 @@ async fn handle_play(
                                 sync_inventory_slot(transport, &state, slot).await?;
                             }
                         }
+                        PlayerCommand::Enchant { id, level } => {
+                            let index = state.inventory.selected_index();
+                            let message = match crate::enchant::apply_command(&mut state.inventory.slots[index], id, level) {
+                                Ok(()) => {
+                                    sync_inventory_slot(transport, &state, index).await?;
+                                    None
+                                }
+                                Err(message) => Some(message),
+                            };
+                            if let Some(message) = message {
+                                transport
+                                    .write_frame(
+                                        play::SERVER_SYSTEM_CHAT_ID,
+                                        &play::encode_system_chat(message, false),
+                                    )
+                                    .await?;
+                            }
+                        }
                         PlayerCommand::ClearInventory => {
                             let mut cleared = Vec::new();
                             for (slot, stack) in state.inventory.slots.iter_mut().enumerate() {
@@ -754,7 +772,45 @@ async fn handle_play(
                                     } else {
                                         crate::combat::reduce_damage(extra, armor, toughness)
                                     };
+                                    let class = match source {
+                                        crate::combat::DamageSource::Explosion => crate::enchant::DamageClass::Explosion,
+                                        crate::combat::DamageSource::Arrow | crate::combat::DamageSource::Thrown => {
+                                            crate::enchant::DamageClass::Projectile
+                                        }
+                                        crate::combat::DamageSource::EnderPearl => crate::enchant::DamageClass::Fall,
+                                        _ => crate::enchant::DamageClass::Generic,
+                                    };
+                                    let dealt = crate::enchant::protect(dealt, &state.inventory, class);
                                     let dealt = active_effects.reduce_damage(dealt);
+                                    if matches!(
+                                        source,
+                                        crate::combat::DamageSource::PlayerAttack
+                                            | crate::combat::DamageSource::MobAttack
+                                            | crate::combat::DamageSource::Arrow
+                                            | crate::combat::DamageSource::Thrown
+                                            | crate::combat::DamageSource::Explosion
+                                    ) {
+                                        let (worn, broke) = crate::enchant::wear_armor(
+                                            &mut state.inventory,
+                                            extra,
+                                            &mut rand::thread_rng(),
+                                        );
+                                        for slot in worn {
+                                            sync_inventory_slot(transport, &state, slot).await?;
+                                        }
+                                        if broke {
+                                            crate::sounds::play_at_in(
+                                                &players,
+                                                state.dimension,
+                                                "minecraft:entity.item.break",
+                                                crate::sounds::SoundCategory::Players,
+                                                [state.x, state.y + 1.0, state.z],
+                                                0.8,
+                                                0.8 + rand::random::<f32>() * 0.4,
+                                                None,
+                                            );
+                                        }
+                                    }
                                     state.health = (state.health - dealt).max(0.0);
                                     survival::add_exhaustion(&mut state, crate::combat::HURT_EXHAUSTION);
                                     players.broadcast_near(
@@ -1098,6 +1154,19 @@ async fn handle_play(
                             sync_inventory_slot(transport, &state, slot).await?;
                         }
                         let gained_xp = entities.pickup_xp_in(state.dimension, entity_id, position);
+                        let gained_xp = if gained_xp > 0 {
+                            let (left, repaired) = crate::enchant::mending_repair(
+                                &mut state.inventory,
+                                gained_xp,
+                                &mut rand::thread_rng(),
+                            );
+                            for slot in repaired {
+                                sync_inventory_slot(transport, &state, slot).await?;
+                            }
+                            left
+                        } else {
+                            0
+                        };
                         if gained_xp > 0 {
                             let leveled = crate::experience::add_points(&mut state, gained_xp);
                             transport
@@ -1480,22 +1549,42 @@ async fn handle_play(
                         }
                         let dig = play::BlockDig::decode(&frame.payload)?;
                         if dig.status == crate::interact::DIG_STATUS_RELEASE_USE_ITEM {
+                            let bow_before = state.inventory.selected_slot();
                             if let Some(release) = interaction.release_use(&mut state) {
+                                let infinity = crate::enchant::has_infinity(&bow_before);
                                 let origin = crate::projectiles::player_launch_origin(state.x, state.y, state.z);
                                 let vel = crate::projectiles::bow_launch_velocity(state.yaw, state.pitch, release.power);
-                                entities.spawn_projectile_in(
-                                    state.dimension,
-                                    crate::projectiles::ProjectileState::arrow(
-                                        entity_id,
-                                        profile.username.clone(),
-                                        true,
-                                        release.critical,
-                                        state.game_mode != 1,
-                                        crate::projectiles::ARROW_BASE_DAMAGE,
-                                    ),
-                                    origin,
-                                    vel,
+                                let mut arrow = crate::projectiles::ProjectileState::arrow(
+                                    entity_id,
+                                    profile.username.clone(),
+                                    true,
+                                    release.critical,
+                                    state.game_mode != 1 && !infinity,
+                                    crate::projectiles::ARROW_BASE_DAMAGE + crate::enchant::power_bonus(&bow_before),
                                 );
+                                arrow.punch = bow_before.enchant_level(crate::enchant::ids::PUNCH);
+                                entities.spawn_projectile_in(state.dimension, arrow, origin, vel);
+                                if state.game_mode != 1 {
+                                    let index = state.inventory.selected_index();
+                                    let broke = crate::enchant::damage_item(
+                                        &mut state.inventory.slots[index],
+                                        1,
+                                        &mut rand::thread_rng(),
+                                    );
+                                    sync_inventory_slot(transport, &state, index).await?;
+                                    if broke {
+                                        crate::sounds::play_at_in(
+                                            &players,
+                                            state.dimension,
+                                            "minecraft:entity.item.break",
+                                            crate::sounds::SoundCategory::Players,
+                                            origin,
+                                            0.8,
+                                            0.8 + rand::random::<f32>() * 0.4,
+                                            None,
+                                        );
+                                    }
+                                }
                                 let r: f32 = rand::Rng::gen_range(&mut rand::thread_rng(), 0.0..1.0);
                                 let pitch = 1.0 / (r * 0.4 + 1.2) + release.power * 0.5;
                                 crate::sounds::play_at_in(
@@ -1522,6 +1611,7 @@ async fn handle_play(
                             } else {
                                 0
                             };
+                            let held_before = state.inventory.selected_slot();
                             handle_block_dig(
                                 transport,
                                 &world,
@@ -1532,6 +1622,18 @@ async fn handle_play(
                                 active_effects.dig_speed_multiplier(),
                             )
                             .await?;
+                            if held_before.is_damageable() && state.inventory.selected_slot().is_empty() {
+                                crate::sounds::play_at_in(
+                                    &players,
+                                    state.dimension,
+                                    "minecraft:entity.item.break",
+                                    crate::sounds::SoundCategory::Players,
+                                    [state.x, state.y + 1.0, state.z],
+                                    0.8,
+                                    0.8 + rand::random::<f32>() * 0.4,
+                                    None,
+                                );
+                            }
                             let broke_block = removed_state != terrain::AIR
                                 && world
                                     .block_state_in(state.dimension, dig.x, dig.y, dig.z)
@@ -1562,9 +1664,11 @@ async fn handle_play(
                                     players.broadcast_block_changes_in(state.dimension, &broken_portals, None);
                                 }
                                 if dig.status == 2 && state.game_mode != 1 {
-                                    let held = state.inventory.selected_slot().item_id;
+                                    let held = held_before.item_id;
                                     if let Some(block) = crate::blocks::by_state(removed_state) {
-                                        if crate::blocks::can_harvest(block, held) {
+                                        if crate::blocks::can_harvest(block, held)
+                                            && !crate::enchant::silk_touch(&held_before)
+                                        {
                                             let xp = crate::experience::roll_ore_xp(
                                                 block.name,
                                                 &mut rand::thread_rng(),
@@ -1738,6 +1842,15 @@ async fn handle_play(
                                 + (f64::from(place.y) + 0.5 - state.y).powi(2)
                                 + (f64::from(place.z) + 0.5 - state.z).powi(2);
                             if reach <= 36.0 {
+                                if crate::redstone::ignite_tnt(&world, state.dimension, (place.x, place.y, place.z)) {
+                                    transport
+                                        .write_frame(
+                                            play::SERVER_ACKNOWLEDGE_DIGGING_ID,
+                                            &play::encode_sequence(place.sequence),
+                                        )
+                                        .await?;
+                                    continue;
+                                }
                                 let clicked = world
                                     .block_state_in(state.dimension, place.x, place.y, place.z)
                                     .await?;
@@ -1863,6 +1976,10 @@ async fn handle_play(
                         }
                     } else if frame.id == play::CLIENT_CONTAINER_CLOSE_ID {
                         containers.handle_close(transport, &mut state, &frame.payload).await?;
+                    } else if frame.id == play::CLIENT_ENCHANT_ITEM_ID {
+                        containers.handle_enchant_button(transport, &mut state, &frame.payload).await?;
+                    } else if frame.id == play::CLIENT_NAME_ITEM_ID {
+                        containers.handle_name_item(transport, &mut state, &frame.payload).await?;
                     } else if frame.id == play::CLIENT_SET_CREATIVE_SLOT_ID {
                         containers.handle_creative(transport, &mut state, &frame.payload).await?;
                         throw_container_drops(&entities, &state, &mut containers);
@@ -2056,6 +2173,7 @@ async fn handle_play(
                     } else if frame.id == crate::combat::CLIENT_USE_ENTITY_ID {
                         let use_entity = crate::combat::UseEntity::decode(&frame.payload)?;
                         if matches!(use_entity.kind, crate::combat::InteractKind::Attack) {
+                            let weapon_before = state.inventory.selected_slot();
                             crate::combat::handle_attack(
                                 &players,
                                 &entities,
@@ -2072,6 +2190,10 @@ async fn handle_play(
                                 use_entity.target,
                                 crate::combat::now_tick(),
                             );
+                            if state.inventory.selected_slot() != weapon_before {
+                                let index = state.inventory.selected_index();
+                                sync_inventory_slot(transport, &state, index).await?;
+                            }
                         }
                     } else if frame.id == play::CLIENT_ARM_ANIMATION_ID {
                         let hand = play::decode_arm_animation(&frame.payload)?;
@@ -2416,7 +2538,7 @@ fn drop_held_item(entities: &crate::entities::EntityManager, player: &mut Player
         return;
     }
     let amount = if all { slot.count } else { 1 };
-    let thrown = ItemStack::new(slot.item_id, amount);
+    let thrown = slot.with_count(amount);
     slot.shrink(amount);
     entities.throw_item_in(
         player.dimension,
@@ -2464,7 +2586,7 @@ async fn handle_block_dig(
         return Err(CodecError::InvalidValue("block is outside interaction range").into());
     }
     let mut state = world.block_state_in(dim, dig.x, dig.y, dig.z).await?;
-    let changed_slots: Vec<usize> = Vec::new();
+    let mut changed_slots: Vec<usize> = Vec::new();
     match dig.status {
         0 => {
             // Registered blocks use the vanilla dig formula for the held item
@@ -2475,7 +2597,9 @@ async fn handle_block_dig(
                 .map_or(Some(std::time::Duration::ZERO), |block| {
                     crate::blocks::dig_duration(block, held)
                 });
-            let speed_scale = dig_speed_multiplier.max(1.0);
+            let efficiency = crate::blocks::by_state(state)
+                .map_or(1.0, |block| crate::enchant::efficiency_factor(block, &player.inventory.selected_slot()));
+            let speed_scale = dig_speed_multiplier.max(1.0) * efficiency;
             let minimum_duration = dig_time
                 .map_or(std::time::Duration::MAX, |time| time.mul_f32(0.8 / speed_scale));
             let creative = player.game_mode == 1 && dig_time.is_some();
@@ -2499,12 +2623,21 @@ async fn handle_block_dig(
                         >= active.minimum_duration
             });
             if allowed {
-                let held = player.inventory.selected_slot().item_id;
-                let drop = crate::blocks::by_state(state)
-                    .and_then(|block| crate::blocks::drop_for(block, held));
+                let held_stack = player.inventory.selected_slot();
+                let block_def = crate::blocks::by_state(state);
+                let drop = block_def
+                    .and_then(|block| crate::enchant::block_drop(block, &held_stack, &mut rand::thread_rng()));
                 world.set_block_in(dim, dig.x, dig.y, dig.z, terrain::AIR).await?;
                 survival::add_exhaustion(player, 0.005);
                 state = terrain::AIR;
+                if let Some(block) = block_def.filter(|_| player.game_mode != 1) {
+                    let wear = crate::enchant::mining_wear(block, &held_stack);
+                    if wear > 0 {
+                        let index = player.inventory.selected_index();
+                        crate::enchant::damage_item(&mut player.inventory.slots[index], wear, &mut rand::thread_rng());
+                        changed_slots.push(index);
+                    }
+                }
                 if let Some((item, count)) = drop.filter(|_| player.game_mode != 1) {
                     entities.drop_block_item_in(dim, dig.x, dig.y, dig.z, ItemStack::new(item, count));
                 }
@@ -2767,7 +2900,11 @@ async fn apply_movement(
         let effective_fall = (*fall_distance - effects.fall_distance_reduction()).max(0.0);
         if state.game_mode == 0 && effective_fall > 3.0 && state.health > 0.0 {
             let previous_health = state.health;
-            let raw_damage = fall_damage(effective_fall);
+            let raw_damage = crate::enchant::protect(
+                fall_damage(effective_fall),
+                &state.inventory,
+                crate::enchant::DamageClass::Fall,
+            );
             let reduced = effects.reduce_damage(raw_damage);
             state.health = (state.health - reduced).max(0.0);
             health_changed = state.health != previous_health;

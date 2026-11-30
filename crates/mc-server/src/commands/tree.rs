@@ -217,6 +217,35 @@ pub fn build_command_tree(permission_level: u8) -> Vec<CommandNode> {
             None,
         );
 
+        let enchant = b.literal(root, "enchant", false);
+        let enchant_targets = b.arg(
+            enchant,
+            "targets",
+            ArgumentParser::Entity {
+                single: false,
+                players_only: true,
+            },
+            false,
+            Some(ASK_SERVER),
+        );
+        let enchant_which = b.arg(
+            enchant_targets,
+            "enchantment",
+            ArgumentParser::Resource("minecraft:enchantment"),
+            true,
+            Some(ASK_SERVER),
+        );
+        b.arg(
+            enchant_which,
+            "level",
+            ArgumentParser::Integer {
+                min: Some(0),
+                max: None,
+            },
+            true,
+            None,
+        );
+
         let time = b.literal(root, "time", false);
         let time_set = b.literal(time, "set", false);
         for preset in ["day", "noon", "night", "midnight"] {

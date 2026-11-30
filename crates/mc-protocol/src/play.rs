@@ -1050,6 +1050,13 @@ pub const CLIENT_CONTAINER_CLOSE_ID: i32 = 0x12;
 pub const CLIENT_SET_CREATIVE_SLOT_ID: i32 = 0x37;
 /// Menu type registry ids (vanilla registration order).
 pub const MENU_GENERIC_9X3: i32 = 2;
+pub const MENU_ANVIL: i32 = 8;
+pub const MENU_ENCHANTMENT: i32 = 13;
+pub const MENU_GRINDSTONE: i32 = 15;
+/// Container Button Click (enchanting table option): window id, button id.
+pub const CLIENT_ENCHANT_ITEM_ID: i32 = 0x10;
+/// Rename Item (anvil text field): string.
+pub const CLIENT_NAME_ITEM_ID: i32 = 0x2f;
 pub const MENU_CRAFTING: i32 = 12;
 pub const MENU_BLAST_FURNACE: i32 = 10;
 pub const MENU_FURNACE: i32 = 14;
@@ -1161,14 +1168,16 @@ pub fn decode_container_close(payload: &[u8]) -> Result<i32, CodecError> {
     Ok(window_id)
 }
 
-/// Set Creative Mode Slot. `item` is `None` for an empty slot. Item data
-/// components cannot be skipped without a full component parser, so they are
-/// dropped (`had_components`) and the plain item is used.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Set Creative Mode Slot. `item` is `None` for an empty slot. Components are
+/// length-prefixed ("untrusted"); the ones the server tracks (damage,
+/// enchantments, stored enchantments, repair cost, custom name) are parsed
+/// into `meta`, all others are ignored (`had_components`).
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreativeSlot {
     pub slot: i16,
     pub item: Option<(i32, i32)>,
     pub had_components: bool,
+    pub meta: crate::slot::SlotMeta,
 }
 
 impl CreativeSlot {
@@ -1182,6 +1191,7 @@ impl CreativeSlot {
                 slot,
                 item: None,
                 had_components: false,
+                meta: Default::default(),
             });
         }
         let item_id = reader.read_varint()?;
@@ -1191,17 +1201,28 @@ impl CreativeSlot {
             return Err(CodecError::InvalidValue("invalid component count"));
         }
         let had_components = added > 0 || removed > 0;
+        let mut meta = crate::slot::SlotMeta::default();
         if added == 0 {
             for _ in 0..removed {
                 reader.read_varint()?;
             }
             reader.finish()?;
+        } else if added <= 64 {
+            // Best effort: components are `type, length, data`; stop at the
+            // first thing that does not parse and keep what was understood.
+            for _ in 0..added {
+                let Ok(component) = reader.read_varint() else { break };
+                let Ok(data) = reader.read_byte_array(4096) else { break };
+                if crate::slot::apply_component(&mut meta, component, &data).is_err() {
+                    break;
+                }
+            }
         }
-        // With added components the remaining bytes are ignored.
         Ok(Self {
             slot,
             item: Some((item_id, count)),
             had_components,
+            meta,
         })
     }
 }

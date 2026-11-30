@@ -105,8 +105,9 @@ pub fn encode_entities(entities: &[PersistedEntity]) -> Vec<u8> {
                 pickup_delay,
                 age,
             } => {
-                writer.put_varint(stack.item_id as i32);
+                writer.put_varint(crate::enchant::stored_id(stack));
                 writer.put_u8(stack.count);
+                crate::enchant::write_meta_tail(&mut writer, stack);
                 writer.put_varint(i32::from(*pickup_delay));
                 writer.put_varint(*age as i32);
             }
@@ -194,15 +195,25 @@ pub fn decode_entities(bytes: &[u8]) -> io::Result<Vec<PersistedEntity>> {
 
         let kind = match tag {
             TAG_ITEM => {
-                let item_id = reader.read_varint().map_err(map_err)?;
+                let raw_id = reader.read_varint().map_err(map_err)?;
                 let stack_count = reader.read_u8().map_err(map_err)?;
+                let (item_id, has_meta) = crate::enchant::split_stored_id(raw_id).unwrap_or((0, false));
+                let item_meta = if has_meta {
+                    crate::enchant::read_meta_tail(&mut reader).map_err(map_err)?
+                } else {
+                    Default::default()
+                };
                 let pickup_delay = reader.read_varint().map_err(map_err)?;
                 let age = reader.read_varint().map_err(map_err)?;
-                if item_id <= 0 || stack_count == 0 || stack_count > 64 {
+                if item_id == 0 || stack_count == 0 || stack_count > 64 {
                     continue;
                 }
                 PersistedKind::Item {
-                    stack: ItemStack::new(item_id as u32, stack_count),
+                    stack: {
+                        let mut stack = ItemStack::new(item_id, stack_count);
+                        stack.meta = item_meta;
+                        stack
+                    },
                     pickup_delay: pickup_delay.clamp(0, i32::from(u16::MAX)) as u16,
                     age: age.max(0) as u32,
                 }

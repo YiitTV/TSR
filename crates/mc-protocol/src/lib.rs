@@ -4,6 +4,7 @@ pub mod configuration;
 pub mod handshake;
 pub mod login;
 pub mod registries;
+pub mod slot;
 pub mod play;
 pub mod transport;
 pub mod version;

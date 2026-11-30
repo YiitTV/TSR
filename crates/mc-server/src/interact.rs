@@ -75,6 +75,16 @@ pub struct UsePlan {
 pub fn plan_use(state: u32, at: &dyn Fn(i32) -> u32) -> Option<UsePlan> {
     let block = blocks::by_state(state)?;
     let name = block.name;
+    if name == "repeater" {
+        let delay: u32 = block.prop_value(state, "delay")?.parse().ok()?;
+        let next = (delay % 4 + 1).to_string();
+        return Some(UsePlan { changes: vec![(0, block.with_prop(state, "delay", &next))], release_after_ticks: None });
+    }
+    if name == "comparator" {
+        let subtract = block.prop_value(state, "mode")? == "subtract";
+        let new = block.with_prop(state, "mode", if subtract { "compare" } else { "subtract" });
+        return Some(UsePlan { changes: vec![(0, new)], release_after_ticks: None });
+    }
     if name.starts_with("iron_") {
         return None; // needs redstone
     }
@@ -385,7 +395,7 @@ impl Interaction {
         if power < crate::projectiles::BOW_MIN_POWER {
             return None;
         }
-        let creative = state.game_mode == 1;
+        let creative = state.game_mode == 1 || crate::enchant::has_infinity(&stack);
         let consumed_slot = crate::projectiles::consume_arrow(&mut state.inventory, creative).ok()?;
         Some(BowRelease {
             power,

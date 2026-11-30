@@ -282,14 +282,7 @@ pub fn put_lp_vec3(writer: &mut PacketWriter, v: [f64; 3]) {
 }
 
 fn put_slot(writer: &mut PacketWriter, stack: ItemStack) {
-    if stack.is_empty() {
-        writer.put_varint(0);
-    } else {
-        writer.put_varint(i32::from(stack.count));
-        writer.put_varint(stack.item_id as i32);
-        writer.put_varint(0);
-        writer.put_varint(0);
-    }
+    mc_protocol::slot::put_slot_data(writer, &crate::enchant::to_slot(&stack));
 }
 
 /// Spawn Entity (0x01) with explicit yaw/pitch/head_yaw and `objectData`.
@@ -1178,7 +1171,8 @@ impl EntityManager {
                     let result = if died {
                         entity.dying_ticks = Some(mobs::DEATH_REMOVE_TICKS);
                         let mut rng = rand::thread_rng();
-                        let drops = mobs::roll_loot(mob.kind, &mut rng);
+                        let mut drops = mobs::roll_loot(mob.kind, &mut rng);
+                        crate::enchant::apply_looting(&mut drops, crate::enchant::take_looting(id), &mut rng);
                         let xp = experience::mob_xp(mob.kind, &mut rng);
                         Some((dim, entity.pos, drops, xp))
                     } else {

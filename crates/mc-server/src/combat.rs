@@ -339,6 +339,15 @@ pub fn attack_knockbacks(
     list
 }
 
+/// Adds the knockback enchantment's extra push (0.5 per level, along the
+/// attacker's look direction like the sprint bonus).
+pub fn add_enchant_knockback(list: &mut Vec<Knockback>, yaw: f32, level: f32) {
+    if level > 0.0 {
+        let yaw = f64::from(yaw).to_radians();
+        list.push(Knockback { strength: 0.5 * f64::from(level), dx: yaw.sin(), dz: -yaw.cos() });
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Damage sources, reach, packets
 // ---------------------------------------------------------------------------
@@ -488,8 +497,11 @@ pub fn handle_attack(
     let eye = [state.x, state.y + EYE_HEIGHT, state.z];
     let creative = state.game_mode == 1;
     let origin = [state.x, state.y, state.z];
-    let item_id = state.inventory.selected_slot().item_id;
+    let weapon = state.inventory.selected_slot();
+    let item_id = weapon.item_id;
     let ticks = now.saturating_sub(*last_attack_tick);
+    let cooldown = attack_strength(ticks, attack_stats(item_id).speed);
+    let enchant_knockback = crate::enchant::knockback_bonus(&weapon);
     let outcome = attack_damage_with_bonus(
         item_id,
         damage_bonus,
@@ -510,15 +522,19 @@ pub fn handle_attack(
             players.send_command(
                 target,
                 PlayerCommand::Damage {
-                    amount: outcome.damage,
+                    amount: outcome.damage + crate::enchant::melee_bonus(&weapon, crate::enchant::MobTag::None) * cooldown,
                     source: DamageSource::PlayerAttack,
                     attacker: Some(Attacker { id: entity_id, name: name.to_string(), pos: origin }),
-                    knockback: attack_knockbacks(
-                        origin,
-                        [victim.x, victim.y, victim.z],
-                        state.yaw,
-                        outcome.sprint_knockback,
-                    ),
+                    knockback: {
+                        let mut list = attack_knockbacks(
+                            origin,
+                            [victim.x, victim.y, victim.z],
+                            state.yaw,
+                            outcome.sprint_knockback,
+                        );
+                        add_enchant_knockback(&mut list, state.yaw, enchant_knockback);
+                        list
+                    },
                 },
             );
             if outcome.critical {
@@ -555,7 +571,13 @@ pub fn handle_attack(
             return false;
         }
         let viewers = entities.viewers_of(target);
-        if let Some(hit) = hurt_entity(entities, target, outcome.damage, now) {
+        let tag = match &entity.kind {
+            EntityKind::Mob(mob) => crate::enchant::mob_tag(mob.kind),
+            _ => crate::enchant::MobTag::None,
+        };
+        let damage = outcome.damage + crate::enchant::melee_bonus(&weapon, tag) * cooldown;
+        crate::enchant::note_looting(target, crate::enchant::looting_level(&weapon));
+        if let Some(hit) = hurt_entity(entities, target, damage, now) {
             let damage_event = encode_damage_event(target, DamageSource::PlayerAttack, Some(entity_id));
             let status = play::encode_entity_status(target, ENTITY_STATUS_DEATH);
             let crit = play::encode_entity_animation(target, ANIMATION_CRITICAL_HIT);
@@ -569,7 +591,8 @@ pub fn handle_attack(
                 }
             }
             if !hit.died {
-                let list = attack_knockbacks(origin, entity.pos, state.yaw, outcome.sprint_knockback);
+                let mut list = attack_knockbacks(origin, entity.pos, state.yaw, outcome.sprint_knockback);
+                add_enchant_knockback(&mut list, state.yaw, enchant_knockback);
                 entities.set_velocity(target, apply_knockbacks(entity.vel, &list, entity.on_ground));
             }
         }
@@ -577,6 +600,24 @@ pub fn handle_attack(
         return false;
     }
 
+    if !creative {
+        let wear = crate::enchant::attack_wear(item_id);
+        if wear > 0 && !weapon.is_empty() {
+            let index = state.inventory.selected_index();
+            if crate::enchant::damage_item(&mut state.inventory.slots[index], wear, &mut rand::thread_rng()) {
+                crate::sounds::play_at_in(
+                    players,
+                    state.dimension,
+                    "minecraft:entity.item.break",
+                    crate::sounds::SoundCategory::Players,
+                    origin,
+                    0.8,
+                    0.8 + rand::random::<f32>() * 0.4,
+                    None,
+                );
+            }
+        }
+    }
     *last_attack_tick = now;
     survival::add_exhaustion(state, ATTACK_EXHAUSTION);
     if outcome.sprint_knockback {

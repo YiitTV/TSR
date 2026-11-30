@@ -478,8 +478,9 @@ fn encode(furnaces: &HashMap<BlockPos, Furnace>) -> Vec<u8> {
         writer.put_i32(pos.2);
         writer.put_u8(furnace.kind as u8);
         for stack in furnace.slots {
-            writer.put_varint(stack.item_id as i32);
+            writer.put_varint(crate::enchant::stored_id(&stack));
             writer.put_varint(i32::from(stack.count));
+            crate::enchant::write_meta_tail(&mut writer, &stack);
         }
         writer.put_varint(furnace.burn_left as i32);
         writer.put_varint(furnace.burn_total as i32);
@@ -511,12 +512,18 @@ fn decode(bytes: &[u8]) -> Option<HashMap<BlockPos, Furnace>> {
         };
         let mut furnace = Furnace::new(kind, 0);
         for slot in &mut furnace.slots {
-            let item = reader.read_varint().ok()?;
+            let (item, has_meta) = crate::enchant::split_stored_id(reader.read_varint().ok()?)?;
             let amount = reader.read_varint().ok()?;
-            if item < 0 || !(0..=64).contains(&amount) {
+            if !(0..=64).contains(&amount) {
                 return None;
             }
-            *slot = ItemStack::new(item as u32, amount as u8);
+            *slot = ItemStack::new(item, amount as u8);
+            if has_meta {
+                let meta = crate::enchant::read_meta_tail(&mut reader).ok()?;
+                if !slot.is_empty() {
+                    slot.meta = meta;
+                }
+            }
         }
         let mut number = || reader.read_varint().ok().filter(|v| (0..=1_000_000).contains(v)).map(|v| v as u32);
         furnace.burn_left = number()?;

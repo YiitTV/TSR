@@ -1,4 +1,5 @@
 mod admin;
+mod anvil;
 mod authentication;
 mod beds;
 mod block_ticks;
@@ -9,6 +10,10 @@ mod commands;
 mod config;
 mod container;
 mod effects;
+mod enchant;
+#[rustfmt::skip]
+mod enchant_data;
+mod enchanting;
 mod entities;
 mod entity_store;
 mod experience;
@@ -24,6 +29,7 @@ mod placement;
 mod portals;
 mod projectiles;
 mod recipes;
+mod redstone;
 #[rustfmt::skip]
 mod recipes_data;
 mod players;
