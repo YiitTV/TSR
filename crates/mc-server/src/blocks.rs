@@ -202,6 +202,12 @@ pub fn by_state(state: u32) -> Option<&'static BlockDef> {
     }
 }
 
+/// Block registry (network) id owning a state: the index in the block table.
+pub fn registry_id(state: u32) -> Option<i32> {
+    let def = by_state(state)?;
+    BLOCKS.iter().position(|b| std::ptr::eq(b, def)).map(|i| i as i32)
+}
+
 pub fn by_name(name: &str) -> Option<&'static BlockDef> {
     BLOCKS.iter().find(|block| block.name == name)
 }

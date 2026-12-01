@@ -7,6 +7,7 @@ mod block_ticks;
 mod brewing;
 mod blocks;
 mod chat;
+mod chest_anim;
 mod combat;
 mod commands;
 mod config;

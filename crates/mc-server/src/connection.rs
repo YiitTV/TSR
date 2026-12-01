@@ -1148,6 +1148,7 @@ async fn handle_play(
                     next_keep_alive = next_keep_alive.wrapping_add(1);
                 }
                 _ = survival_timer.tick() => {
+                    flush_chest_events(&mut containers, &players, &world, state.dimension);
                     containers.furnace_sync(transport).await?;
                     if let Some(slot) = interaction.tick(&mut state) {
                         transport
@@ -1241,6 +1242,7 @@ async fn handle_play(
                                 players.set_sleeping(entity_id, None);
                             }
                             containers.close(&mut state.inventory);
+                            flush_chest_events(&mut containers, &players, &world, state.dimension);
                             handle_dimension_transfer(
                                 transport,
                                 &world,
@@ -1280,6 +1282,7 @@ async fn handle_play(
                             players.set_sleeping(entity_id, None);
                         }
                         containers.close(&mut state.inventory);
+                        flush_chest_events(&mut containers, &players, &world, state.dimension);
                         let (dest_dim, dest_pos, created) = if state.dimension == Dimension::End {
                             (Dimension::Overworld, overworld_return_pos(&world, &state), Vec::new())
                         } else {
@@ -2405,6 +2408,7 @@ async fn handle_play(
         chat::broadcast_leave(&players, &profile.username);
     }
     containers.close(&mut state.inventory);
+    flush_chest_events(&mut containers, &players, &world, state.dimension);
     let save_result = world.save_player(profile.uuid, state).await;
     match result {
         Ok(()) => save_result.map_err(ConnectionError::from),
@@ -4721,4 +4725,20 @@ mod tests {
         server.await.unwrap().unwrap();
         std::fs::remove_dir_all(world.root()).unwrap();
     }
+}
+
+/// Broadcasts queued chest lid open/close events as Block Action packets.
+fn flush_chest_events(
+    containers: &mut container::Session,
+    players: &PlayerRegistry,
+    world: &World,
+    dim: Dimension,
+) {
+    let events = containers.take_chest_events();
+    if events.is_empty() {
+        return;
+    }
+    crate::chest_anim::flush(players, dim, events, |(x, y, z)| {
+        world.block_state_sync_in(dim, x, y, z).unwrap_or(0)
+    });
 }

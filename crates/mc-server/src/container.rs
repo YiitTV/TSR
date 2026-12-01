@@ -1011,6 +1011,8 @@ pub struct Session {
     enchant_seed: i32,
     /// Last window properties sent for the enchanting table / anvil.
     special_sent: Option<Vec<i16>>,
+    /// Chest lid events `(pos, opened)` not yet broadcast (see `chest_anim`).
+    pub chest_events: Vec<(BlockPos, bool)>,
 }
 
 fn claim_matches(claim: Option<&HashedStack>, server: ItemStack) -> bool {
@@ -1042,7 +1044,13 @@ impl Session {
             player_state_id: 0,
             enchant_seed: rand::Rng::r#gen(&mut rand::thread_rng()),
             special_sent: None,
+            chest_events: Vec::new(),
         }
+    }
+
+    /// Takes the queued chest lid open/close events.
+    pub fn take_chest_events(&mut self) -> Vec<(BlockPos, bool)> {
+        std::mem::take(&mut self.chest_events)
     }
 
     /// Switches the backing chest/furnace stores when a player changes dimension.
@@ -1195,6 +1203,9 @@ impl Session {
     /// the inventory (what does not fit is deleted).
     pub fn close(&mut self, inv: &mut Inventory) {
         self.save_chest();
+        if let (Kind::Chest, Some(pos)) = (self.menu.kind, self.menu.chest_pos) {
+            self.chest_events.push((pos, false));
+        }
         let mut dropped = std::mem::take(&mut self.menu.dropped);
         if self.menu.kind == Kind::Crafting {
             for slot in 1..10 {
@@ -1237,6 +1248,9 @@ impl Session {
         self.next_window_id = self.next_window_id % 100 + 1;
         self.menu.state_id = 0;
         self.menu.chest_pos = chest_pos;
+        if let (Kind::Chest, Some(pos)) = (kind, chest_pos) {
+            self.chest_events.push((pos, true));
+        }
         self.furnace_sent = None;
         self.brewing_sent = None;
         match kind {

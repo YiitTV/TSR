@@ -772,6 +772,31 @@ impl PlayerRegistry {
             ),
             except,
         );
+        self.broadcast_block_entity_data(dim, x, y, z, state);
+    }
+
+    /// Sends Block Entity Data for a freshly changed block that has a block
+    /// entity (chest, bed, sign, spawner...) so clients render it without a
+    /// chunk reload. Goes to everyone in view, including the acting player.
+    fn broadcast_block_entity_data(&self, dim: Dimension, x: i32, y: i32, z: i32, state: u32) {
+        let Some(type_id) = mc_protocol::block_entities::block_entity_type(state) else {
+            return;
+        };
+        if !mc_protocol::block_entities::needs_update_packet(type_id) {
+            return;
+        }
+        let entity = if matches!(dim, Dimension::Nether) { "minecraft:blaze" } else { "minecraft:zombie" };
+        let nbt = mc_protocol::block_entities::default_nbt(type_id, entity);
+        self.broadcast_in_chunk(
+            dim,
+            x.div_euclid(16),
+            z.div_euclid(16),
+            Packet::new(
+                mc_protocol::block_entities::SERVER_BLOCK_ENTITY_DATA_ID,
+                mc_protocol::block_entities::encode_block_entity_data(x, y, z, type_id, &nbt),
+            ),
+            None,
+        );
     }
 
     /// Broadcasts a batch of block changes to players in the Overworld whose view distance covers each section.
@@ -805,6 +830,14 @@ impl PlayerRegistry {
                 let (x, y, z, state) = entries[0];
                 self.broadcast_block_change_in(dim, x, y, z, state, except);
             } else {
+                let with_entities: Vec<(i32, i32, i32, u32)> = entries
+                    .iter()
+                    .copied()
+                    .filter(|e| {
+                        mc_protocol::block_entities::block_entity_type(e.3)
+                            .is_some_and(mc_protocol::block_entities::needs_update_packet)
+                    })
+                    .collect();
                 let local: Vec<(u8, u8, u8, u32)> = entries
                     .into_iter()
                     .map(|(x, y, z, state)| {
@@ -826,6 +859,9 @@ impl PlayerRegistry {
                     ),
                     except,
                 );
+                for (x, y, z, state) in with_entities {
+                    self.broadcast_block_entity_data(dim, x, y, z, state);
+                }
             }
         }
     }
@@ -1285,6 +1321,32 @@ mod tests {
         );
         assert_eq!(packets[1].id, play::SERVER_BLOCK_CHANGE_ID);
         assert_eq!(packets[1].payload, play::encode_block_change(20, 65, 2, 14));
+    }
+
+    #[test]
+    fn placing_a_block_entity_block_sends_block_entity_data_after_the_block_update() {
+        let registry = PlayerRegistry::new();
+        let (_a, mut rx_a) = join(&registry, "Alice", 1);
+        drain(&mut rx_a);
+        registry.broadcast_block_change(1, 65, 2, 3787, None); // chest
+        let packets = drain(&mut rx_a);
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].id, play::SERVER_BLOCK_CHANGE_ID);
+        assert_eq!(packets[1].id, mc_protocol::block_entities::SERVER_BLOCK_ENTITY_DATA_ID);
+        assert_eq!(
+            packets[1].payload,
+            mc_protocol::block_entities::encode_block_entity_data(1, 65, 2, 1, &[10, 0])
+        );
+        // A plain block and a furnace (no rendered state) get no extra packet.
+        registry.broadcast_block_change(1, 65, 2, 1, None);
+        registry.broadcast_block_change(1, 65, 2, 5127, None);
+        assert_eq!(drain(&mut rx_a).len(), 2);
+        // Batched changes also follow with the block entity packet.
+        registry.broadcast_block_changes(&[(1, 65, 2, 3787), (2, 65, 2, 1)], None);
+        let packets = drain(&mut rx_a);
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].id, play::SERVER_MULTI_BLOCK_CHANGE_ID);
+        assert_eq!(packets[1].id, mc_protocol::block_entities::SERVER_BLOCK_ENTITY_DATA_ID);
     }
 
     #[test]

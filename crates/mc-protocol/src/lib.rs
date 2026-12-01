@@ -1,3 +1,4 @@
+pub mod block_entities;
 pub mod bossbar;
 pub mod chunk;
 pub mod codec;

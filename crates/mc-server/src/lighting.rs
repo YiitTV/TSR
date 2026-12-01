@@ -267,7 +267,7 @@ impl CachedChunk {
         }
         block_arrays.push(vec![0_u8; LIGHT_ARRAY_BYTES]);
 
-        encode_chunk_packet_full(
+        mc_protocol::chunk::encode_chunk_packet_full_with_block_entities(
             cx,
             cz,
             &data,
@@ -275,7 +275,40 @@ impl CachedChunk {
             &sky_arrays,
             &block_arrays,
             spec.light_sections,
+            &self.block_entities(spec),
         )
+    }
+
+    /// Block entities of the chunk, found while walking the section data
+    /// (uniform sections are checked once instead of per block).
+    fn block_entities(&self, spec: DimSpec) -> Vec<mc_protocol::block_entities::ChunkBlockEntity> {
+        use mc_protocol::block_entities::{ChunkBlockEntity, block_entity_type, default_nbt};
+        let spawner_entity = if matches!(spec.dim, Dimension::Nether) {
+            "minecraft:blaze"
+        } else {
+            "minecraft:zombie"
+        };
+        let mut out = Vec::new();
+        for section in 0..spec.sections {
+            let slice = &self.blocks[section * SECTION_VOLUME..(section + 1) * SECTION_VOLUME];
+            let first = slice[0];
+            let uniform = slice.iter().all(|&st| st == first);
+            if uniform && block_entity_type(u32::from(first)).is_none() {
+                continue;
+            }
+            for (index, &state) in slice.iter().enumerate() {
+                if let Some(type_id) = block_entity_type(u32::from(state)) {
+                    out.push(ChunkBlockEntity {
+                        x: (index & 15) as u8,
+                        z: ((index >> 4) & 15) as u8,
+                        y: (spec.dim.min_y() + (section * 16 + (index >> 8)) as i32) as i16,
+                        type_id,
+                        nbt: default_nbt(type_id, spawner_entity),
+                    });
+                }
+            }
+        }
+        out
     }
 
     fn encode_update_light_packet(
@@ -1179,6 +1212,24 @@ mod tests {
         furnace,
         world::{Dimension, World},
     };
+
+    #[test]
+    fn chunk_packet_lists_block_entities_of_generated_and_placed_blocks() {
+        let world = temp_world();
+        let chest = 3787_u32;
+        let (cx, cz) = (40, 40);
+        let (x, y, z) = (cx * 16 + 3, 70, cz * 16 + 5);
+        let count_at = |packet: &[u8]| {
+            // The entry bytes: xz, y (i16), type varint 1, empty compound.
+            let entry = [0x35_u8, 0x00, 0x46, 1, 10, 0];
+            packet.windows(entry.len()).filter(|w| *w == entry).count()
+        };
+        let before = world.chunk_packet_sync_in(Dimension::Overworld, cx, cz).unwrap();
+        assert_eq!(count_at(&before), 0);
+        world.set_block_sync_in(Dimension::Overworld, x, y, z, chest).unwrap();
+        let after = world.chunk_packet_sync_in(Dimension::Overworld, cx, cz).unwrap();
+        assert_eq!(count_at(&after), 1);
+    }
 
     fn temp_world() -> Arc<World> {
         let dir = std::env::temp_dir().join(format!("rustmc-light-{}", rand::random::<u64>()));

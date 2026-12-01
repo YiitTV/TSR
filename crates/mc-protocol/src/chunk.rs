@@ -264,6 +264,30 @@ pub fn encode_chunk_packet_full(
     block_light: &[Vec<u8>],
     light_sections: usize,
 ) -> Vec<u8> {
+    encode_chunk_packet_full_with_block_entities(
+        x,
+        z,
+        chunk_data,
+        heightmaps,
+        sky_light,
+        block_light,
+        light_sections,
+        &[],
+    )
+}
+
+/// [`encode_chunk_packet_full`] plus the chunk's block entity list.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_chunk_packet_full_with_block_entities(
+    x: i32,
+    z: i32,
+    chunk_data: &[u8],
+    heightmaps: &Heightmaps,
+    sky_light: &[Vec<u8>],
+    block_light: &[Vec<u8>],
+    light_sections: usize,
+    block_entities: &[crate::block_entities::ChunkBlockEntity],
+) -> Vec<u8> {
     assert!(
         sky_light.is_empty() || sky_light.len() == light_sections,
         "sky_light must be empty or have light_sections entries"
@@ -287,7 +311,10 @@ pub fn encode_chunk_packet_full(
     writer
         .put_byte_array(chunk_data)
         .expect("chunk data fits protocol limits");
-    writer.put_varint(0); // block entities
+    writer.put_varint(block_entities.len() as i32);
+    for entity in block_entities {
+        entity.write(&mut writer);
+    }
 
     let full_mask = (1_i64 << light_sections) - 1;
     let classify = |arrays: &[Vec<u8>]| -> (i64, i64) {
@@ -755,4 +782,20 @@ mod biome_tests {
         // cell index z*4+x == 5 in each of the four y layers.
         assert_eq!(long, (1 << 5) | (1 << 21) | (1 << 37) | (1 << 53));
     }
+
+    #[test]
+    fn chunk_packet_encodes_the_block_entity_list() {
+        use crate::block_entities::{ChunkBlockEntity, TYPE_CHEST, default_nbt};
+        let data = encode_chunk_data(&[ChunkSection::single(0)]);
+        let hm = Heightmaps::flat(0);
+        let plain = encode_chunk_packet_full(0, 0, &data, &hm, &[], &[], 3);
+        let entity = ChunkBlockEntity { x: 1, y: 70, z: 2, type_id: TYPE_CHEST, nbt: default_nbt(TYPE_CHEST, "") };
+        let with = encode_chunk_packet_full_with_block_entities(0, 0, &data, &hm, &[], &[], 3, &[entity]);
+        // Entry: packed xz, y short, type varint, empty compound; count 0 -> 1.
+        let entry = [0x12, 0x00, 0x46, 1, 10, 0];
+        assert_eq!(with.len(), plain.len() + entry.len());
+        let at = with.windows(entry.len()).position(|w| w == entry).expect("entry present");
+        assert_eq!(with[at - 1], 1, "block entity count precedes the entry");
+    }
 }
+
