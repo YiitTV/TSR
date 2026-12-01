@@ -144,6 +144,15 @@ impl DimSpec {
                 has_sky_light: false,
                 biome_id: NETHER_WASTES_BIOME_ID,
             },
+            Dimension::End => Self {
+                dim,
+                min_y: crate::end::MIN_Y,
+                max_y: crate::end::MAX_Y,
+                sections: NETHER_SECTIONS,
+                light_sections: NETHER_LIGHT_SECTIONS,
+                has_sky_light: false,
+                biome_id: mc_protocol::registries::THE_END_BIOME_ID,
+            },
         }
     }
 
@@ -233,7 +242,11 @@ impl CachedChunk {
                 }
             })
             .collect();
-        let data = encode_chunk_data_with_biome(&sections, spec.biome_id);
+        let data = if matches!(spec.dim, Dimension::Overworld) {
+            mc_protocol::chunk::encode_chunk_data_with_biome_columns(&sections, &terrain::chunk_biome_columns(cx, cz))
+        } else {
+            encode_chunk_data_with_biome(&sections, spec.biome_id)
+        };
 
         let sky_arrays: Vec<Vec<u8>> = if spec.has_sky_light {
             let mut out = Vec::with_capacity(spec.light_sections);
@@ -334,6 +347,7 @@ fn build_local_chunk(
     let mut flat = match spec.dim {
         Dimension::Overworld => terrain::chunk_blocks_copy(cx, cz),
         Dimension::Nether => nether::chunk_blocks_copy(cx, cz),
+        Dimension::End => crate::end::chunk_blocks_copy(cx, cz),
     };
     if let Some(edits) = changes {
         for (&(lx, y, lz), &state) in edits {
@@ -1043,6 +1057,7 @@ impl DimLightCache {
 pub struct LightEngine {
     overworld: Mutex<DimLightCache>,
     nether: Mutex<DimLightCache>,
+    end: Mutex<DimLightCache>,
 }
 
 impl Default for LightEngine {
@@ -1056,6 +1071,7 @@ impl LightEngine {
         Self {
             overworld: Mutex::new(DimLightCache::new(Dimension::Overworld)),
             nether: Mutex::new(DimLightCache::new(Dimension::Nether)),
+            end: Mutex::new(DimLightCache::new(Dimension::End)),
         }
     }
 
@@ -1063,6 +1079,7 @@ impl LightEngine {
         let m = match dim {
             Dimension::Overworld => &self.overworld,
             Dimension::Nether => &self.nether,
+            Dimension::End => &self.end,
         };
         m.lock().unwrap_or_else(|e| e.into_inner())
     }

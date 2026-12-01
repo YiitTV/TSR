@@ -375,6 +375,22 @@ impl PlayerRegistry {
             .expect("closure always returns Some")
     }
 
+    /// Allocates `count` consecutive entity ids and returns the first one
+    /// (multi-part entities like the ender dragon need `id + 1 ..= id + 8`).
+    pub fn allocate_entity_id_block(&self, count: i32) -> i32 {
+        loop {
+            let first = self.next_entity_id.load(Ordering::Relaxed);
+            let (start, next) = if first > i32::MAX - count - 1 { (1, 1 + count) } else { (first, first + count) };
+            if self
+                .next_entity_id
+                .compare_exchange(first, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return start;
+            }
+        }
+    }
+
     /// Registers a player. Queues the info + spawn of every online player on
     /// the new player's channel and announces the new player to everyone else.
     pub fn join(&self, info: JoinInfo) -> Result<PacketReceiver, PlayersError> {

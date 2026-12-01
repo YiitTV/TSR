@@ -12,6 +12,7 @@ use mc_protocol::chunk::{
     SECTION_VOLUME, encode_chunk_data, encode_chunk_packet_with_light,
 };
 
+use crate::biomes::{self, Biome};
 use crate::blocks;
 
 pub use crate::blocks::AIR;
@@ -139,7 +140,10 @@ impl Rng {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Surface {
     Grass,
+    Podzol,
+    Mycelium,
     Sand,
+    RedSand,
     Gravel,
     Dirt,
     Clay,
@@ -152,6 +156,7 @@ pub struct Column {
     /// Top solid block y.
     pub height: i32,
     pub surface: Surface,
+    pub biome: Biome,
 }
 
 fn spawn_distance(x: i32, z: i32) -> f64 {
@@ -159,48 +164,185 @@ fn spawn_distance(x: i32, z: i32) -> f64 {
     (dx * dx + dz * dz).sqrt()
 }
 
-fn terrain_height(x: i32, z: i32) -> i32 {
+fn smooth01(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Sea floor (or lake / river bed) material below water.
+fn seabed(x: i32, z: i32, height: i32, biome: Biome) -> Surface {
+    let (fx, fz) = (f64::from(x), f64::from(z));
+    let floor = noise2(SEED ^ 0x05, fx / 12.0, fz / 12.0);
+    if height <= SEA_LEVEL - 2 && noise2(SEED ^ 0x06, fx / 9.0, fz / 9.0) > 0.62 {
+        return Surface::Clay;
+    }
+    match biome {
+        Biome::WarmOcean => Surface::Sand,
+        Biome::DeepOcean | Biome::DeepColdOcean | Biome::DeepFrozenOcean => {
+            if floor > 0.35 { Surface::Dirt } else { Surface::Gravel }
+        }
+        Biome::ColdOcean | Biome::FrozenOcean | Biome::FrozenRiver => {
+            if floor > 0.1 { Surface::Gravel } else { Surface::Dirt }
+        }
+        Biome::Swamp => Surface::Dirt,
+        _ => {
+            if floor > 0.1 {
+                Surface::Sand
+            } else if floor < -0.3 {
+                Surface::Gravel
+            } else {
+                Surface::Dirt
+            }
+        }
+    }
+}
+
+/// Terrain column at a world position: height, surface material and biome.
+pub fn column(x: i32, z: i32) -> Column {
     let (fx, fz) = (f64::from(x), f64::from(z));
     let continental = fbm2(SEED ^ 0x01, fx / 200.0, fz / 200.0, 3);
     let hills = fbm2(SEED ^ 0x02, fx / 70.0, fz / 70.0, 4);
     let mountain_noise = fbm2(SEED ^ 0x03, fx / 260.0, fz / 260.0, 3);
     let mountain = ((mountain_noise - 0.2).max(0.0) / 0.4).min(1.0);
-    let height = 67.0 + continental * 26.0 + hills * 6.0 + mountain * mountain * 60.0;
+    let base = 67.0 + continental * 26.0 + hills * 6.0 + mountain * mountain * 60.0;
     let distance = spawn_distance(x, z);
-    let blend = ((distance - SPAWN_FLAT_RADIUS) / (SPAWN_BLEND_RADIUS - SPAWN_FLAT_RADIUS))
-        .clamp(0.0, 1.0);
-    let blend = blend * blend * (3.0 - 2.0 * blend);
-    (lerp(64.0, height, blend).round() as i32)
-        .clamp(MIN_Y + 8, 300)
+    let blend = smooth01((distance - SPAWN_FLAT_RADIUS) / (SPAWN_BLEND_RADIUS - SPAWN_FLAT_RADIUS));
+    let (temperature, humidity) = biomes::climate(x, z);
+    let cooled = temperature - ((base - 80.0) / 80.0).max(0.0);
+    let variant = biomes::variant_noise(x, z);
+
+    let mut shaped = base;
+    // Mushroom islands rise out of the deep sea.
+    let island = smooth01((biomes::island_noise(x, z) - 0.5) / 0.12);
+    let mut mushroom = false;
+    if island > 0.0 && base < 62.5 {
+        shaped = lerp(base, 65.5 + hills * 2.0, island);
+        mushroom = island > 0.55;
+    }
+    let land = shaped >= 62.5;
+    // Swamps flatten the land around the water line and leave pools.
+    let swamp = if land && !mushroom && shaped <= 72.0 {
+        biomes::swamp_factor(temperature, humidity)
+    } else {
+        0.0
+    };
+    if swamp > 0.0 {
+        let pool = noise2(SEED ^ 0x77, fx / 14.0, fz / 14.0);
+        shaped = lerp(shaped, 63.4 + pool * 3.2, swamp);
+    }
+    // Rivers carve through lowlands.
+    let mut river = 0.0;
+    if land && !mushroom && base <= 86.0 && swamp < 0.5 {
+        river = smooth01(1.0 - biomes::river_distance(x, z) / biomes::RIVER_HALF_WIDTH) * blend;
+        if river > 0.0 {
+            shaped = lerp(shaped, 60.6, river);
+        }
+    }
+    let land_biome = if mushroom {
+        Biome::MushroomFields
+    } else if base >= 104.0 {
+        if cooled < -0.05 { Biome::FrozenPeaks } else { Biome::StonyPeaks }
+    } else if base >= 86.0 {
+        Biome::WindsweptHills
+    } else if swamp > 0.5 {
+        Biome::Swamp
+    } else {
+        biomes::land_biome(cooled, humidity, variant)
+    };
+    // Per-biome relief.
+    let hot = smooth01((temperature - 0.62) / 0.1);
+    match land_biome {
+        Biome::Desert if river == 0.0 => {
+            shaped += fbm2(SEED ^ 0x78, fx / 26.0, fz / 26.0, 2).max(0.0) * 6.0 * hot;
+        }
+        Biome::Badlands if river == 0.0 => {
+            let mesa = ((fbm2(SEED ^ 0x79, fx / 130.0, fz / 130.0, 2) + 0.1).max(0.0) * 60.0).min(26.0);
+            shaped += (mesa / 4.0).floor() * 4.0 * hot;
+        }
+        _ => {}
+    }
+    let height = (lerp(64.0, shaped, blend).round() as i32).clamp(MIN_Y + 8, 300);
+
+    let biome = if height < SEA_LEVEL {
+        if swamp > 0.5 {
+            Biome::Swamp
+        } else if river > 0.3 {
+            if cooled < -0.5 { Biome::FrozenRiver } else { Biome::River }
+        } else if !land {
+            biomes::ocean_biome(temperature, height <= 44)
+        } else if river > 0.0 {
+            Biome::River
+        } else {
+            land_biome
+        }
+    } else if (SEA_LEVEL..=SEA_LEVEL + 2).contains(&height)
+        && distance > SPAWN_BLEND_RADIUS
+        && noise2(SEED ^ 0x04, fx / 40.0, fz / 40.0) > 0.0
+        && matches!(
+            land_biome,
+            Biome::Plains
+                | Biome::SunflowerPlains
+                | Biome::Forest
+                | Biome::BirchForest
+                | Biome::DarkForest
+                | Biome::Taiga
+                | Biome::SnowyPlains
+                | Biome::SnowyTaiga
+                | Biome::Savanna
+                | Biome::Jungle
+        )
+    {
+        if cooled < -0.5 { Biome::SnowyBeach } else { Biome::Beach }
+    } else {
+        land_biome
+    };
+
+    let surface = if height < SEA_LEVEL {
+        seabed(x, z, height, biome)
+    } else {
+        match biome {
+            Biome::Desert | Biome::Beach | Biome::SnowyBeach => Surface::Sand,
+            Biome::Badlands => Surface::RedSand,
+            Biome::MushroomFields => Surface::Mycelium,
+            Biome::Taiga | Biome::SnowyTaiga => {
+                if noise2(SEED ^ 0x7a, fx / 9.0, fz / 9.0) > 0.1 { Surface::Podzol } else { Surface::Grass }
+            }
+            Biome::WindsweptHills => {
+                if height >= 94 {
+                    Surface::Stone
+                } else if noise2(SEED ^ 0x7b, fx / 8.0, fz / 8.0) > 0.45 {
+                    Surface::Gravel
+                } else {
+                    Surface::Grass
+                }
+            }
+            Biome::StonyPeaks => Surface::Stone,
+            Biome::FrozenPeaks => {
+                if height >= 100 { Surface::Snow } else { Surface::Stone }
+            }
+            Biome::River | Biome::FrozenRiver => seabed(x, z, height, biome),
+            _ => Surface::Grass,
+        }
+    };
+    Column { height, surface, biome }
 }
 
-pub fn column(x: i32, z: i32) -> Column {
-    let height = terrain_height(x, z);
-    let (fx, fz) = (f64::from(x), f64::from(z));
-    let surface = if height >= 100 {
-        Surface::Snow
-    } else if height >= 88 {
-        Surface::Stone
-    } else if height <= SEA_LEVEL {
-        let floor = noise2(SEED ^ 0x05, fx / 12.0, fz / 12.0);
-        if height <= SEA_LEVEL - 2 && noise2(SEED ^ 0x06, fx / 9.0, fz / 9.0) > 0.62 {
-            Surface::Clay
-        } else if height == SEA_LEVEL || floor > 0.1 {
-            Surface::Sand
-        } else if floor < -0.3 {
-            Surface::Gravel
-        } else {
-            Surface::Dirt
+/// Biome at a world position (the biome of its terrain column).
+pub fn biome_at(x: i32, z: i32) -> Biome {
+    column(x, z).biome
+}
+
+/// Registry ids of the 4x4 biome cells of a chunk (`[z * 4 + x]`), sampled at
+/// the cell centers like the vanilla client expects.
+pub fn chunk_biome_columns(chunk_x: i32, chunk_z: i32) -> [u8; 16] {
+    let mut out = [0_u8; 16];
+    for qz in 0..4 {
+        for qx in 0..4 {
+            out[qz * 4 + qx] = biome_at(chunk_x * 16 + qx as i32 * 4 + 2, chunk_z * 16 + qz as i32 * 4 + 2)
+                .registry_id();
         }
-    } else if height <= SEA_LEVEL + 2
-        && spawn_distance(x, z) > SPAWN_BLEND_RADIUS
-        && noise2(SEED ^ 0x04, fx / 40.0, fz / 40.0) > 0.0
-    {
-        Surface::Sand
-    } else {
-        Surface::Grass
-    };
-    Column { height, surface }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- chunks
@@ -235,6 +377,63 @@ fn is_cave(x: i32, y: i32, z: i32) -> bool {
         && noise3(SEED ^ 0x21, fx / 30.0, fy / 18.0, fz / 30.0).abs() < 0.07
 }
 
+/// `(top, filler)` blocks of a column's surface material.
+fn surface_blocks(column: Column) -> (u32, u32) {
+    match column.surface {
+        Surface::Grass => (
+            if column.biome.has_snow() {
+                crate::blk!("grass_block", "snowy" => "true")
+            } else {
+                blocks::GRASS_BLOCK
+            },
+            blocks::DIRT,
+        ),
+        Surface::Podzol => (
+            if column.biome.has_snow() {
+                crate::blk!("podzol", "snowy" => "true")
+            } else {
+                crate::blk!("podzol")
+            },
+            blocks::DIRT,
+        ),
+        Surface::Mycelium => (crate::blk!("mycelium"), blocks::DIRT),
+        Surface::Sand => (blocks::SAND, blocks::SAND),
+        Surface::RedSand => (crate::blk!("red_sand"), crate::blk!("terracotta")),
+        Surface::Gravel => (blocks::GRAVEL, blocks::GRAVEL),
+        Surface::Dirt => (blocks::DIRT, blocks::DIRT),
+        Surface::Clay => (blocks::CLAY, blocks::CLAY),
+        Surface::Stone => (blocks::STONE, blocks::STONE),
+        Surface::Snow => (blocks::SNOW_BLOCK, blocks::STONE),
+    }
+}
+
+/// Terracotta strata of the badlands, by absolute y.
+fn badlands_band(y: i32) -> u32 {
+    static BANDS: OnceLock<Vec<u32>> = OnceLock::new();
+    let bands = BANDS.get_or_init(|| {
+        let names = [
+            "terracotta",
+            "orange_terracotta",
+            "yellow_terracotta",
+            "brown_terracotta",
+            "red_terracotta",
+            "white_terracotta",
+            "light_gray_terracotta",
+            "orange_terracotta",
+        ];
+        let mut rng = Rng(SEED ^ 0xBAD1_A5D5);
+        let mut out = Vec::with_capacity(WORLD_HEIGHT);
+        while out.len() < WORLD_HEIGHT {
+            let state = crate::wgblocks::state(names[rng.below(names.len() as u64) as usize]);
+            for _ in 0..rng.range(1, 4) {
+                out.push(state);
+            }
+        }
+        out
+    });
+    bands[(y - MIN_Y).clamp(0, WORLD_HEIGHT as i32 - 1) as usize]
+}
+
 fn generate_blocks(chunk_x: i32, chunk_z: i32) -> ChunkBlocks {
     let mut data = vec![blocks::AIR as u16; WORLD_HEIGHT * 256];
     let (base_x, base_z) = (chunk_x * 16, chunk_z * 16);
@@ -245,19 +444,22 @@ fn generate_blocks(chunk_x: i32, chunk_z: i32) -> ChunkBlocks {
             let column = column(x, z);
             columns.push(column);
             let top = column.height;
-            let (surface, filler) = match column.surface {
-                Surface::Grass => (blocks::GRASS_BLOCK, blocks::DIRT),
-                Surface::Sand => (blocks::SAND, blocks::SAND),
-                Surface::Gravel => (blocks::GRAVEL, blocks::GRAVEL),
-                Surface::Dirt => (blocks::DIRT, blocks::DIRT),
-                Surface::Clay => (blocks::CLAY, blocks::CLAY),
-                Surface::Stone => (blocks::STONE, blocks::STONE),
-                Surface::Snow => (blocks::SNOW_BLOCK, blocks::STONE),
+            let (surface, filler) = surface_blocks(column);
+            let badlands = column.surface == Surface::RedSand && column.biome == Biome::Badlands;
+            let filler_depth = if badlands {
+                (top - 56).clamp(4, 40)
+            } else {
+                3 + (hash3(SEED ^ 0x30, x, 0, z) & 1) as i32
             };
-            let filler_depth = 3 + (hash3(SEED ^ 0x30, x, 0, z) & 1) as i32;
+            let sandy = matches!(column.surface, Surface::Sand | Surface::RedSand) && !badlands;
+            let frozen = column.biome.is_frozen();
             for y in MIN_Y..=top.max(SEA_LEVEL - 1) {
                 let state = if y > top {
-                    if y < SEA_LEVEL { blocks::WATER } else { blocks::AIR }
+                    if y < SEA_LEVEL {
+                        if frozen && y == SEA_LEVEL - 1 { blocks::ICE } else { blocks::WATER }
+                    } else {
+                        blocks::AIR
+                    }
                 } else if y == BEDROCK_Y {
                     blocks::BEDROCK
                 } else if y < BEDROCK_Y + 5
@@ -265,13 +467,21 @@ fn generate_blocks(chunk_x: i32, chunk_z: i32) -> ChunkBlocks {
                 {
                     blocks::BEDROCK
                 } else if y == top {
-                    surface
+                    if badlands && top >= 80 && unit(hash3(SEED ^ 0x32, x / 6, 0, z / 6)) < 0.3 {
+                        badlands_band(y)
+                    } else {
+                        surface
+                    }
                 } else if y > top - filler_depth {
-                    filler
+                    if badlands { badlands_band(y) } else { filler }
                 } else if y <= top - 7 && y > MIN_Y + 4 && is_cave(x, y, z) {
                     if y < -54 { blocks::LAVA } else { blocks::AIR }
-                } else if column.surface == Surface::Sand && y == top - filler_depth {
-                    blocks::SANDSTONE
+                } else if sandy && y > top - filler_depth - 3 {
+                    if column.surface == Surface::RedSand {
+                        crate::blk!("red_sandstone")
+                    } else {
+                        blocks::SANDSTONE
+                    }
                 } else {
                     stone_variant(x, y, z)
                 };
@@ -282,6 +492,8 @@ fn generate_blocks(chunk_x: i32, chunk_z: i32) -> ChunkBlocks {
     place_ores(&mut data, chunk_x, chunk_z);
     place_plants(&mut data, &columns, base_x, base_z);
     place_trees(&mut data, base_x, base_z);
+    crate::structures::apply_to_chunk(&mut data, chunk_x, chunk_z);
+    crate::stronghold::apply_to_chunk(&mut data, chunk_x, chunk_z);
     data
 }
 
@@ -327,71 +539,341 @@ fn place_ores(data: &mut ChunkBlocks, chunk_x: i32, chunk_z: i32) {
     }
 }
 
+fn set_block(data: &mut [u16], lx: usize, y: i32, lz: usize, state: u32) {
+    if (MIN_Y..MIN_Y + WORLD_HEIGHT as i32).contains(&y) {
+        data[index(lx, y, lz)] = state as u16;
+    }
+}
+
+fn flower(pick: f64) -> u32 {
+    if pick < 0.35 {
+        blocks::DANDELION
+    } else if pick < 0.7 {
+        blocks::POPPY
+    } else if pick < 0.8 {
+        crate::blk!("azure_bluet")
+    } else if pick < 0.9 {
+        crate::blk!("oxeye_daisy")
+    } else {
+        crate::blk!("cornflower")
+    }
+}
+
+/// Decoration on the ground of a land column: `(lower, optional upper half)`.
+fn surface_plant(biome: Biome, roll: f64, pick: f64) -> Option<(u32, Option<u32>)> {
+    let grass = Some((blocks::SHORT_GRASS, None));
+    let tall = Some((
+        crate::blk!("tall_grass", "half" => "lower"),
+        Some(crate::blk!("tall_grass", "half" => "upper")),
+    ));
+    match biome {
+        Biome::Plains | Biome::SunflowerPlains => {
+            if roll < 0.16 {
+                grass
+            } else if roll < 0.19 {
+                tall
+            } else if biome == Biome::SunflowerPlains && roll < 0.24 {
+                Some((
+                    crate::blk!("sunflower", "half" => "lower"),
+                    Some(crate::blk!("sunflower", "half" => "upper")),
+                ))
+            } else if roll < 0.205 {
+                Some((flower(pick), None))
+            } else {
+                None
+            }
+        }
+        Biome::Forest | Biome::BirchForest => {
+            if roll < 0.07 {
+                grass
+            } else if roll < 0.09 {
+                Some((crate::blk!("fern"), None))
+            } else if roll < 0.094 {
+                let name = match (pick * 3.0) as u32 {
+                    0 => "lilac",
+                    1 => "rose_bush",
+                    _ => "peony",
+                };
+                Some((
+                    crate::wgblocks::props(name, &[("half", "lower")]),
+                    Some(crate::wgblocks::props(name, &[("half", "upper")])),
+                ))
+            } else if roll < 0.098 {
+                Some((crate::blk!("lily_of_the_valley"), None))
+            } else if roll < 0.104 {
+                Some((flower(pick), None))
+            } else {
+                None
+            }
+        }
+        Biome::DarkForest => {
+            if roll < 0.03 {
+                grass
+            } else if roll < 0.034 {
+                Some((crate::blk!("brown_mushroom"), None))
+            } else if roll < 0.038 {
+                Some((crate::blk!("red_mushroom"), None))
+            } else {
+                None
+            }
+        }
+        Biome::Taiga | Biome::SnowyTaiga => {
+            if biome == Biome::SnowyTaiga {
+                return if roll < 0.01 { Some((crate::blk!("fern"), None)) } else { None };
+            }
+            if roll < 0.07 {
+                grass
+            } else if roll < 0.14 {
+                Some((crate::blk!("fern"), None))
+            } else if roll < 0.15 {
+                Some((
+                    crate::blk!("large_fern", "half" => "lower"),
+                    Some(crate::blk!("large_fern", "half" => "upper")),
+                ))
+            } else if roll < 0.156 {
+                Some((crate::blk!("sweet_berry_bush", "age" => "3"), None))
+            } else {
+                None
+            }
+        }
+        Biome::Jungle => {
+            if roll < 0.08 {
+                grass
+            } else if roll < 0.14 {
+                Some((crate::blk!("fern"), None))
+            } else if roll < 0.17 {
+                tall
+            } else if roll < 0.172 {
+                Some((crate::blk!("melon"), None))
+            } else {
+                None
+            }
+        }
+        Biome::Savanna => {
+            if roll < 0.16 {
+                grass
+            } else if roll < 0.24 {
+                tall
+            } else {
+                None
+            }
+        }
+        Biome::Swamp => {
+            if roll < 0.08 {
+                grass
+            } else if roll < 0.095 {
+                Some((crate::blk!("blue_orchid"), None))
+            } else if roll < 0.1 {
+                Some((crate::blk!("brown_mushroom"), None))
+            } else {
+                None
+            }
+        }
+        Biome::Desert => (roll < 0.006).then_some((crate::blk!("dead_bush"), None)),
+        Biome::Badlands => (roll < 0.012).then_some((crate::blk!("dead_bush"), None)),
+        Biome::WindsweptHills => (roll < 0.04).then_some((blocks::SHORT_GRASS, None)),
+        Biome::MushroomFields => {
+            if roll < 0.02 {
+                Some((crate::blk!("red_mushroom"), None))
+            } else if roll < 0.04 {
+                Some((crate::blk!("brown_mushroom"), None))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn cactus_candidate(x: i32, z: i32) -> bool {
+    unit(hash3(SEED ^ 0x53, x, 0, z)) < 0.005
+}
+
 fn place_plants(data: &mut [u16], columns: &[Column], base_x: i32, base_z: i32) {
     for lz in 0..16 {
         for lx in 0..16 {
             let column = columns[lz * 16 + lx];
             let (x, z) = (base_x + lx as i32, base_z + lz as i32);
-            if column.surface != Surface::Grass
-                || column.height < SEA_LEVEL
-                || spawn_distance(x, z) < SPAWN_BLEND_RADIUS * 0.5
-            {
+            let (height, biome) = (column.height, column.biome);
+            let roll = unit(hash3(SEED ^ 0x50, x, 0, z));
+            let pick = unit(hash3(SEED ^ 0x51, x, 1, z));
+            if height < SEA_LEVEL - 1 {
+                // Under water: seagrass and kelp on the floor.
+                let depth = SEA_LEVEL - 1 - height;
+                if matches!(column.surface, Surface::Clay) || biome.is_frozen() {
+                    continue;
+                }
+                if biome == Biome::Swamp {
+                    if height <= SEA_LEVEL - 2 && roll < 0.07 {
+                        set_block(data, lx, SEA_LEVEL, lz, crate::blk!("lily_pad"));
+                    }
+                    continue;
+                }
+                if !(biome.is_ocean() || matches!(biome, Biome::River)) {
+                    continue;
+                }
+                if roll < 0.07 {
+                    set_block(data, lx, height + 1, lz, crate::blk!("seagrass"));
+                } else if roll < 0.095 && depth >= 3 && biome != Biome::WarmOcean {
+                    let length = 2 + (pick * f64::from(depth - 2)) as i32;
+                    for dy in 1..length {
+                        set_block(data, lx, height + dy, lz, crate::blk!("kelp_plant"));
+                    }
+                    set_block(data, lx, height + length, lz, crate::blk!("kelp", "age" => "25"));
+                }
                 continue;
             }
-            let roll = unit(hash3(SEED ^ 0x50, x, 0, z));
-            let plant = if roll < 0.12 {
-                blocks::SHORT_GRASS
-            } else if roll < 0.13 {
-                blocks::DANDELION
-            } else if roll < 0.14 {
-                blocks::POPPY
-            } else {
+            if spawn_distance(x, z) < SPAWN_BLEND_RADIUS * 0.5 {
                 continue;
-            };
-            data[index(lx, column.height + 1, lz)] = plant as u16;
+            }
+            let ground = height + 1;
+            // Sugar cane beside the water line.
+            if height == SEA_LEVEL - 1
+                && matches!(column.surface, Surface::Sand | Surface::Dirt | Surface::Grass | Surface::Podzol)
+                && !matches!(biome.name(), "badlands" | "frozen_river" | "snowy_beach")
+                && unit(hash3(SEED ^ 0x54, x, 2, z)) < 0.28
+                && [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                    .iter()
+                    .any(|(dx, dz)| self::column(x + dx, z + dz).height < SEA_LEVEL - 1)
+            {
+                let cane = crate::blk!("sugar_cane");
+                for dy in 0..1 + (pick * 3.0) as i32 {
+                    set_block(data, lx, ground + dy, lz, cane);
+                }
+                continue;
+            }
+            if height < SEA_LEVEL {
+                continue;
+            }
+            if biome.has_snow() {
+                if column.surface != Surface::Snow {
+                    set_block(data, lx, ground, lz, blocks::SNOW);
+                }
+                continue;
+            }
+            // Cacti: isolated, never against a taller neighbour.
+            if biome == Biome::Desert && column.surface == Surface::Sand && cactus_candidate(x, z) {
+                let neighbours = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+                let clear = neighbours.iter().all(|(dx, dz)| {
+                    !cactus_candidate(x + dx, z + dz) && self::column(x + dx, z + dz).height <= height
+                });
+                if clear {
+                    for dy in 0..1 + (pick * 3.0) as i32 {
+                        set_block(data, lx, ground + dy, lz, crate::blk!("cactus"));
+                    }
+                    continue;
+                }
+            }
+            if !matches!(
+                column.surface,
+                Surface::Grass | Surface::Podzol | Surface::Mycelium | Surface::Sand | Surface::RedSand
+            ) {
+                continue;
+            }
+            if matches!(biome, Biome::Plains | Biome::Forest | Biome::Taiga)
+                && column.surface == Surface::Grass
+                && unit(hash3(SEED ^ 0x52, x, 3, z)) < 0.0006
+            {
+                set_block(data, lx, ground, lz, crate::blk!("pumpkin"));
+                continue;
+            }
+            let on_sand = matches!(column.surface, Surface::Sand | Surface::RedSand);
+            if on_sand && !matches!(biome, Biome::Desert | Biome::Badlands) {
+                continue;
+            }
+            if let Some((lower, upper)) = surface_plant(biome, roll, pick) {
+                set_block(data, lx, ground, lz, lower);
+                if let Some(upper) = upper {
+                    set_block(data, lx, ground + 1, lz, upper);
+                }
+            }
         }
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum TreeKind {
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub enum TreeKind {
     Oak,
     Birch,
     Spruce,
+    Jungle,
+    Acacia,
+    DarkOak,
+    SwampOak,
 }
 
 const TREE_CELL: i32 = 5;
 
+/// Chance of a tree candidate per 5x5 cell in a biome.
+fn tree_density(biome: Biome) -> f64 {
+    match biome {
+        Biome::Plains => 0.012,
+        Biome::SunflowerPlains => 0.004,
+        Biome::Forest => 0.5,
+        Biome::BirchForest => 0.5,
+        Biome::DarkForest => 0.62,
+        Biome::Taiga => 0.4,
+        Biome::SnowyTaiga => 0.36,
+        Biome::SnowyPlains => 0.01,
+        Biome::Savanna => 0.05,
+        Biome::Jungle => 0.7,
+        Biome::Swamp => 0.28,
+        Biome::WindsweptHills => 0.07,
+        _ => 0.0,
+    }
+}
+
 /// Jittered-grid tree origins: at most one candidate per 5x5 cell.
-fn tree_at_cell(cell_x: i32, cell_z: i32) -> Option<(i32, i32, i32, TreeKind, u64)> {
+pub(crate) fn tree_at_cell(cell_x: i32, cell_z: i32) -> Option<(i32, i32, i32, TreeKind, u64)> {
     let h = hash3(SEED ^ 0x60, cell_x, 0, cell_z);
     let x = cell_x * TREE_CELL + (h % TREE_CELL as u64) as i32;
     let z = cell_z * TREE_CELL + ((h >> 8) % TREE_CELL as u64) as i32;
     if spawn_distance(x, z) < SPAWN_BLEND_RADIUS * 0.5 {
         return None;
     }
-    let forest = noise2(SEED ^ 0x61, f64::from(x) / 90.0, f64::from(z) / 90.0);
-    let density = 0.08 + forest.max(0.0) * 0.7;
+    let column = column(x, z);
+    if !matches!(column.surface, Surface::Grass | Surface::Podzol) || column.height < SEA_LEVEL {
+        return None;
+    }
+    let base = tree_density(column.biome);
+    if base <= 0.0 {
+        return None;
+    }
+    let cluster = noise2(SEED ^ 0x61, f64::from(x) / 90.0, f64::from(z) / 90.0) * 0.5 + 0.5;
+    let density = base * (0.65 + 0.7 * cluster);
     if unit(h >> 16) >= density {
         return None;
     }
-    let column = column(x, z);
-    if column.surface != Surface::Grass || column.height < SEA_LEVEL {
-        return None;
-    }
-    let birch = noise2(SEED ^ 0x62, f64::from(x) / 60.0, f64::from(z) / 60.0) > 0.25;
-    let kind = if column.height >= 76 {
-        TreeKind::Spruce
-    } else if birch {
-        TreeKind::Birch
-    } else {
-        TreeKind::Oak
+    let pick = unit(mix(h) >> 20);
+    let birch_patch = noise2(SEED ^ 0x62, f64::from(x) / 60.0, f64::from(z) / 60.0) > 0.25;
+    let kind = match column.biome {
+        Biome::Forest => {
+            if birch_patch || pick < 0.12 { TreeKind::Birch } else { TreeKind::Oak }
+        }
+        Biome::BirchForest => TreeKind::Birch,
+        Biome::DarkForest => {
+            if pick < 0.78 { TreeKind::DarkOak } else { TreeKind::Oak }
+        }
+        Biome::Taiga | Biome::SnowyTaiga | Biome::SnowyPlains => TreeKind::Spruce,
+        Biome::Savanna => {
+            if pick < 0.88 { TreeKind::Acacia } else { TreeKind::Oak }
+        }
+        Biome::Jungle => {
+            if pick < 0.8 { TreeKind::Jungle } else { TreeKind::Oak }
+        }
+        Biome::Swamp => TreeKind::SwampOak,
+        Biome::WindsweptHills => {
+            if column.height >= 74 { TreeKind::Spruce } else { TreeKind::Oak }
+        }
+        _ => {
+            if birch_patch { TreeKind::Birch } else { TreeKind::Oak }
+        }
     };
     Some((x, column.height, z, kind, mix(h)))
 }
 
 fn place_trees(data: &mut [u16], base_x: i32, base_z: i32) {
-    let margin = 3;
+    let margin = 5;
     let cell_range = |base: i32| {
         (base - margin).div_euclid(TREE_CELL)..=(base + 15 + margin).div_euclid(TREE_CELL)
     };
@@ -430,9 +912,12 @@ fn build_tree(
         }
     };
     let (log, leaves) = match kind {
-        TreeKind::Oak => (blocks::OAK_LOG, blocks::OAK_LEAVES),
+        TreeKind::Oak | TreeKind::SwampOak => (blocks::OAK_LOG, blocks::OAK_LEAVES),
         TreeKind::Birch => (blocks::BIRCH_LOG, blocks::BIRCH_LEAVES),
         TreeKind::Spruce => (blocks::SPRUCE_LOG, blocks::SPRUCE_LEAVES),
+        TreeKind::Jungle => (crate::blk!("jungle_log"), crate::blk!("jungle_leaves")),
+        TreeKind::Acacia => (crate::blk!("acacia_log"), crate::blk!("acacia_leaves")),
+        TreeKind::DarkOak => (crate::blk!("dark_oak_log"), crate::blk!("dark_oak_leaves")),
     };
     let corner_cut = |dx: i32, dz: i32, salt: u64| {
         dx.abs() == 2 && dz.abs() == 2 && (h >> (salt + (dx + 2 + dz + 2) as u64)) & 1 == 0
@@ -462,6 +947,28 @@ fn build_tree(
                 }
             }
         }
+        TreeKind::SwampOak => {
+            let trunk = 5 + (h & 1) as i32;
+            let top = ground + trunk;
+            for y in ground + 1..=top {
+                put(x, y, z, log, true);
+            }
+            for dy in -2..=1 {
+                let radius: i32 = match dy {
+                    -2 | -1 => 3,
+                    0 => 2,
+                    _ => 1,
+                };
+                for dz in -radius..=radius {
+                    for dx in -radius..=radius {
+                        if radius >= 2 && dx.abs() == radius && dz.abs() == radius {
+                            continue;
+                        }
+                        put(x + dx, top + dy, z + dz, leaves, false);
+                    }
+                }
+            }
+        }
         TreeKind::Spruce => {
             let trunk = 6 + (h & 3) as i32 % 3;
             let top = ground + trunk;
@@ -470,13 +977,95 @@ fn build_tree(
             }
             for step in 0..=trunk - 2 {
                 let y = top + 1 - step;
-                let radius = ((step + 1) / 2).min(3);
+                let radius: i32 = ((step + 1) / 2).min(3);
                 for dz in -radius..=radius {
                     for dx in -radius..=radius {
                         if radius >= 2 && dx.abs() == radius && dz.abs() == radius {
                             continue;
                         }
                         put(x + dx, y, z + dz, leaves, false);
+                    }
+                }
+            }
+        }
+        TreeKind::Jungle => {
+            let trunk = 8 + ((h >> 3) & 7) as i32 % 6;
+            let top = ground + trunk;
+            for y in ground + 1..=top {
+                put(x, y, z, log, true);
+            }
+            for (dy, radius) in [(-2_i32, 3_i32), (-1, 3), (0, 2), (1, 1)] {
+                for dz in -radius..=radius {
+                    for dx in -radius..=radius {
+                        if radius >= 3 && dx.abs() == radius && dz.abs() == radius {
+                            continue;
+                        }
+                        if radius == 2 && dx.abs() == 2 && dz.abs() == 2 && (h >> 33) & 1 == 0 {
+                            continue;
+                        }
+                        put(x + dx, top + dy, z + dz, leaves, false);
+                    }
+                }
+            }
+            // A smaller canopy partway up the trunk.
+            let mid = ground + trunk / 2 + 1;
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    if dx != 0 || dz != 0 {
+                        put(x + dx, mid, z + dz, leaves, false);
+                    }
+                }
+            }
+        }
+        TreeKind::Acacia => {
+            let straight = 3 + (h & 1) as i32;
+            let (dir_x, dir_z) = match (h >> 4) & 3 {
+                0 => (1, 0),
+                1 => (-1, 0),
+                2 => (0, 1),
+                _ => (0, -1),
+            };
+            let (mut cx, mut cz) = (x, z);
+            let mut cy = ground;
+            for _ in 0..straight {
+                cy += 1;
+                put(cx, cy, cz, log, true);
+            }
+            for _ in 0..2 {
+                cy += 1;
+                cx += dir_x;
+                cz += dir_z;
+                put(cx, cy, cz, log, true);
+            }
+            for (dy, radius) in [(0_i32, 2_i32), (1, 1)] {
+                for dz in -radius..=radius {
+                    for dx in -radius..=radius {
+                        if radius == 2 && dx.abs() == 2 && dz.abs() == 2 {
+                            continue;
+                        }
+                        put(cx + dx, cy + dy, cz + dz, leaves, false);
+                    }
+                }
+            }
+        }
+        TreeKind::DarkOak => {
+            let trunk = 6 + (h & 1) as i32 * 2;
+            let top = ground + trunk;
+            for dz in 0..=1 {
+                for dx in 0..=1 {
+                    for y in ground + 1..=top {
+                        put(x + dx, y, z + dz, log, true);
+                    }
+                }
+            }
+            for (dy, radius) in [(-1_i32, 3_i32), (0, 3), (1, 2), (2, 1)] {
+                for dz in 1 - radius..=radius {
+                    for dx in 1 - radius..=radius {
+                        let (ax, az) = ((2 * dx - 1).abs(), (2 * dz - 1).abs());
+                        if ax + az > 2 * radius + 2 {
+                            continue;
+                        }
+                        put(x + dx, top + dy, z + dz, leaves, false);
                     }
                 }
             }

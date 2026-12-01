@@ -1730,7 +1730,7 @@ impl Sim<'_> {
         if self.inner.tick % RESCAN_INTERVAL != 1 {
             return;
         }
-        for dim in [Dimension::Overworld, Dimension::Nether] {
+        for dim in [Dimension::Overworld, Dimension::Nether, Dimension::End] {
             for pl in self.e.players.list_in(dim) {
                 let (pcx, pcz) = pl.chunk_pos();
                 for cx in pcx - 3..=pcx + 3 {

@@ -537,7 +537,9 @@ async fn handle_play(
         .ensure_ticker_in(Dimension::Overworld, world.clone(), players.clone());
     crate::furnace::FurnaceStore::shared(&world.dim_root(Dimension::Nether))
         .ensure_ticker_in(Dimension::Nether, world.clone(), players.clone());
-    for dim in [Dimension::Overworld, Dimension::Nether] {
+    crate::furnace::FurnaceStore::shared(&world.dim_root(Dimension::End))
+        .ensure_ticker_in(Dimension::End, world.clone(), players.clone());
+    for dim in [Dimension::Overworld, Dimension::Nether, Dimension::End] {
         crate::brewing::BrewingStore::shared(&world.dim_root(dim)).ensure_ticker_in(
             dim,
             world.clone(),
@@ -1261,6 +1263,59 @@ async fn handle_play(
                             game_sync = GameSync::new();
                         }
                     }
+                    if state.health > 0.0
+                        && pending_teleport.is_none()
+                        && matches!(state.dimension, Dimension::Overworld | Dimension::End)
+                        && crate::end_portal::player_in_end_portal(
+                            &world,
+                            state.dimension,
+                            state.x,
+                            state.y,
+                            state.z,
+                        )
+                    {
+                        if let Some(head) = sleeping_bed.take() {
+                            sleep_ticks = 0;
+                            crate::beds::set_bed_occupied(&world, &players, head, false);
+                            players.set_sleeping(entity_id, None);
+                        }
+                        containers.close(&mut state.inventory);
+                        let (dest_dim, dest_pos, created) = if state.dimension == Dimension::End {
+                            (Dimension::Overworld, overworld_return_pos(&world, &state), Vec::new())
+                        } else {
+                            let w = world.clone();
+                            let created = tokio::task::spawn_blocking(move || {
+                                crate::end_portal::ensure_arrival_platform(&w)
+                            })
+                            .await
+                            .map_err(WorldError::from)?;
+                            (Dimension::End, crate::end::ARRIVAL_POS, created)
+                        };
+                        state.yaw = if dest_dim == Dimension::End { 90.0 } else { state.yaw };
+                        finish_dimension_change(
+                            transport,
+                            &world,
+                            &players,
+                            &game,
+                            &mut login,
+                            &mut state,
+                            &mut containers,
+                            entity_id,
+                            dest_dim,
+                            dest_pos,
+                            &created,
+                            view_distance,
+                            &mut loaded_chunks,
+                            next_teleport,
+                        )
+                        .await?;
+                        portal_tracker.reset();
+                        pending_teleport = Some(next_teleport);
+                        next_teleport = next_teleport.wrapping_add(1).max(1);
+                        fall_distance = 0.0;
+                        active_dig = None;
+                        game_sync = GameSync::new();
+                    }
                     if let Some(head) = sleeping_bed {
                         let level_now = game.snapshot();
                         let still_valid = state.health > 0.0
@@ -1858,6 +1913,67 @@ async fn handle_play(
                                 crate::beds::SleepAttempt::NotABed => {}
                             }
                         }
+                        // Eye of ender on an end portal frame.
+                        if place.hand == 0
+                            && !place.world_border_hit
+                            && state.inventory.selected_slot().item_id == crate::end_portal::ITEM_ENDER_EYE
+                            && (f64::from(place.x) + 0.5 - state.x).powi(2)
+                                + (f64::from(place.y) + 0.5 - state.y).powi(2)
+                                + (f64::from(place.z) + 0.5 - state.z).powi(2)
+                                <= 36.0
+                        {
+                            if let Some(insert) = crate::end_portal::try_insert_eye(
+                                &world,
+                                state.dimension,
+                                place.x,
+                                place.y,
+                                place.z,
+                            ) {
+                                transport
+                                    .write_frame(
+                                        play::SERVER_ACKNOWLEDGE_DIGGING_ID,
+                                        &play::encode_sequence(place.sequence),
+                                    )
+                                    .await?;
+                                for &(bx, by, bz, bstate) in &insert.changes {
+                                    transport
+                                        .write_frame(
+                                            play::SERVER_BLOCK_CHANGE_ID,
+                                            &play::encode_block_change(bx, by, bz, bstate),
+                                        )
+                                        .await?;
+                                }
+                                players.broadcast_block_changes_in(state.dimension, &insert.changes, Some(entity_id));
+                                let pos = [f64::from(place.x) + 0.5, f64::from(place.y) + 0.5, f64::from(place.z) + 0.5];
+                                crate::sounds::play_at_in(
+                                    &players,
+                                    state.dimension,
+                                    "minecraft:block.end_portal_frame.fill",
+                                    crate::sounds::SoundCategory::Blocks,
+                                    pos,
+                                    1.0,
+                                    1.0,
+                                    None,
+                                );
+                                if insert.portal_created {
+                                    crate::sounds::play_at_in(
+                                        &players,
+                                        state.dimension,
+                                        "minecraft:block.end_portal.spawn",
+                                        crate::sounds::SoundCategory::Blocks,
+                                        pos,
+                                        1.0,
+                                        1.0,
+                                        None,
+                                    );
+                                }
+                                if state.game_mode != 1 {
+                                    state.inventory.selected_slot_mut().shrink(1);
+                                    sync_inventory_slot(transport, &state, state.inventory.selected_index()).await?;
+                                }
+                                continue;
+                            }
+                        }
                         // Flint and steel / fire charge: light Nether portal or place fire.
                         let held_id = state.inventory.selected_slot().item_id;
                         if place.hand == 0
@@ -2140,6 +2256,30 @@ async fn handle_play(
                             && !interaction.start_eating(&state)
                             && !interaction.start_bow(&state)
                         {
+                            if state.inventory.selected_slot().item_id == crate::end_portal::ITEM_ENDER_EYE
+                                && state.dimension == Dimension::Overworld
+                            {
+                                if let Some(target) = crate::stronghold::eye_target(state.x, state.z) {
+                                    let origin = [state.x, state.y + 1.62 - 0.1, state.z];
+                                    let survive = rand::Rng::gen_range(&mut rand::thread_rng(), 0..5) > 0;
+                                    entities.spawn_eye_of_ender(state.dimension, origin, target, survive);
+                                    crate::sounds::play_at_in(
+                                        &players,
+                                        state.dimension,
+                                        "minecraft:entity.ender_eye.launch",
+                                        crate::sounds::SoundCategory::Neutral,
+                                        origin,
+                                        1.0,
+                                        1.0,
+                                        None,
+                                    );
+                                    if state.game_mode != 1 {
+                                        state.inventory.selected_slot_mut().shrink(1);
+                                        sync_inventory_slot(transport, &state, state.inventory.selected_index()).await?;
+                                    }
+                                }
+                                continue;
+                            }
                             let held_potion = state.inventory.selected_slot().potion();
                             if let Some((kind, changed_slot)) = crate::projectiles::consume_thrown_item(
                                 &mut state.inventory,
@@ -2372,20 +2512,57 @@ async fn handle_dimension_transfer(
     })
     .await
     .map_err(WorldError::from)??;
+    finish_dimension_change(
+        transport,
+        world,
+        players,
+        game,
+        login,
+        state,
+        containers,
+        entity_id,
+        dest.dimension,
+        dest.pos,
+        &dest.created_blocks,
+        view_distance,
+        loaded_chunks,
+        teleport_id,
+    )
+    .await
+}
 
-    if !dest.created_blocks.is_empty() {
-        players.broadcast_block_changes_in(dest.dimension, &dest.created_blocks, None);
+/// Moves a player to `dest_dim` at `dest_pos`: Respawn packet, state resync,
+/// teleport and chunk reload. Shared by Nether portals and the End portals.
+#[allow(clippy::too_many_arguments)]
+async fn finish_dimension_change(
+    transport: &mut ServerTransport,
+    world: &Arc<World>,
+    players: &PlayerRegistry,
+    game: &GameState,
+    login: &mut PlayLogin,
+    state: &mut PlayerState,
+    containers: &mut container::Session,
+    entity_id: i32,
+    dest_dim: Dimension,
+    dest_pos: [f64; 3],
+    created_blocks: &[(i32, i32, i32, u32)],
+    view_distance: u8,
+    loaded_chunks: &mut HashSet<(i32, i32)>,
+    teleport_id: i32,
+) -> Result<(), ConnectionError> {
+    if !created_blocks.is_empty() {
+        players.broadcast_block_changes_in(dest_dim, created_blocks, None);
     }
 
-    state.dimension = dest.dimension;
-    state.x = dest.pos[0];
-    state.y = dest.pos[1];
-    state.z = dest.pos[2];
-    containers.set_dimension_root(&world.dim_root(dest.dimension));
+    state.dimension = dest_dim;
+    state.x = dest_pos[0];
+    state.y = dest_pos[1];
+    state.z = dest_pos[2];
+    containers.set_dimension_root(&world.dim_root(dest_dim));
 
-    login.dimension = dest.dimension.type_id();
-    login.dimension_name = dest.dimension.name().to_owned();
-    login.sea_level = dest.dimension.sea_level();
+    login.dimension = dest_dim.type_id();
+    login.dimension_name = dest_dim.name().to_owned();
+    login.sea_level = dest_dim.sea_level();
     login.game_mode = state.game_mode as i8;
 
     transport
@@ -2468,6 +2645,20 @@ async fn handle_dimension_transfer(
         .write_frame(play::SERVER_SOUND_EFFECT_ID, &sound_payload)
         .await?;
     Ok(())
+}
+
+/// Where a player leaving the End arrives: their valid bed, else the world spawn.
+fn overworld_return_pos(world: &Arc<World>, state: &PlayerState) -> [f64; 3] {
+    if let Some(head) = state.respawn_pos {
+        if state.respawn_forced {
+            return [f64::from(head.0) + 0.5, f64::from(head.1), f64::from(head.2) + 0.5];
+        }
+        if let Some(pos) = crate::beds::find_respawn_position(world, head) {
+            return pos;
+        }
+    }
+    let spawn = world.spawn_state();
+    [spawn.x, spawn.y, spawn.z]
 }
 
 #[allow(clippy::too_many_arguments)]

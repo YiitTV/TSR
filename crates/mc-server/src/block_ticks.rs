@@ -76,7 +76,7 @@ impl FluidKind {
         match (self, dim) {
             (FluidKind::Water, _) => 1,
             (FluidKind::Lava, Dimension::Nether) => 1,
-            (FluidKind::Lava, Dimension::Overworld) => 2,
+            (FluidKind::Lava, Dimension::Overworld | Dimension::End) => 2,
         }
     }
 
@@ -88,7 +88,7 @@ impl FluidKind {
         match (self, dim) {
             (FluidKind::Water, _) => WATER_TICK_DELAY,
             (FluidKind::Lava, Dimension::Nether) => NETHER_LAVA_TICK_DELAY,
-            (FluidKind::Lava, Dimension::Overworld) => LAVA_TICK_DELAY,
+            (FluidKind::Lava, Dimension::Overworld | Dimension::End) => LAVA_TICK_DELAY,
         }
     }
 
@@ -101,7 +101,7 @@ impl FluidKind {
         match (self, dim) {
             (FluidKind::Water, _) => 4,
             (FluidKind::Lava, Dimension::Nether) => 4,
-            (FluidKind::Lava, Dimension::Overworld) => 2,
+            (FluidKind::Lava, Dimension::Overworld | Dimension::End) => 2,
         }
     }
 
@@ -447,10 +447,12 @@ impl BlockTickManager {
 
         let mut changed_overworld: Vec<(i32, i32, i32, u32)> = Vec::new();
         let mut changed_nether: Vec<(i32, i32, i32, u32)> = Vec::new();
+        let mut changed_end: Vec<(i32, i32, i32, u32)> = Vec::new();
         for (dim, (x, y, z)) in due_positions {
             let buf = match dim {
                 Dimension::Overworld => &mut changed_overworld,
                 Dimension::Nether => &mut changed_nether,
+                Dimension::End => &mut changed_end,
             };
             self.process_position(dim, x, y, z, buf);
         }
@@ -461,6 +463,10 @@ impl BlockTickManager {
         if !changed_nether.is_empty() {
             self.players
                 .broadcast_block_changes_in(Dimension::Nether, &changed_nether, None);
+        }
+        if !changed_end.is_empty() {
+            self.players
+                .broadcast_block_changes_in(Dimension::End, &changed_end, None);
         }
     }
 

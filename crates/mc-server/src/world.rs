@@ -32,6 +32,7 @@ pub enum Dimension {
     #[default]
     Overworld,
     Nether,
+    End,
 }
 
 impl Dimension {
@@ -39,6 +40,7 @@ impl Dimension {
         match self {
             Self::Overworld => 0,
             Self::Nether => 1,
+            Self::End => 2,
         }
     }
 
@@ -46,6 +48,7 @@ impl Dimension {
         match id {
             0 => Some(Self::Overworld),
             1 => Some(Self::Nether),
+            2 => Some(Self::End),
             _ => None,
         }
     }
@@ -55,6 +58,7 @@ impl Dimension {
         match self {
             Self::Overworld => mc_protocol::registries::OVERWORLD_DIMENSION_TYPE_ID,
             Self::Nether => mc_protocol::registries::NETHER_DIMENSION_TYPE_ID,
+            Self::End => mc_protocol::registries::END_DIMENSION_TYPE_ID,
         }
     }
 
@@ -62,6 +66,7 @@ impl Dimension {
         match self {
             Self::Overworld => "minecraft:overworld",
             Self::Nether => "minecraft:the_nether",
+            Self::End => "minecraft:the_end",
         }
     }
 
@@ -69,6 +74,7 @@ impl Dimension {
         match self {
             Self::Overworld => terrain::MIN_Y,
             Self::Nether => nether::MIN_Y,
+            Self::End => crate::end::MIN_Y,
         }
     }
 
@@ -77,6 +83,7 @@ impl Dimension {
         match self {
             Self::Overworld => 320,
             Self::Nether => nether::MAX_Y,
+            Self::End => crate::end::MAX_Y,
         }
     }
 
@@ -84,6 +91,7 @@ impl Dimension {
         match self {
             Self::Overworld => terrain::SEA_LEVEL,
             Self::Nether => nether::LAVA_SEA_Y + 1,
+            Self::End => crate::end::SEA_LEVEL,
         }
     }
 
@@ -91,11 +99,15 @@ impl Dimension {
         matches!(self, Self::Nether)
     }
 
+    pub const fn is_end(self) -> bool {
+        matches!(self, Self::End)
+    }
+
     #[allow(dead_code)]
     pub const fn opposite(self) -> Self {
         match self {
             Self::Overworld => Self::Nether,
-            Self::Nether => Self::Overworld,
+            Self::Nether | Self::End => Self::Overworld,
         }
     }
 }
@@ -322,6 +334,7 @@ pub struct World {
     spawn: RwLock<PlayerState>,
     changes: RwLock<WorldChanges>,
     nether_changes: RwLock<WorldChanges>,
+    end_changes: RwLock<WorldChanges>,
     storage_lock: Mutex<()>,
     on_block_change: RwLock<Option<BlockChangeHook>>,
     lighting: crate::lighting::LightEngine,
@@ -336,13 +349,17 @@ impl World {
         fs::create_dir_all(config.path.join("chunks"))?;
         let nether_root = config.path.join("DIM-1");
         fs::create_dir_all(nether_root.join("chunks"))?;
+        let end_root = config.path.join("DIM1");
+        fs::create_dir_all(end_root.join("chunks"))?;
         let changes = load_all_changes(&config.path, Dimension::Overworld)?;
+        let end_changes = load_all_changes(&end_root, Dimension::End)?;
         let nether_changes = load_all_changes(&nether_root, Dimension::Nether)?;
         Ok(Self {
             root: config.path,
             spawn: RwLock::new(spawn),
             changes: RwLock::new(changes),
             nether_changes: RwLock::new(nether_changes),
+            end_changes: RwLock::new(end_changes),
             storage_lock: Mutex::new(()),
             on_block_change: RwLock::new(None),
             lighting: crate::lighting::LightEngine::new(),
@@ -355,6 +372,7 @@ impl World {
         match dim {
             Dimension::Overworld => self.root.clone(),
             Dimension::Nether => self.root.join("DIM-1"),
+            Dimension::End => self.root.join("DIM1"),
         }
     }
 
@@ -362,6 +380,7 @@ impl World {
         match dim {
             Dimension::Overworld => &self.changes,
             Dimension::Nether => &self.nether_changes,
+            Dimension::End => &self.end_changes,
         }
     }
 
@@ -820,6 +839,7 @@ fn generated_block_at(dim: Dimension, x: i32, y: i32, z: i32) -> u32 {
     match dim {
         Dimension::Overworld => terrain::block_at(x, y, z),
         Dimension::Nether => nether::block_at(x, y, z),
+        Dimension::End => crate::end::block_at(x, y, z),
     }
 }
 

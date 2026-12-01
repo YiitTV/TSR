@@ -32,6 +32,8 @@ pub const ENTITY_TYPE_PIG: i32 = 100;
 pub const ENTITY_TYPE_SHEEP: i32 = 111;
 pub const ENTITY_TYPE_SKELETON: i32 = 115;
 pub const ENTITY_TYPE_SPIDER: i32 = 124;
+/// Entity type id of `minecraft:villager` (entities.json, 1.21.11).
+pub const ENTITY_TYPE_VILLAGER: i32 = 139;
 pub const ENTITY_TYPE_ZOMBIE: i32 = 150;
 
 /// `LivingEntity` health metadata index (serializer 3 = float).
@@ -117,6 +119,9 @@ pub enum MobKind {
     WitherSkeleton,
     Piglin,
     Hoglin,
+    Villager,
+    // End mobs (see `end_mobs`).
+    Enderman,
 }
 
 impl MobKind {
@@ -136,6 +141,8 @@ impl MobKind {
         MobKind::WitherSkeleton,
         MobKind::Piglin,
         MobKind::Hoglin,
+        MobKind::Villager,
+        MobKind::Enderman,
     ];
 
     pub const PASSIVE: &'static [MobKind] = &[
@@ -172,6 +179,8 @@ impl MobKind {
             "wither_skeleton" => Some(Self::WitherSkeleton),
             "piglin" => Some(Self::Piglin),
             "hoglin" => Some(Self::Hoglin),
+            "villager" => Some(Self::Villager),
+            "enderman" => Some(Self::Enderman),
             _ => None,
         }
     }
@@ -193,6 +202,8 @@ impl MobKind {
             Self::WitherSkeleton => "wither_skeleton",
             Self::Piglin => "piglin",
             Self::Hoglin => "hoglin",
+            Self::Villager => "villager",
+            Self::Enderman => "enderman",
         }
     }
 
@@ -213,6 +224,8 @@ impl MobKind {
             Self::WitherSkeleton => "Wither Skeleton",
             Self::Piglin => "Piglin",
             Self::Hoglin => "Hoglin",
+            Self::Villager => "Villager",
+            Self::Enderman => "Enderman",
         }
     }
 
@@ -233,6 +246,8 @@ impl MobKind {
             Self::WitherSkeleton => nether_mobs::ENTITY_TYPE_WITHER_SKELETON,
             Self::Piglin => nether_mobs::ENTITY_TYPE_PIGLIN,
             Self::Hoglin => nether_mobs::ENTITY_TYPE_HOGLIN,
+            Self::Villager => ENTITY_TYPE_VILLAGER,
+            Self::Enderman => crate::end_mobs::ENTITY_TYPE_ENDERMAN,
         }
     }
 
@@ -250,6 +265,8 @@ impl MobKind {
             Self::MagmaCube => 0.52,
             Self::WitherSkeleton => 0.7,
             Self::Hoglin => 1.3964844,
+            Self::Villager => 0.6,
+            Self::Enderman => 0.6,
         }
     }
 
@@ -270,6 +287,8 @@ impl MobKind {
             Self::MagmaCube => 0.52,
             Self::WitherSkeleton => 2.4,
             Self::Hoglin => 1.4,
+            Self::Villager => 1.95,
+            Self::Enderman => 2.9,
         }
     }
 
@@ -290,6 +309,8 @@ impl MobKind {
             Self::MagmaCube => 1.0,
             Self::Piglin => 16.0,
             Self::Hoglin => 40.0,
+            Self::Villager => 20.0,
+            Self::Enderman => 40.0,
         }
     }
 
@@ -307,6 +328,7 @@ impl MobKind {
                 | Self::WitherSkeleton
                 | Self::Piglin
                 | Self::Hoglin
+                | Self::Enderman
         )
     }
 
@@ -332,6 +354,8 @@ impl MobKind {
             Self::MagmaCube => 0.11,
             Self::WitherSkeleton => 0.12,
             Self::Hoglin => 0.14,
+            Self::Villager => 0.08,
+            Self::Enderman => 0.15,
         }
     }
 
@@ -348,6 +372,7 @@ impl MobKind {
             Self::ZombifiedPiglin | Self::Piglin => 5.0,
             Self::WitherSkeleton => 8.0,
             Self::Hoglin => 6.0,
+            Self::Enderman => 7.0,
             _ => 0.0,
         }
     }
@@ -403,6 +428,8 @@ pub struct MobState {
     pub size: u8,
     /// Nether mob AI state (anger, flying, volleys, hops).
     pub nether: nether_mobs::NetherMobState,
+    /// Enderman state (stare provocation, teleport requests).
+    pub end: crate::end_mobs::EndMobState,
 }
 
 impl MobState {
@@ -420,11 +447,16 @@ impl MobState {
             wool_color: 0,
             size: if kind == MobKind::MagmaCube { nether_mobs::DEFAULT_MAGMA_SIZE } else { 1 },
             nether: Default::default(),
+            end: Default::default(),
         }
     }
 
     /// Reacts to taking non-lethal damage.
     pub fn on_hurt(&mut self, rng: &mut impl Rng) {
+        if self.kind == MobKind::Enderman && self.end.angry_at.is_none() && rng.gen_ratio(9, 10) {
+            // Hurt by something other than a provoking player: blink away.
+            self.end.teleport = Some(crate::end_mobs::TeleportRequest::Random);
+        }
         if self.kind.is_passive() {
             self.panic_ticks = PANIC_DURATION_TICKS;
             self.move_yaw = rng.gen_range(-180.0_f32..180.0_f32);
@@ -457,6 +489,7 @@ pub fn encode_mob_spawn_metadata(id: i32, mob: &MobState, health: f32) -> Vec<u8
         writer.put_varint(1);
     }
     nether_mobs::put_spawn_metadata(&mut writer, mob);
+    crate::end_mobs::put_spawn_metadata(&mut writer, mob);
     writer.put_u8(0xff);
     writer.into_inner()
 }
@@ -531,6 +564,9 @@ pub fn roll_loot(kind: MobKind, rng: &mut impl Rng) -> Vec<ItemStack> {
         }
         MobKind::Creeper => {
             push(ITEM_GUNPOWDER, 0, 2);
+        }
+        MobKind::Enderman => {
+            push(crate::end_mobs::ITEM_ENDER_PEARL, 0, 1);
         }
         _ => {}
     }
@@ -644,6 +680,19 @@ pub fn step_mob_ai_with_world(
     mob.attack_cooldown = mob.attack_cooldown.saturating_sub(1);
 
     if let Some(outcome) = nether_mobs::step_nether_ai(
+        mob,
+        mob_id,
+        pos,
+        current_yaw,
+        players,
+        difficulty,
+        blocked_horizontally,
+        solid,
+        rng,
+    ) {
+        return outcome;
+    }
+    if let Some(outcome) = crate::end_mobs::step_end_ai(
         mob,
         mob_id,
         pos,
@@ -1248,6 +1297,11 @@ pub fn plan_natural_spawns(
             if world.block_state_sync(x, surface_y, z).ok() != Some(blocks::GRASS_BLOCK) {
                 continue;
             }
+            // Biome rules: none in deserts/oceans/rivers, more on plains and forests.
+            let weight = terrain::biome_at(x, z).passive_spawn_weight();
+            if weight == 0 || rng.gen_range(0..3_u32) >= weight {
+                continue;
+            }
             let foot_y = surface_y + 1;
             if !is_clear_for_mob(world, x, foot_y, z, kind.height()) {
                 continue;
@@ -1299,7 +1353,11 @@ pub fn plan_natural_spawns(
                 if is_fluid_state(ground) || is_leaves_state(ground) {
                     continue;
                 }
-                let kind = MobKind::HOSTILE[rng.gen_range(0..MobKind::HOSTILE.len())];
+                let kind = if rng.gen_ratio(1, 25) {
+                    MobKind::Enderman
+                } else {
+                    MobKind::HOSTILE[rng.gen_range(0..MobKind::HOSTILE.len())]
+                };
                 let foot_y = surface_y + 1;
                 if !is_clear_for_mob(world, x, foot_y, z, kind.height()) {
                     continue;

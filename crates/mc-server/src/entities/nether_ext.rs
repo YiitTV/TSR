@@ -77,6 +77,17 @@ impl EntityManager {
     /// [`nether_mobs::ANGER_ALERT_RADIUS`] hostile to `attacker_id`. Returns how
     /// many piglins were angered (0 when the target is not a zombified piglin).
     pub fn provoke(&self, target_id: i32, attacker_id: i32) -> usize {
+        {
+            // Endermen turn on whoever hits them.
+            let mut inner = self.lock();
+            if let Some(Entity { kind: EntityKind::Mob(mob), .. }) = inner.entities.get_mut(&target_id) {
+                if mob.kind == MobKind::Enderman && self.players.find_by_entity(attacker_id).is_some() {
+                    mob.end.anger_at(attacker_id);
+                    mob.end.teleport = None;
+                    return 1;
+                }
+            }
+        }
         let mut inner = self.lock();
         let Some(target) = inner.entities.get(&target_id) else {
             return 0;

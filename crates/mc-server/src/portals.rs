@@ -333,6 +333,7 @@ pub fn scale_coords(from: Dimension, x: f64, z: f64) -> (Dimension, f64, f64) {
     let (to, sx, sz) = match from {
         Dimension::Overworld => (Dimension::Nether, x / 8.0, z / 8.0),
         Dimension::Nether => (Dimension::Overworld, x * 8.0, z * 8.0),
+        Dimension::End => (Dimension::Overworld, x, z),
     };
     (
         to,
@@ -344,7 +345,7 @@ pub fn scale_coords(from: Dimension, x: f64, z: f64) -> (Dimension, f64, f64) {
 pub const fn search_radius_for(dest: Dimension) -> i32 {
     match dest {
         Dimension::Nether => NETHER_SEARCH_RADIUS,
-        Dimension::Overworld => OVERWORLD_SEARCH_RADIUS,
+        Dimension::Overworld | Dimension::End => OVERWORLD_SEARCH_RADIUS,
     }
 }
 
@@ -518,7 +519,7 @@ fn find_safe_build_origin(
             }
             (tx, preferred_y.clamp(36, 108), tz)
         }
-        Dimension::Overworld => {
+        Dimension::Overworld | Dimension::End => {
             for r in 0..=16_i32 {
                 for dz in -r..=r {
                     for dx in -r..=r {
@@ -567,7 +568,7 @@ pub fn resolve_or_create_destination(
     let target_z = sz.floor() as i32;
     let target_y = match dest_dim {
         Dimension::Nether => (y.floor() as i32).clamp(nether::LAVA_SEA_Y + 2, 118),
-        Dimension::Overworld => (y.floor() as i32).clamp(terrain::MIN_Y + 5, 310),
+        Dimension::Overworld | Dimension::End => (y.floor() as i32).clamp(terrain::MIN_Y + 5, 310),
     };
 
     if let Some(pos) = find_existing_portal(world, dest_dim, target_x, target_y, target_z) {

@@ -439,6 +439,7 @@ pub fn hurt_entity(entities: &EntityManager, id: i32, amount: f32, now: u64) -> 
             | EntityKind::FallingBlock { .. }
             | EntityKind::Projectile(_)
             | EntityKind::Fireball(_)
+            | EntityKind::End(_)
             | EntityKind::ExperienceOrb { .. }
     ) || entities.is_dying(id)
     {
@@ -557,6 +558,17 @@ pub fn handle_attack(
         // Hitting a ghast fireball sends it back along the player's look direction.
         let look = crate::projectiles::look_direction(state.yaw, state.pitch);
         if !entities.deflect_fireball(target, entity_id, name, look, eye) {
+            return false;
+        }
+    } else if let Some(result) = entities.attack_end_entity(
+        eye,
+        creative,
+        target,
+        outcome.damage + crate::enchant::melee_bonus(&weapon, crate::enchant::MobTag::None) * cooldown,
+        Attacker { id: entity_id, name: name.to_string(), pos: origin },
+    ) {
+        // Ender dragon parts and end crystals.
+        if !result.accepted {
             return false;
         }
     } else if let Some(entity) = entities.get(target) {

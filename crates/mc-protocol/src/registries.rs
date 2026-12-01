@@ -25,6 +25,14 @@ pub const PLAINS_BIOME_ID: i32 = 40;
 pub const OVERWORLD_DIMENSION_TYPE_ID: i32 = 0;
 /// Network id of `minecraft:the_nether` in the dimension_type registry.
 pub const NETHER_DIMENSION_TYPE_ID: i32 = 3;
+/// Network id of `minecraft:the_end` in the dimension_type registry.
+pub const END_DIMENSION_TYPE_ID: i32 = 2;
+/// Network id of `minecraft:the_end` in the biome registry.
+pub const THE_END_BIOME_ID: i32 = 56;
+/// Network id of `minecraft:end_highlands` in the biome registry.
+pub const END_HIGHLANDS_BIOME_ID: i32 = 17;
+/// Network id of `minecraft:small_end_islands` in the biome registry.
+pub const SMALL_END_ISLANDS_BIOME_ID: i32 = 44;
 
 pub const SYNCED_REGISTRIES: &[(&str, &[&str])] = &[
     (
@@ -556,6 +564,10 @@ mod tests {
             .1;
         assert_eq!(biomes[PLAINS_BIOME_ID as usize], "minecraft:plains");
         assert_eq!(biomes[NETHER_WASTES_BIOME_ID as usize], "minecraft:nether_wastes");
+        assert_eq!(biomes[THE_END_BIOME_ID as usize], "minecraft:the_end");
+        assert_eq!(biomes[END_HIGHLANDS_BIOME_ID as usize], "minecraft:end_highlands");
+        assert_eq!(biomes[SMALL_END_ISLANDS_BIOME_ID as usize], "minecraft:small_end_islands");
+        assert_eq!(dimension_types[END_DIMENSION_TYPE_ID as usize], "minecraft:the_end");
     }
 
     #[test]

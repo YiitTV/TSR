@@ -52,7 +52,9 @@ use crate::{
     world::{Dimension, World},
 };
 
+mod end_ext;
 mod nether_ext;
+mod structure_ext;
 
 pub const SERVER_ENTITY_VELOCITY_ID: i32 = 0x63;
 pub const SERVER_TAKE_ITEM_ENTITY_ID: i32 = 0x7a;
@@ -103,6 +105,8 @@ pub enum EntityKind {
     },
     /// Ghast large fireball / blaze small fireball (see `nether_mobs`).
     Fireball(nether_mobs::FireballState),
+    /// Ender dragon, end crystal and eye of ender (see `end_dragon`).
+    End(crate::end_dragon::EndEntity),
 }
 
 impl EntityKind {
@@ -114,6 +118,7 @@ impl EntityKind {
             EntityKind::Projectile(proj) => proj.kind.type_id(),
             EntityKind::ExperienceOrb { .. } => experience::EXPERIENCE_ORB_ENTITY_TYPE,
             EntityKind::Fireball(fb) => fb.type_id(),
+            EntityKind::End(e) => e.type_id(),
         }
     }
 
@@ -134,6 +139,7 @@ impl EntityKind {
             EntityKind::Projectile(proj) => proj.kind.half_width(),
             EntityKind::ExperienceOrb { .. } => experience::ORB_HALF_WIDTH,
             EntityKind::Fireball(fb) => fb.half_width(),
+            EntityKind::End(e) => e.half_width(),
         }
     }
 
@@ -145,6 +151,7 @@ impl EntityKind {
             EntityKind::Projectile(proj) => proj.kind.height(),
             EntityKind::ExperienceOrb { .. } => experience::ORB_HEIGHT,
             EntityKind::Fireball(fb) => fb.height(),
+            EntityKind::End(e) => e.height(),
         }
     }
 
@@ -152,6 +159,7 @@ impl EntityKind {
         match self {
             EntityKind::Item { .. } => DEFAULT_ITEM_HEALTH,
             EntityKind::Mob(mob) => mob.max_health(),
+            EntityKind::End(e) => e.max_health(),
             EntityKind::FallingBlock { .. }
             | EntityKind::Projectile(_)
             | EntityKind::Fireball(_)
@@ -175,6 +183,7 @@ impl EntityKind {
             },
             EntityKind::ExperienceOrb { .. } => "experience_orb",
             EntityKind::Fireball(fb) => fb.type_name(),
+            EntityKind::End(e) => e.type_name(),
         }
     }
 
@@ -194,6 +203,7 @@ impl EntityKind {
             },
             EntityKind::ExperienceOrb { .. } => "Experience Orb",
             EntityKind::Fireball(fb) => fb.display_name(),
+            EntityKind::End(e) => e.display_name(),
         }
     }
 
@@ -275,6 +285,8 @@ pub struct EntityManager {
     pub(crate) hurt: Mutex<std::collections::HashMap<i32, crate::combat::Invulnerability>>,
     /// Blaze spawner timers keyed by spawner block position (Nether).
     spawner_timers: Mutex<std::collections::HashMap<[i32; 3], nether_mobs::SpawnerTimer>>,
+    /// Ender dragon fight state, boss bar viewers (see `end_ext`).
+    end: Mutex<end_ext::EndRuntime>,
 }
 
 // ---------------------------------------------------------------------------
@@ -617,6 +629,7 @@ impl EntityManager {
         world: Arc<World>,
         game: Arc<GameState>,
     ) -> Arc<Self> {
+        let world_for_end = world.dim_root(Dimension::End);
         let manager = Arc::new(Self {
             players,
             world,
@@ -624,6 +637,7 @@ impl EntityManager {
             inner: Mutex::new(Inner::default()),
             hurt: Mutex::new(std::collections::HashMap::new()),
             spawner_timers: Mutex::new(std::collections::HashMap::new()),
+            end: Mutex::new(end_ext::EndRuntime::load(&world_for_end)),
         });
         if let Err(error) = manager.load_persisted() {
             tracing::warn!(%error, "could not load persisted entities");
@@ -723,6 +737,7 @@ impl EntityManager {
                         EntityKind::FallingBlock { .. }
                         | EntityKind::Projectile(_)
                         | EntityKind::Fireball(_)
+                        | EntityKind::End(_)
                         | EntityKind::ExperienceOrb { .. } => return None,
                     };
                     Some(crate::entity_store::PersistedEntity {
@@ -1219,6 +1234,7 @@ impl EntityManager {
                 EntityKind::FallingBlock { .. }
                 | EntityKind::Projectile(_)
                 | EntityKind::Fireball(_)
+                | EntityKind::End(_)
                 | EntityKind::ExperienceOrb { .. } => return false,
             }
         };
@@ -1486,10 +1502,19 @@ impl EntityManager {
             .filter(|p| p.dimension == Dimension::Nether)
             .cloned()
             .collect();
+        let end_players: Vec<_> = players
+            .iter()
+            .filter(|p| p.dimension == Dimension::End)
+            .cloned()
+            .collect();
+        if !end_players.is_empty() {
+            self.end_ensure_initialized();
+        }
         let players_for = |dim: Dimension| -> &[crate::players::PlayerSnapshot] {
             match dim {
                 Dimension::Overworld => &overworld_players,
                 Dimension::Nether => &nether_players,
+                Dimension::End => &end_players,
             }
         };
         let level = self.game.snapshot();
@@ -1504,6 +1529,11 @@ impl EntityManager {
         let solid_nether = |x: i32, y: i32, z: i32| {
             world
                 .block_state_sync_in(Dimension::Nether, x, y, z)
+                .is_ok_and(crate::blocks::is_solid)
+        };
+        let solid_end = |x: i32, y: i32, z: i32| {
+            world
+                .block_state_sync_in(Dimension::End, x, y, z)
                 .is_ok_and(crate::blocks::is_solid)
         };
 
@@ -1521,6 +1551,8 @@ impl EntityManager {
         let mut passive_count = 0_usize;
         let mut hostile_count = 0_usize;
         let mut nether_count = 0_usize;
+        let mut end_count = 0_usize;
+        let mut end_deferred = end_ext::EndDeferred::default();
         let now: u64;
 
         {
@@ -1536,6 +1568,7 @@ impl EntityManager {
             });
             let mut overworld_targets: Vec<TargetBox> = Vec::new();
             let mut nether_targets: Vec<TargetBox> = Vec::new();
+            let mut end_targets: Vec<TargetBox> = Vec::new();
             if has_flying_projectile {
                 for p in &players {
                     if p.game_mode != 3 {
@@ -1549,11 +1582,21 @@ impl EntityManager {
                         match p.dimension {
                             Dimension::Overworld => overworld_targets.push(target),
                             Dimension::Nether => nether_targets.push(target),
+                            Dimension::End => end_targets.push(target),
                         }
                     }
                 }
                 for e in inner.entities.values() {
                     if e.dying_ticks.is_none() {
+                        if let EntityKind::End(end) = &e.kind {
+                            for target in end_ext::projectile_targets(e.id, e.pos, end) {
+                                match e.dimension {
+                                    Dimension::Overworld => overworld_targets.push(target),
+                                    Dimension::Nether => nether_targets.push(target),
+                                    Dimension::End => end_targets.push(target),
+                                }
+                            }
+                        }
                         if let EntityKind::Mob(mob) = &e.kind {
                             let target = TargetBox {
                                 id: e.id,
@@ -1565,6 +1608,7 @@ impl EntityManager {
                             match e.dimension {
                                 Dimension::Overworld => overworld_targets.push(target),
                                 Dimension::Nether => nether_targets.push(target),
+                                Dimension::End => end_targets.push(target),
                             }
                         }
                     }
@@ -1587,6 +1631,7 @@ impl EntityManager {
                 let solid: &dyn Fn(i32, i32, i32) -> bool = match dim {
                     Dimension::Overworld => &solid_overworld,
                     Dimension::Nether => &solid_nether,
+                    Dimension::End => &solid_end,
                 };
                 match &mut entity.kind {
                     EntityKind::Item { pickup_delay, age, .. } => {
@@ -1629,6 +1674,8 @@ impl EntityManager {
                             } else {
                                 hostile_count += 1;
                             }
+                        } else if dim == Dimension::End {
+                            end_count += 1;
                         } else {
                             nether_count += 1;
                         }
@@ -1646,6 +1693,28 @@ impl EntityManager {
                         );
                         entity.yaw = outcome.yaw;
                         entity.pitch = outcome.pitch;
+                        if mob.kind == MobKind::Enderman {
+                            if let Some(meta) = crate::end_mobs::take_metadata_update(entity.id, mob) {
+                                for viewer in &entity.viewers {
+                                    self.players.send_to_entity(
+                                        *viewer,
+                                        Packet::new(play::SERVER_ENTITY_METADATA_ID, meta.clone()),
+                                    );
+                                }
+                            }
+                            if let Some((from, to)) = end_ext::enderman_post_step(
+                                &self.world,
+                                dim,
+                                &mut entity.pos,
+                                &mut entity.vel,
+                                mob,
+                                now.wrapping_add(entity.id as u64),
+                                level.weather.raining,
+                                &mut rng,
+                            ) {
+                                end_deferred.teleport_sounds.push((dim, from, to));
+                            }
+                        }
                         for launch in std::mem::take(&mut mob.nether.launches) {
                             fireball_launches.push((dim, launch));
                         }
@@ -1759,6 +1828,7 @@ impl EntityManager {
                         let targets = match dim {
                             Dimension::Overworld => &overworld_targets,
                             Dimension::Nether => &nether_targets,
+                            Dimension::End => &end_targets,
                         };
                         let outcome = projectiles::step_projectile(
                             proj,
@@ -1804,10 +1874,12 @@ impl EntityManager {
                             removals.push(entity.id);
                         }
                     }
+                    EntityKind::End(_) => {}
                     EntityKind::Fireball(fb) => {
                         let targets = match dim {
                             Dimension::Overworld => &overworld_targets,
                             Dimension::Nether => &nether_targets,
+                            Dimension::End => &end_targets,
                         };
                         let step = nether_mobs::step_fireball(
                             fb,
@@ -1864,6 +1936,7 @@ impl EntityManager {
                 self.remove_locked(&mut inner, id);
                 self.hurt.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             }
+            self.end_step_locked(&mut inner, &end_players, now, &mut end_deferred, &mut rng);
 
             // Merge identical nearby stacks and nearby experience orbs.
             if now % 2 == 0 {
@@ -1914,7 +1987,7 @@ impl EntityManager {
                 let is_mob = matches!(entity.kind, EntityKind::Mob(_));
                 let tracks_rotation = matches!(
                     entity.kind,
-                    EntityKind::Mob(_) | EntityKind::Projectile(_) | EntityKind::Fireball(_)
+                    EntityKind::Mob(_) | EntityKind::Projectile(_) | EntityKind::Fireball(_) | EntityKind::End(_)
                 );
                 let turned = tracks_rotation && (yaw_b != entity.sent_yaw || pitch_b != entity.sent_pitch);
                 let periodic = now - entity.last_sync >= SYNC_INTERVAL;
@@ -1995,10 +2068,13 @@ impl EntityManager {
             }
         }
 
+        self.end_dispatch(end_deferred, &end_players, now, &level, end_count);
+
         // Place or drop landed falling blocks outside the entity lock.
         if !landed_blocks.is_empty() {
             let mut placed_overworld = Vec::new();
             let mut placed_nether = Vec::new();
+            let mut placed_end = Vec::new();
             for (dim, pos, block_state, timed_out) in landed_blocks {
                 let bx = pos[0].floor() as i32;
                 let by = (pos[1] + 0.01).floor() as i32;
@@ -2019,6 +2095,7 @@ impl EntityManager {
                         match dim {
                             Dimension::Overworld => placed_overworld.push((bx, by, bz, block_state)),
                             Dimension::Nether => placed_nether.push((bx, by, bz, block_state)),
+                            Dimension::End => placed_end.push((bx, by, bz, block_state)),
                         }
                     }
                 } else if let Some(item_id) = crate::block_ticks::falling_block_drop_item(block_state) {
@@ -2032,6 +2109,10 @@ impl EntityManager {
             if !placed_nether.is_empty() {
                 self.players
                     .broadcast_block_changes_in(Dimension::Nether, &placed_nether, None);
+            }
+            if !placed_end.is_empty() {
+                self.players
+                    .broadcast_block_changes_in(Dimension::End, &placed_end, None);
             }
         }
 
@@ -2174,6 +2255,9 @@ impl EntityManager {
                     knockback,
                     critical,
                 } => {
+                    if self.end_projectile_hit(target_id, amount, shooter_id) {
+                        continue;
+                    }
                     let Some(target) = self.get(target_id) else {
                         continue;
                     };
@@ -2304,6 +2388,12 @@ impl EntityManager {
         for (kind, pos) in spawns {
             self.spawn_mob_in(Dimension::Overworld, kind, pos, false);
         }
+        // Villagers of generated villages and dungeon monster spawners.
+        self.run_structure_spawns(
+            &overworld_players,
+            now,
+            level.rules.do_mob_spawning() && difficulty != crate::game_state::Difficulty::Peaceful,
+        );
         // Nether mobs: natural spawning and blaze spawners only run for Nether players.
         if !nether_players.is_empty() {
             let do_spawning = level.rules.do_mob_spawning();
@@ -2539,6 +2629,7 @@ fn spawn_packets(entity: &Entity) -> Vec<Packet> {
             }
         }
         EntityKind::FallingBlock { .. } => {}
+        EntityKind::End(end) => packets.extend(end_ext::spawn_extra_packets(entity, end)),
         EntityKind::Fireball(_) => {
             packets.push(Packet::new(
                 SERVER_ENTITY_VELOCITY_ID,

@@ -92,6 +92,11 @@ impl ChestStore {
         }
     }
 
+    /// Folder holding `containers.bin` (also used for structure loot marks).
+    pub fn directory(&self) -> Option<&Path> {
+        self.path.parent()
+    }
+
     pub fn get(&self, pos: BlockPos) -> [ItemStack; CHEST_SIZE] {
         self.chests
             .lock()
@@ -1612,6 +1617,9 @@ impl Session {
             return Ok(false);
         };
         let pos = (place.x, place.y, place.z);
+        if kind == Kind::Chest && player.dimension == crate::world::Dimension::Overworld {
+            crate::loot::fill_generated_chest(&self.store, pos);
+        }
         let bookshelves = if kind == Kind::Enchanting {
             bookshelves_around(world, player.dimension, pos).await?
         } else {

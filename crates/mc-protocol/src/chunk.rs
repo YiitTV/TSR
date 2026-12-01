@@ -22,6 +22,12 @@ impl ChunkSection {
     }
 
     fn write_with_biome(&self, writer: &mut PacketWriter, biome_id: i32) {
+        self.write_blocks(writer);
+        writer.put_u8(0);
+        writer.put_varint(biome_id);
+    }
+
+    fn write_blocks(&self, writer: &mut PacketWriter) {
         let solid_count = self.blocks.iter().filter(|&&state| state != 0).count();
         writer.put_i16(solid_count as i16);
         let mut palette = Vec::new();
@@ -50,8 +56,6 @@ impl ChunkSection {
                 write_direct(writer, &self.blocks, GLOBAL_PALETTE_BITS);
             }
         }
-        writer.put_u8(0);
-        writer.put_varint(biome_id);
     }
 
     pub fn block(&self, x: usize, y: usize, z: usize) -> u32 {
@@ -79,6 +83,83 @@ pub fn encode_chunk_data_with_biome(sections: &[ChunkSection], biome_id: i32) ->
         section.write_with_biome(&mut writer, biome_id);
     }
     writer.into_inner()
+}
+
+/// Like [`encode_chunk_data_with_biome`] but with one biome per 4x4 column
+/// (`columns[z * 4 + x]`, registry ids), repeated through every section.
+pub fn encode_chunk_data_with_biome_columns(sections: &[ChunkSection], columns: &[u8; 16]) -> Vec<u8> {
+    let mut cells = [0_u8; 64];
+    for (index, cell) in cells.iter_mut().enumerate() {
+        *cell = columns[index & 15];
+    }
+    let mut writer = PacketWriter::new();
+    for section in sections {
+        section.write_blocks(&mut writer);
+        write_biome_container(&mut writer, &cells);
+    }
+    writer.into_inner()
+}
+
+/// Number of entries of the synced biome registry.
+fn biome_registry_len() -> usize {
+    crate::registries::SYNCED_REGISTRIES
+        .iter()
+        .find(|(id, _)| *id == "minecraft:worldgen/biome")
+        .map_or(64, |(_, entries)| entries.len())
+}
+
+/// Writes a 4x4x4 biome paletted container (`cells[(y << 4) | (z << 2) | x]`):
+/// a single value uses 0 bits, 2..=8 distinct values an indirect palette of
+/// 1..=3 bits, more the direct (registry-sized) encoding.
+pub fn write_biome_container(writer: &mut PacketWriter, cells: &[u8; 64]) {
+    let mut palette: Vec<u8> = Vec::new();
+    for &cell in cells {
+        if !palette.contains(&cell) {
+            palette.push(cell);
+        }
+    }
+    if palette.len() == 1 {
+        writer.put_u8(0);
+        writer.put_varint(i32::from(palette[0]));
+        return;
+    }
+    let bits = bits_needed(palette.len() - 1).max(1);
+    if bits <= 3 {
+        writer.put_u8(bits);
+        writer.put_varint(palette.len() as i32);
+        for &entry in &palette {
+            writer.put_varint(i32::from(entry));
+        }
+        write_small_packed(
+            writer,
+            cells.iter().map(|cell| palette.iter().position(|p| p == cell).unwrap() as u64),
+            bits,
+        );
+    } else {
+        let direct = bits_needed(biome_registry_len() - 1);
+        writer.put_u8(direct);
+        write_small_packed(writer, cells.iter().map(|&cell| u64::from(cell)), direct);
+    }
+}
+
+fn write_small_packed(writer: &mut PacketWriter, values: impl Iterator<Item = u64>, bits: u8) {
+    let per_long = 64 / usize::from(bits);
+    let (mut long, mut offset) = (0_u64, 0_usize);
+    let mut pending = false;
+    for value in values {
+        long |= value << (offset * usize::from(bits));
+        offset += 1;
+        pending = true;
+        if offset == per_long {
+            writer.put_i64(long as i64);
+            long = 0;
+            offset = 0;
+            pending = false;
+        }
+    }
+    if pending {
+        writer.put_i64(long as i64);
+    }
 }
 
 pub const LIGHT_SECTIONS: usize = OVERWORLD_SECTIONS + 2;
@@ -609,5 +690,69 @@ mod tests {
         assert_eq!(reader.read_varint().unwrap(), 1);
         assert_eq!(reader.read_byte_array(LIGHT_ARRAY_BYTES).unwrap(), bright);
         reader.finish().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod biome_tests {
+    use super::*;
+
+    fn container(cells: &[u8; 64]) -> Vec<u8> {
+        let mut writer = PacketWriter::new();
+        write_biome_container(&mut writer, cells);
+        writer.into_inner()
+    }
+
+    #[test]
+    fn single_biome_uses_zero_bits() {
+        assert_eq!(container(&[40; 64]), [0, 40]);
+    }
+
+    #[test]
+    fn two_biomes_use_a_one_bit_indirect_palette() {
+        let mut cells = [40_u8; 64];
+        cells[1] = 7;
+        cells[63] = 7;
+        let bytes = container(&cells);
+        assert_eq!(&bytes[..4], [1, 2, 40, 7]);
+        // 64 one-bit entries fit exactly one long: bits 1 and 63 set.
+        assert_eq!(bytes.len(), 4 + 8);
+        let long = u64::from_be_bytes(bytes[4..12].try_into().unwrap());
+        assert_eq!(long, (1 << 1) | (1 << 63));
+    }
+
+    #[test]
+    fn five_to_eight_biomes_use_three_bits_and_nine_use_direct() {
+        let mut cells = [0_u8; 64];
+        for (i, cell) in cells.iter_mut().enumerate() {
+            *cell = (i % 5) as u8 + 10;
+        }
+        let bytes = container(&cells);
+        assert_eq!(bytes[0], 3);
+        assert_eq!(bytes[1], 5);
+        // 3 bits -> 21 entries per long -> 4 longs.
+        assert_eq!(bytes.len(), 2 + 5 + 4 * 8);
+        for (i, cell) in cells.iter_mut().enumerate() {
+            *cell = (i % 9) as u8 + 10;
+        }
+        let bytes = container(&cells);
+        assert_eq!(bytes[0], 7, "registry has 65 entries -> 7 direct bits");
+        // 7 bits -> 9 entries per long -> 8 longs, no palette.
+        assert_eq!(bytes.len(), 1 + 8 * 8);
+        let first = u64::from_be_bytes(bytes[1..9].try_into().unwrap());
+        assert_eq!(first & 0x7f, 10);
+        assert_eq!((first >> 7) & 0x7f, 11);
+    }
+
+    #[test]
+    fn column_biomes_are_repeated_through_the_section_height() {
+        let mut columns = [40_u8; 16];
+        columns[5] = 1;
+        let data = encode_chunk_data_with_biome_columns(&[ChunkSection::single(1)], &columns);
+        // 2 (count) + 1 (bits) + 1 (value) blocks, then a 1-bit biome palette.
+        assert_eq!(&data[4..8], [1, 2, 40, 1]);
+        let long = u64::from_be_bytes(data[8..16].try_into().unwrap());
+        // cell index z*4+x == 5 in each of the four y layers.
+        assert_eq!(long, (1 << 5) | (1 << 21) | (1 << 37) | (1 << 53));
     }
 }

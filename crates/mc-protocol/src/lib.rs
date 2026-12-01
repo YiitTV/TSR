@@ -1,3 +1,4 @@
+pub mod bossbar;
 pub mod chunk;
 pub mod codec;
 pub mod configuration;

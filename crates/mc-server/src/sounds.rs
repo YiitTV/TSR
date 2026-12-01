@@ -515,6 +515,8 @@ pub fn mob_ambient_sound(kind: MobKind) -> Option<&'static str> {
         MobKind::WitherSkeleton => Some("minecraft:entity.wither_skeleton.ambient"),
         MobKind::Piglin => Some("minecraft:entity.piglin.ambient"),
         MobKind::Hoglin => Some("minecraft:entity.hoglin.ambient"),
+        MobKind::Villager => Some("minecraft:entity.villager.ambient"),
+        MobKind::Enderman => Some("minecraft:entity.enderman.ambient"),
     }
 }
 
@@ -535,6 +537,8 @@ pub fn mob_hurt_sound(kind: MobKind) -> &'static str {
         MobKind::WitherSkeleton => "minecraft:entity.wither_skeleton.hurt",
         MobKind::Piglin => "minecraft:entity.piglin.hurt",
         MobKind::Hoglin => "minecraft:entity.hoglin.hurt",
+        MobKind::Villager => "minecraft:entity.villager.hurt",
+        MobKind::Enderman => "minecraft:entity.enderman.hurt",
     }
 }
 
@@ -555,6 +559,8 @@ pub fn mob_death_sound(kind: MobKind) -> &'static str {
         MobKind::WitherSkeleton => "minecraft:entity.wither_skeleton.death",
         MobKind::Piglin => "minecraft:entity.piglin.death",
         MobKind::Hoglin => "minecraft:entity.hoglin.death",
+        MobKind::Villager => "minecraft:entity.villager.death",
+        MobKind::Enderman => "minecraft:entity.enderman.death",
     }
 }
 
