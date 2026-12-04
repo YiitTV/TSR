@@ -586,6 +586,9 @@ pub struct ChunkBiomes {
     cols: [std::cell::Cell<Option<[i64; 5]>>; 16],
 }
 
+/// How much smaller than vanilla the temperature/humidity biome regions are (1 = vanilla).
+pub const BIOME_ZOOM: i32 = 1;
+
 impl ChunkBiomes {
     fn new(chunk_x: i32, chunk_z: i32) -> Self {
         Self { chunk_x, chunk_z, cells: (0..16 * BIOME_CELLS_Y).map(|_| std::cell::Cell::new(UNKNOWN)).collect(), cols: std::array::from_fn(|_| std::cell::Cell::new(None)) }
@@ -598,7 +601,12 @@ impl ChunkBiomes {
         let (bx, bz) = (self.chunk_x * 16 + qx as i32 * 4, self.chunk_z * 16 + qz as i32 * 4);
         let r = super::router();
         let f = |name: &str| q(r.sample(name, bx, 0, bz) as f32);
-        let v = [f("temperature"), f("vegetation"), f("continents"), f("erosion"), f("ridges")];
+        // Temperature and humidity are sampled on a zoomed coordinate so biomes are
+        // BIOME_ZOOM times smaller than vanilla; continents/erosion/ridges stay at the real
+        // position because they also shape the terrain.
+        let (zx, zz) = (bx.saturating_mul(BIOME_ZOOM), bz.saturating_mul(BIOME_ZOOM));
+        let g = |name: &str| q(r.sample(name, zx, 0, zz) as f32);
+        let v = [g("temperature"), g("vegetation"), f("continents"), f("erosion"), f("ridges")];
         self.cols[qz * 4 + qx].set(Some(v));
         v
     }
@@ -637,27 +645,9 @@ impl ChunkBiomes {
 
 const CACHE: usize = 1024;
 
-struct Cache {
-    map: HashMap<(i32, i32), Arc<Mutex<ChunkBiomes>>>,
-    order: VecDeque<(i32, i32)>,
-}
-
 pub fn chunk(chunk_x: i32, chunk_z: i32) -> Arc<Mutex<ChunkBiomes>> {
-    static C: OnceLock<Mutex<Cache>> = OnceLock::new();
-    let cache = C.get_or_init(|| Mutex::new(Cache { map: HashMap::new(), order: VecDeque::new() }));
-    let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(found) = c.map.get(&(chunk_x, chunk_z)) {
-        return found.clone();
-    }
-    let fresh = Arc::new(Mutex::new(ChunkBiomes::new(chunk_x, chunk_z)));
-    c.map.insert((chunk_x, chunk_z), fresh.clone());
-    c.order.push_back((chunk_x, chunk_z));
-    while c.order.len() > CACHE {
-        if let Some(old) = c.order.pop_front() {
-            c.map.remove(&old);
-        }
-    }
-    fresh
+    static C: super::memo::Memo<(i32, i32), Arc<Mutex<ChunkBiomes>>> = super::memo::Memo::new(CACHE);
+    C.get_or_init((chunk_x, chunk_z), || Arc::new(Mutex::new(ChunkBiomes::new(chunk_x, chunk_z))))
 }
 
 /// Biome at a block position (resolution: its 4x4x4 cell, like the stored chunk biomes).
@@ -741,4 +731,16 @@ mod tests {
         }
         assert!(seen.len() >= 10, "{seen:?}");
     }
+}
+
+/// The biome source's distinct biomes in parameter-list order (vanilla `possibleBiomes`), used to
+/// order decoration features like `FeatureSorter`.
+pub fn biome_order() -> Vec<Biome> {
+    let mut seen = Vec::new();
+    for (_, b) in &tree().entries {
+        if !seen.contains(b) {
+            seen.push(*b);
+        }
+    }
+    seen
 }

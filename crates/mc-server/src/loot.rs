@@ -277,11 +277,12 @@ mod tests {
 
     #[test]
     fn generated_chest_is_filled_once() {
-        let dungeon = (-12..12)
+        let spot = (-12..12)
             .flat_map(|z| (-12..12).map(move |x| (x, z)))
-            .find_map(|(x, z)| structures::dungeon_for_chunk(x, z))
-            .expect("a dungeon exists");
-        let spot = dungeon.chests[0];
+            .find_map(|(x, z)| {
+                crate::worldgen::features::overworld::decorator().chests_in_chunk(x, z).into_iter().next()
+            })
+            .expect("a monster room chest exists");
         let pos = (spot.pos[0], spot.pos[1], spot.pos[2]);
         let dir = std::env::temp_dir().join(format!("rustmc-loot-{}", rand::random::<u64>()));
         fs::create_dir_all(&dir).unwrap();

@@ -13,7 +13,7 @@ use mc_protocol::chunk::{
 };
 
 use crate::biomes::Biome;
-use crate::worldgen::{biome_source, surface};
+use crate::worldgen::{biome_source, features::region::BaseChunk, surface};
 use crate::blocks;
 
 pub use crate::blocks::AIR;
@@ -75,6 +75,7 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
 }
 
 /// Smooth value noise in [-1, 1].
+#[allow(dead_code)]
 pub fn noise2(seed: u64, x: f64, z: f64) -> f64 {
     let (x0, z0) = (x.floor(), z.floor());
     let (ix, iz) = (x0 as i32, z0 as i32);
@@ -87,6 +88,7 @@ pub fn noise2(seed: u64, x: f64, z: f64) -> f64 {
     )
 }
 
+#[allow(dead_code)]
 pub fn noise3(seed: u64, x: f64, y: f64, z: f64) -> f64 {
     let (x0, y0, z0) = (x.floor(), y.floor(), z.floor());
     let (ix, iy, iz) = (x0 as i32, y0 as i32, z0 as i32);
@@ -102,7 +104,8 @@ pub fn noise3(seed: u64, x: f64, y: f64, z: f64) -> f64 {
     lerp(layer(0), layer(1), v)
 }
 
-/// Fractal noise, roughly in [-1, 1].
+/// Fractal noise, roughly in [-1, 1] (kept for tests).
+#[cfg(test)]
 pub fn fbm2(seed: u64, x: f64, z: f64, octaves: u32) -> f64 {
     let (mut sum, mut amplitude, mut frequency, mut total) = (0.0, 1.0, 1.0, 0.0);
     for octave in 0..octaves {
@@ -112,23 +115,6 @@ pub fn fbm2(seed: u64, x: f64, z: f64, octaves: u32) -> f64 {
         frequency *= 2.0;
     }
     sum / total
-}
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        mix(self.0)
-    }
-
-    fn below(&mut self, bound: u64) -> u64 {
-        self.next() % bound
-    }
-
-    fn range(&mut self, min: i32, max: i32) -> i32 {
-        min + self.below((max - min + 1) as u64) as i32
-    }
 }
 
 // ---------------------------------------------------------------- columns
@@ -175,11 +161,11 @@ type Columns = Arc<Vec<Column>>;
 /// Terrain columns of a chunk (`[z * 16 + x]`): the height from the vanilla noise terrain, the
 /// material the surface rule puts on top and the multi-noise biome at the surface.
 fn chunk_columns(chunk_x: i32, chunk_z: i32) -> Columns {
-    static CACHE: OnceLock<Mutex<HashMap<(i32, i32), Columns>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(found) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&(chunk_x, chunk_z)) {
-        return found.clone();
-    }
+    static CACHE: crate::worldgen::memo::Memo<(i32, i32), Columns> = crate::worldgen::memo::Memo::new(4096);
+    CACHE.get_or_init((chunk_x, chunk_z), || compute_columns(chunk_x, chunk_z))
+}
+
+fn compute_columns(chunk_x: i32, chunk_z: i32) -> Columns {
     let fill = crate::worldgen::fill_cached(chunk_x, chunk_z);
     let biomes = biome_source::chunk(chunk_x, chunk_z);
     let biomes = biomes.lock().unwrap_or_else(|e| e.into_inner());
@@ -208,13 +194,7 @@ fn chunk_columns(chunk_x: i32, chunk_z: i32) -> Columns {
         }
     }
     drop(biomes);
-    let columns = Arc::new(columns);
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= 4096 {
-        guard.clear();
-    }
-    guard.insert((chunk_x, chunk_z), columns.clone());
-    columns
+    Arc::new(columns)
 }
 
 /// Terrain column at a world position: height, surface material and biome.
@@ -269,695 +249,49 @@ fn index(x: usize, y: i32, z: usize) -> usize {
     (((y - MIN_Y) as usize) << 8) | (z << 4) | x
 }
 
-fn stone_variant(x: i32, y: i32, z: i32) -> u32 {
-    let (fx, fy, fz) = (f64::from(x), f64::from(y), f64::from(z));
-    if noise3(SEED ^ 0x11, fx / 24.0, fy / 20.0, fz / 24.0) > 0.62 {
-        blocks::GRANITE
-    } else if noise3(SEED ^ 0x12, fx / 24.0, fy / 20.0, fz / 24.0) > 0.62 {
-        blocks::DIORITE
-    } else if noise3(SEED ^ 0x13, fx / 24.0, fy / 20.0, fz / 24.0) > 0.62 {
-        blocks::ANDESITE
-    } else if noise3(SEED ^ 0x14, fx / 14.0, fy / 12.0, fz / 14.0) > 0.7 {
-        blocks::GRAVEL
-    } else {
-        blocks::STONE
-    }
+/// Blocks after noise, surface rules and carvers (before features), cached.
+/// This is what the feature decorator (`worldgen::features`) works on.
+pub(crate) fn base_chunk(chunk_x: i32, chunk_z: i32) -> Arc<crate::worldgen::features::region::BaseChunk> {
+    static CACHE: crate::worldgen::memo::Memo<(i32, i32), Arc<BaseChunk>> = crate::worldgen::memo::Memo::new(BASE_CACHE);
+    CACHE.get_or_init((chunk_x, chunk_z), || {
+        let fill = crate::worldgen::fill_cached(chunk_x, chunk_z);
+        let mut data: Vec<u16> = fill.blocks.clone();
+        {
+            let biomes = biome_source::chunk(chunk_x, chunk_z);
+            let biomes = biomes.lock().unwrap_or_else(|e| e.into_inner());
+            surface::system().build_surface(&mut data, &fill.surface, &biomes, chunk_x, chunk_z);
+        }
+        crate::worldgen::features::carver::carve_chunk(&mut data, chunk_x, chunk_z, SEED as i64);
+        Arc::new(BaseChunk::from_full(data))
+    })
 }
 
+const BASE_CACHE: usize = 400;
+
 fn generate_blocks(chunk_x: i32, chunk_z: i32) -> ChunkBlocks {
-    let fill = crate::worldgen::fill_cached(chunk_x, chunk_z);
-    let mut data: Vec<u16> = fill.blocks.clone();
-    let (base_x, base_z) = (chunk_x * 16, chunk_z * 16);
-    {
-        let biomes = biome_source::chunk(chunk_x, chunk_z);
-        let biomes = biomes.lock().unwrap_or_else(|e| e.into_inner());
-        surface::system().build_surface(&mut data, &fill.surface, &biomes, chunk_x, chunk_z);
-    }
-    let columns = chunk_columns(chunk_x, chunk_z);
-    for lz in 0..16 {
-        for lx in 0..16 {
-            let (x, z) = (base_x + lx as i32, base_z + lz as i32);
-            let column = columns[lz * 16 + lx];
-            let top = column.height;
-            if column.biome.is_frozen() && u32::from(data[index(lx, SEA_LEVEL - 1, lz)]) == blocks::WATER {
-                data[index(lx, SEA_LEVEL - 1, lz)] = blocks::ICE as u16;
-            }
-            for y in (MIN_Y + 5)..=top {
-                if u32::from(data[index(lx, y, lz)]) == blocks::STONE && y < top - 4 {
-                    data[index(lx, y, lz)] = stone_variant(x, y, z) as u16;
-                }
-            }
-        }
-    }
-    place_ores(&mut data, chunk_x, chunk_z);
-    place_plants(&mut data, &columns, base_x, base_z);
-    place_trees(&mut data, base_x, base_z);
+    let base = base_chunk(chunk_x, chunk_z);
+    let mut data: Vec<u16> = vec![0; WORLD_HEIGHT * 256];
+    data[..base.blocks.len()].copy_from_slice(&base.blocks);
+    // Vanilla features: ores, trees, vegetation, blobs, lakes, geodes, dungeons, springs, snow...
+    crate::worldgen::features::overworld::decorator().apply(chunk_x, chunk_z, &mut data);
     crate::structures::apply_to_chunk(&mut data, chunk_x, chunk_z);
     crate::stronghold::apply_to_chunk(&mut data, chunk_x, chunk_z);
     data
 }
 
-struct Ore {
-    stone: u32,
-    deepslate: u32,
-    min_y: i32,
-    max_y: i32,
-    veins: u32,
-    size: u32,
-}
-
-const ORES: &[Ore] = &[
-    Ore { stone: blocks::COAL_ORE, deepslate: blocks::DEEPSLATE_COAL_ORE, min_y: 0, max_y: 128, veins: 18, size: 9 },
-    Ore { stone: blocks::IRON_ORE, deepslate: blocks::DEEPSLATE_IRON_ORE, min_y: -60, max_y: 72, veins: 12, size: 7 },
-    Ore { stone: blocks::COPPER_ORE, deepslate: blocks::DEEPSLATE_COPPER_ORE, min_y: -16, max_y: 112, veins: 8, size: 8 },
-    Ore { stone: blocks::GOLD_ORE, deepslate: blocks::DEEPSLATE_GOLD_ORE, min_y: -64, max_y: 32, veins: 3, size: 6 },
-    Ore { stone: blocks::LAPIS_ORE, deepslate: blocks::DEEPSLATE_LAPIS_ORE, min_y: -60, max_y: 32, veins: 2, size: 6 },
-    Ore { stone: blocks::REDSTONE_ORE, deepslate: blocks::DEEPSLATE_REDSTONE_ORE, min_y: -64, max_y: 16, veins: 5, size: 6 },
-    Ore { stone: blocks::DIAMOND_ORE, deepslate: blocks::DEEPSLATE_DIAMOND_ORE, min_y: -64, max_y: 16, veins: 3, size: 4 },
-];
-
-fn place_ores(data: &mut ChunkBlocks, chunk_x: i32, chunk_z: i32) {
-    let mut rng = Rng(hash3(SEED ^ 0x40, chunk_x, 0, chunk_z));
-    for ore in ORES {
-        for _ in 0..ore.veins {
-            let (mut x, mut z) = (rng.range(0, 15), rng.range(0, 15));
-            let mut y = rng.range(ore.min_y, ore.max_y);
-            for _ in 0..ore.size {
-                if (0..16).contains(&x) && (0..16).contains(&z) && (MIN_Y..320).contains(&y) {
-                    let slot = &mut data[index(x as usize, y, z as usize)];
-                    if u32::from(*slot) == blocks::STONE {
-                        *slot = ore.stone as u16;
-                    } else if u32::from(*slot) == blocks::DEEPSLATE {
-                        *slot = ore.deepslate as u16;
-                    }
-                }
-                x += rng.range(-1, 1);
-                y += rng.range(-1, 1);
-                z += rng.range(-1, 1);
-            }
-        }
-    }
-}
-
-fn set_block(data: &mut [u16], lx: usize, y: i32, lz: usize, state: u32) {
-    if (MIN_Y..MIN_Y + WORLD_HEIGHT as i32).contains(&y) {
-        data[index(lx, y, lz)] = state as u16;
-    }
-}
-
-fn flower(pick: f64) -> u32 {
-    if pick < 0.35 {
-        blocks::DANDELION
-    } else if pick < 0.7 {
-        blocks::POPPY
-    } else if pick < 0.8 {
-        crate::blk!("azure_bluet")
-    } else if pick < 0.9 {
-        crate::blk!("oxeye_daisy")
-    } else {
-        crate::blk!("cornflower")
-    }
-}
-
-/// Maps the many vanilla variants onto the vegetation profile they share.
-fn vegetation_class(biome: Biome) -> Biome {
-    match biome {
-        Biome::Meadow | Biome::CherryGrove => Biome::Plains,
-        Biome::FlowerForest => Biome::Forest,
-        Biome::OldGrowthBirchForest => Biome::BirchForest,
-        Biome::PaleGarden => Biome::DarkForest,
-        Biome::OldGrowthPineTaiga | Biome::OldGrowthSpruceTaiga | Biome::Grove => Biome::Taiga,
-        Biome::IceSpikes => Biome::SnowyPlains,
-        Biome::SparseJungle | Biome::BambooJungle => Biome::Jungle,
-        Biome::SavannaPlateau | Biome::WindsweptSavanna => Biome::Savanna,
-        Biome::MangroveSwamp => Biome::Swamp,
-        Biome::ErodedBadlands | Biome::WoodedBadlands => Biome::Badlands,
-        Biome::WindsweptGravellyHills | Biome::WindsweptForest => Biome::WindsweptHills,
-        other => other,
-    }
-}
-
-/// Decoration on the ground of a land column: `(lower, optional upper half)`.
-fn surface_plant(biome: Biome, roll: f64, pick: f64) -> Option<(u32, Option<u32>)> {
-    let biome = vegetation_class(biome);
-    let grass = Some((blocks::SHORT_GRASS, None));
-    let tall = Some((
-        crate::blk!("tall_grass", "half" => "lower"),
-        Some(crate::blk!("tall_grass", "half" => "upper")),
-    ));
-    match biome {
-        Biome::Plains | Biome::SunflowerPlains => {
-            if roll < 0.16 {
-                grass
-            } else if roll < 0.19 {
-                tall
-            } else if biome == Biome::SunflowerPlains && roll < 0.24 {
-                Some((
-                    crate::blk!("sunflower", "half" => "lower"),
-                    Some(crate::blk!("sunflower", "half" => "upper")),
-                ))
-            } else if roll < 0.205 {
-                Some((flower(pick), None))
-            } else {
-                None
-            }
-        }
-        Biome::Forest | Biome::BirchForest => {
-            if roll < 0.07 {
-                grass
-            } else if roll < 0.09 {
-                Some((crate::blk!("fern"), None))
-            } else if roll < 0.094 {
-                let name = match (pick * 3.0) as u32 {
-                    0 => "lilac",
-                    1 => "rose_bush",
-                    _ => "peony",
-                };
-                Some((
-                    crate::wgblocks::props(name, &[("half", "lower")]),
-                    Some(crate::wgblocks::props(name, &[("half", "upper")])),
-                ))
-            } else if roll < 0.098 {
-                Some((crate::blk!("lily_of_the_valley"), None))
-            } else if roll < 0.104 {
-                Some((flower(pick), None))
-            } else {
-                None
-            }
-        }
-        Biome::DarkForest => {
-            if roll < 0.03 {
-                grass
-            } else if roll < 0.034 {
-                Some((crate::blk!("brown_mushroom"), None))
-            } else if roll < 0.038 {
-                Some((crate::blk!("red_mushroom"), None))
-            } else {
-                None
-            }
-        }
-        Biome::Taiga | Biome::SnowyTaiga => {
-            if biome == Biome::SnowyTaiga {
-                return if roll < 0.01 { Some((crate::blk!("fern"), None)) } else { None };
-            }
-            if roll < 0.07 {
-                grass
-            } else if roll < 0.14 {
-                Some((crate::blk!("fern"), None))
-            } else if roll < 0.15 {
-                Some((
-                    crate::blk!("large_fern", "half" => "lower"),
-                    Some(crate::blk!("large_fern", "half" => "upper")),
-                ))
-            } else if roll < 0.156 {
-                Some((crate::blk!("sweet_berry_bush", "age" => "3"), None))
-            } else {
-                None
-            }
-        }
-        Biome::Jungle => {
-            if roll < 0.08 {
-                grass
-            } else if roll < 0.14 {
-                Some((crate::blk!("fern"), None))
-            } else if roll < 0.17 {
-                tall
-            } else if roll < 0.172 {
-                Some((crate::blk!("melon"), None))
-            } else {
-                None
-            }
-        }
-        Biome::Savanna => {
-            if roll < 0.16 {
-                grass
-            } else if roll < 0.24 {
-                tall
-            } else {
-                None
-            }
-        }
-        Biome::Swamp => {
-            if roll < 0.08 {
-                grass
-            } else if roll < 0.095 {
-                Some((crate::blk!("blue_orchid"), None))
-            } else if roll < 0.1 {
-                Some((crate::blk!("brown_mushroom"), None))
-            } else {
-                None
-            }
-        }
-        Biome::Desert => (roll < 0.006).then_some((crate::blk!("dead_bush"), None)),
-        Biome::Badlands => (roll < 0.012).then_some((crate::blk!("dead_bush"), None)),
-        Biome::WindsweptHills => (roll < 0.04).then_some((blocks::SHORT_GRASS, None)),
-        Biome::MushroomFields => {
-            if roll < 0.02 {
-                Some((crate::blk!("red_mushroom"), None))
-            } else if roll < 0.04 {
-                Some((crate::blk!("brown_mushroom"), None))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-fn cactus_candidate(x: i32, z: i32) -> bool {
-    unit(hash3(SEED ^ 0x53, x, 0, z)) < 0.005
-}
-
-fn place_plants(data: &mut [u16], columns: &[Column], base_x: i32, base_z: i32) {
-    for lz in 0..16 {
-        for lx in 0..16 {
-            let column = columns[lz * 16 + lx];
-            let (x, z) = (base_x + lx as i32, base_z + lz as i32);
-            let (height, biome) = (column.height, column.biome);
-            let roll = unit(hash3(SEED ^ 0x50, x, 0, z));
-            let pick = unit(hash3(SEED ^ 0x51, x, 1, z));
-            if height < SEA_LEVEL - 1 {
-                // Under water: seagrass and kelp on the floor.
-                let depth = SEA_LEVEL - 1 - height;
-                if matches!(column.surface, Surface::Clay) || biome.is_frozen() {
-                    continue;
-                }
-                if vegetation_class(biome) == Biome::Swamp {
-                    if height <= SEA_LEVEL - 2 && roll < 0.07 {
-                        set_block(data, lx, SEA_LEVEL, lz, crate::blk!("lily_pad"));
-                    }
-                    continue;
-                }
-                if !(biome.is_ocean() || matches!(biome, Biome::River)) {
-                    continue;
-                }
-                if roll < 0.07 {
-                    set_block(data, lx, height + 1, lz, crate::blk!("seagrass"));
-                } else if roll < 0.095 && depth >= 3 && !matches!(biome, Biome::WarmOcean | Biome::DeepLukewarmOcean) {
-                    let length = 2 + (pick * f64::from(depth - 2)) as i32;
-                    for dy in 1..length {
-                        set_block(data, lx, height + dy, lz, crate::blk!("kelp_plant"));
-                    }
-                    set_block(data, lx, height + length, lz, crate::blk!("kelp", "age" => "25"));
-                }
-                continue;
-            }
-                        let ground = height + 1;
-            // Sugar cane beside the water line.
-            if height == SEA_LEVEL - 1
-                && matches!(column.surface, Surface::Sand | Surface::Dirt | Surface::Grass | Surface::Podzol)
-                && !matches!(biome.name(), "badlands" | "frozen_river" | "snowy_beach")
-                && unit(hash3(SEED ^ 0x54, x, 2, z)) < 0.28
-                && [(1, 0), (-1, 0), (0, 1), (0, -1)]
-                    .iter()
-                    .any(|(dx, dz)| self::column(x + dx, z + dz).height < SEA_LEVEL - 1)
-            {
-                let cane = crate::blk!("sugar_cane");
-                for dy in 0..1 + (pick * 3.0) as i32 {
-                    set_block(data, lx, ground + dy, lz, cane);
-                }
-                continue;
-            }
-            if height < SEA_LEVEL {
-                continue;
-            }
-            if biome.has_snow() {
-                if column.surface != Surface::Snow {
-                    set_block(data, lx, ground, lz, blocks::SNOW);
-                    let below = match column.surface {
-                        Surface::Grass => Some(crate::blk!("grass_block", "snowy" => "true")),
-                        Surface::Podzol => Some(crate::blk!("podzol", "snowy" => "true")),
-                        Surface::Mycelium => Some(crate::blk!("mycelium", "snowy" => "true")),
-                        _ => None,
-                    };
-                    if let Some(below) = below {
-                        set_block(data, lx, height, lz, below);
-                    }
-                }
-                continue;
-            }
-            // Cacti: isolated, never against a taller neighbour.
-            if biome == Biome::Desert && column.surface == Surface::Sand && cactus_candidate(x, z) {
-                let neighbours = [(1, 0), (-1, 0), (0, 1), (0, -1)];
-                let clear = neighbours.iter().all(|(dx, dz)| {
-                    !cactus_candidate(x + dx, z + dz) && self::column(x + dx, z + dz).height <= height
-                });
-                if clear {
-                    for dy in 0..1 + (pick * 3.0) as i32 {
-                        set_block(data, lx, ground + dy, lz, crate::blk!("cactus"));
-                    }
-                    continue;
-                }
-            }
-            if !matches!(
-                column.surface,
-                Surface::Grass | Surface::Podzol | Surface::Mycelium | Surface::Sand | Surface::RedSand
-            ) {
-                continue;
-            }
-            if matches!(vegetation_class(biome), Biome::Plains | Biome::Forest | Biome::Taiga)
-                && column.surface == Surface::Grass
-                && unit(hash3(SEED ^ 0x52, x, 3, z)) < 0.0006
-            {
-                set_block(data, lx, ground, lz, crate::blk!("pumpkin"));
-                continue;
-            }
-            let on_sand = matches!(column.surface, Surface::Sand | Surface::RedSand);
-            if on_sand && !matches!(vegetation_class(biome), Biome::Desert | Biome::Badlands) {
-                continue;
-            }
-            if let Some((lower, upper)) = surface_plant(biome, roll, pick) {
-                set_block(data, lx, ground, lz, lower);
-                if let Some(upper) = upper {
-                    set_block(data, lx, ground + 1, lz, upper);
-                }
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq, Debug)]
-pub enum TreeKind {
-    Oak,
-    Birch,
-    Spruce,
-    Jungle,
-    Acacia,
-    DarkOak,
-    SwampOak,
-    Cherry,
-}
-
-const TREE_CELL: i32 = 5;
-
-/// Chance of a tree candidate per 5x5 cell in a biome.
-fn tree_density(biome: Biome) -> f64 {
-    match biome {
-        Biome::Plains => 0.012,
-        Biome::SunflowerPlains => 0.004,
-        Biome::Meadow => 0.01,
-        Biome::Forest => 0.5,
-        Biome::FlowerForest => 0.35,
-        Biome::BirchForest => 0.5,
-        Biome::OldGrowthBirchForest => 0.55,
-        Biome::DarkForest => 0.62,
-        Biome::PaleGarden => 0.5,
-        Biome::Taiga => 0.4,
-        Biome::OldGrowthPineTaiga | Biome::OldGrowthSpruceTaiga => 0.45,
-        Biome::SnowyTaiga => 0.36,
-        Biome::Grove => 0.2,
-        Biome::SnowyPlains => 0.01,
-        Biome::Savanna => 0.05,
-        Biome::SavannaPlateau => 0.05,
-        Biome::WindsweptSavanna => 0.03,
-        Biome::Jungle => 0.7,
-        Biome::SparseJungle => 0.25,
-        Biome::BambooJungle => 0.6,
-        Biome::Swamp => 0.28,
-        Biome::WoodedBadlands => 0.2,
-        Biome::WindsweptHills => 0.07,
-        Biome::WindsweptGravellyHills => 0.03,
-        Biome::WindsweptForest => 0.3,
-        Biome::CherryGrove => 0.25,
-        _ => 0.0,
-    }
-}
-
-/// Jittered-grid tree origins: at most one candidate per 5x5 cell.
-pub(crate) fn tree_at_cell(cell_x: i32, cell_z: i32) -> Option<(i32, i32, i32, TreeKind, u64)> {
-    let h = hash3(SEED ^ 0x60, cell_x, 0, cell_z);
-    let x = cell_x * TREE_CELL + (h % TREE_CELL as u64) as i32;
-    let z = cell_z * TREE_CELL + ((h >> 8) % TREE_CELL as u64) as i32;
-    let column = column(x, z);
-    if !matches!(column.surface, Surface::Grass | Surface::Podzol) || column.height < SEA_LEVEL {
-        return None;
-    }
-    let base = tree_density(column.biome);
-    if base <= 0.0 {
-        return None;
-    }
-    let cluster = noise2(SEED ^ 0x61, f64::from(x) / 90.0, f64::from(z) / 90.0) * 0.5 + 0.5;
-    let density = base * (0.65 + 0.7 * cluster);
-    if unit(h >> 16) >= density {
-        return None;
-    }
-    let pick = unit(mix(h) >> 20);
-    let birch_patch = noise2(SEED ^ 0x62, f64::from(x) / 60.0, f64::from(z) / 60.0) > 0.25;
-    let kind = match column.biome {
-        Biome::Forest | Biome::FlowerForest => {
-            if birch_patch || pick < 0.12 { TreeKind::Birch } else { TreeKind::Oak }
-        }
-        Biome::BirchForest | Biome::OldGrowthBirchForest => TreeKind::Birch,
-        Biome::DarkForest | Biome::PaleGarden => {
-            if pick < 0.78 { TreeKind::DarkOak } else { TreeKind::Oak }
-        }
-        Biome::Taiga
-        | Biome::SnowyTaiga
-        | Biome::SnowyPlains
-        | Biome::OldGrowthPineTaiga
-        | Biome::OldGrowthSpruceTaiga
-        | Biome::Grove => TreeKind::Spruce,
-        Biome::Savanna | Biome::SavannaPlateau | Biome::WindsweptSavanna => {
-            if pick < 0.88 { TreeKind::Acacia } else { TreeKind::Oak }
-        }
-        Biome::Jungle | Biome::SparseJungle | Biome::BambooJungle => {
-            if pick < 0.8 { TreeKind::Jungle } else { TreeKind::Oak }
-        }
-        Biome::Swamp => TreeKind::SwampOak,
-        Biome::CherryGrove => TreeKind::Cherry,
-        Biome::WindsweptHills | Biome::WindsweptGravellyHills | Biome::WindsweptForest => {
-            if column.height >= 74 || column.biome == Biome::WindsweptForest { TreeKind::Spruce } else { TreeKind::Oak }
-        }
-        _ => {
-            if birch_patch { TreeKind::Birch } else { TreeKind::Oak }
-        }
-    };
-    Some((x, column.height, z, kind, mix(h)))
-}
-
-fn place_trees(data: &mut [u16], base_x: i32, base_z: i32) {
-    let margin = 5;
-    let cell_range = |base: i32| {
-        (base - margin).div_euclid(TREE_CELL)..=(base + 15 + margin).div_euclid(TREE_CELL)
-    };
-    for cell_z in cell_range(base_z) {
-        for cell_x in cell_range(base_x) {
-            if let Some((x, ground, z, kind, h)) = tree_at_cell(cell_x, cell_z) {
-                build_tree(data, base_x, base_z, x, ground, z, kind, h);
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_tree(
-    data: &mut [u16],
-    base_x: i32,
-    base_z: i32,
-    x: i32,
-    ground: i32,
-    z: i32,
-    kind: TreeKind,
-    h: u64,
-) {
-    let mut put = |wx: i32, y: i32, wz: i32, state: u32, trunk: bool| {
-        let (lx, lz) = (wx - base_x, wz - base_z);
-        if !(0..16).contains(&lx) || !(0..16).contains(&lz) || !(MIN_Y..MIN_Y + WORLD_HEIGHT as i32).contains(&y)
-        {
-            return;
-        }
-        let slot = &mut data[index(lx as usize, y, lz as usize)];
-        let current = u32::from(*slot);
-        let replaceable = current == blocks::AIR
-            || (trunk && blocks::is_replaceable(current) && current != blocks::WATER);
-        if replaceable {
-            *slot = state as u16;
-        }
-    };
-    let (log, leaves) = match kind {
-        TreeKind::Oak | TreeKind::SwampOak => (blocks::OAK_LOG, blocks::OAK_LEAVES),
-        TreeKind::Birch => (blocks::BIRCH_LOG, blocks::BIRCH_LEAVES),
-        TreeKind::Spruce => (blocks::SPRUCE_LOG, blocks::SPRUCE_LEAVES),
-        TreeKind::Jungle => (crate::blk!("jungle_log"), crate::blk!("jungle_leaves")),
-        TreeKind::Acacia => (crate::blk!("acacia_log"), crate::blk!("acacia_leaves")),
-        TreeKind::DarkOak => (crate::blk!("dark_oak_log"), crate::blk!("dark_oak_leaves")),
-        TreeKind::Cherry => (crate::blk!("cherry_log"), crate::blk!("cherry_leaves", "persistent" => "false")),
-    };
-    let corner_cut = |dx: i32, dz: i32, salt: u64| {
-        dx.abs() == 2 && dz.abs() == 2 && (h >> (salt + (dx + 2 + dz + 2) as u64)) & 1 == 0
-    };
-    match kind {
-        TreeKind::Oak | TreeKind::Birch | TreeKind::Cherry => {
-            let trunk = 4 + (h & 3) as i32 % 3;
-            let top = ground + trunk;
-            for y in ground + 1..=top {
-                put(x, y, z, log, true);
-            }
-            for dy in -2..=1 {
-                let radius = if dy <= -1 { 2 } else { 1 };
-                for dz in -radius..=radius {
-                    for dx in -radius..=radius {
-                        let skip = if dy <= -1 {
-                            corner_cut(dx, dz, 20)
-                        } else if dy == 1 {
-                            dx != 0 && dz != 0
-                        } else {
-                            dx.abs() == 1 && dz.abs() == 1 && (h >> 40) & 1 == 0
-                        };
-                        if !skip {
-                            put(x + dx, top + dy, z + dz, leaves, false);
-                        }
-                    }
-                }
-            }
-        }
-        TreeKind::SwampOak => {
-            let trunk = 5 + (h & 1) as i32;
-            let top = ground + trunk;
-            for y in ground + 1..=top {
-                put(x, y, z, log, true);
-            }
-            for dy in -2..=1 {
-                let radius: i32 = match dy {
-                    -2 | -1 => 3,
-                    0 => 2,
-                    _ => 1,
-                };
-                for dz in -radius..=radius {
-                    for dx in -radius..=radius {
-                        if radius >= 2 && dx.abs() == radius && dz.abs() == radius {
-                            continue;
-                        }
-                        put(x + dx, top + dy, z + dz, leaves, false);
-                    }
-                }
-            }
-        }
-        TreeKind::Spruce => {
-            let trunk = 6 + (h & 3) as i32 % 3;
-            let top = ground + trunk;
-            for y in ground + 1..=top {
-                put(x, y, z, log, true);
-            }
-            for step in 0..=trunk - 2 {
-                let y = top + 1 - step;
-                let radius: i32 = ((step + 1) / 2).min(3);
-                for dz in -radius..=radius {
-                    for dx in -radius..=radius {
-                        if radius >= 2 && dx.abs() == radius && dz.abs() == radius {
-                            continue;
-                        }
-                        put(x + dx, y, z + dz, leaves, false);
-                    }
-                }
-            }
-        }
-        TreeKind::Jungle => {
-            let trunk = 8 + ((h >> 3) & 7) as i32 % 6;
-            let top = ground + trunk;
-            for y in ground + 1..=top {
-                put(x, y, z, log, true);
-            }
-            for (dy, radius) in [(-2_i32, 3_i32), (-1, 3), (0, 2), (1, 1)] {
-                for dz in -radius..=radius {
-                    for dx in -radius..=radius {
-                        if radius >= 3 && dx.abs() == radius && dz.abs() == radius {
-                            continue;
-                        }
-                        if radius == 2 && dx.abs() == 2 && dz.abs() == 2 && (h >> 33) & 1 == 0 {
-                            continue;
-                        }
-                        put(x + dx, top + dy, z + dz, leaves, false);
-                    }
-                }
-            }
-            // A smaller canopy partway up the trunk.
-            let mid = ground + trunk / 2 + 1;
-            for dz in -1..=1 {
-                for dx in -1..=1 {
-                    if dx != 0 || dz != 0 {
-                        put(x + dx, mid, z + dz, leaves, false);
-                    }
-                }
-            }
-        }
-        TreeKind::Acacia => {
-            let straight = 3 + (h & 1) as i32;
-            let (dir_x, dir_z) = match (h >> 4) & 3 {
-                0 => (1, 0),
-                1 => (-1, 0),
-                2 => (0, 1),
-                _ => (0, -1),
-            };
-            let (mut cx, mut cz) = (x, z);
-            let mut cy = ground;
-            for _ in 0..straight {
-                cy += 1;
-                put(cx, cy, cz, log, true);
-            }
-            for _ in 0..2 {
-                cy += 1;
-                cx += dir_x;
-                cz += dir_z;
-                put(cx, cy, cz, log, true);
-            }
-            for (dy, radius) in [(0_i32, 2_i32), (1, 1)] {
-                for dz in -radius..=radius {
-                    for dx in -radius..=radius {
-                        if radius == 2 && dx.abs() == 2 && dz.abs() == 2 {
-                            continue;
-                        }
-                        put(cx + dx, cy + dy, cz + dz, leaves, false);
-                    }
-                }
-            }
-        }
-        TreeKind::DarkOak => {
-            let trunk = 6 + (h & 1) as i32 * 2;
-            let top = ground + trunk;
-            for dz in 0..=1 {
-                for dx in 0..=1 {
-                    for y in ground + 1..=top {
-                        put(x + dx, y, z + dz, log, true);
-                    }
-                }
-            }
-            for (dy, radius) in [(-1_i32, 3_i32), (0, 3), (1, 2), (2, 1)] {
-                for dz in 1 - radius..=radius {
-                    for dx in 1 - radius..=radius {
-                        let (ax, az) = ((2 * dx - 1).abs(), (2 * dz - 1).abs());
-                        if ax + az > 2 * radius + 2 {
-                            continue;
-                        }
-                        put(x + dx, top + dy, z + dz, leaves, false);
-                    }
-                }
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------- cache & API
 
-const CACHE_CAPACITY: usize = 96;
-
-fn cache() -> &'static Mutex<HashMap<(i32, i32), Arc<ChunkBlocks>>> {
-    static CACHE: OnceLock<Mutex<HashMap<(i32, i32), Arc<ChunkBlocks>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
+const CACHE_CAPACITY: usize = 192;
 
 fn chunk_blocks(chunk_x: i32, chunk_z: i32) -> Arc<ChunkBlocks> {
-    let key = (chunk_x, chunk_z);
-    if let Some(found) = cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return found.clone();
-    }
-    let generated = Arc::new(generate_blocks(chunk_x, chunk_z));
-    let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= CACHE_CAPACITY {
-        guard.clear();
-    }
-    guard.insert(key, generated.clone());
-    generated
+    static CACHE: crate::worldgen::memo::Memo<(i32, i32), Arc<ChunkBlocks>> = crate::worldgen::memo::Memo::new(CACHE_CAPACITY);
+    CACHE.get_or_init((chunk_x, chunk_z), || Arc::new(generate_blocks(chunk_x, chunk_z)))
+}
+
+/// Generates a chunk bypassing the chunk cache (tests).
+#[cfg(test)]
+pub(crate) fn generate_uncached(chunk_x: i32, chunk_z: i32) -> Vec<u16> {
+    generate_blocks(chunk_x, chunk_z)
 }
 
 /// Generated (unmodified) block state at a world position.

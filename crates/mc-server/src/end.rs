@@ -1,12 +1,11 @@
-//! Deterministic End terrain generator (`minecraft:the_end`, biome
-//! `minecraft:the_end`): a central end stone island with a noise-shaped
-//! underside, ten obsidian pillars (heights 76..=103, three of them with iron
-//! bar cages on the guarded ones), the inactive bedrock exit portal podium at
-//! the origin, the 5x5 obsidian arrival platform at `(100, 48, 0)` and sparse
-//! outer islands beyond 1000 blocks.
+//! Vanilla End generator (`minecraft:the_end`): `noise_settings/end.json` terrain
+//! (`end_islands` density function, main island plus outer islands), the `TheEndBiomeSource`
+//! biomes, the ten vanilla obsidian spikes (`EndSpike.getSpikesForLevel`), the inactive exit
+//! portal podium on top of the main island, the 5x5 obsidian arrival platform at `(100, 48, 0)`
+//! and the End decoration features (`end_island_decorated`, `chorus_plant`).
 //!
-//! Chunks have 16 sections (`y = 0..256`) and NO sky light; the dimension has
-//! a fixed time (handled by the client's built-in `minecraft:the_end` type).
+//! Chunks have 16 sections (`y = 0..256`, noise terrain `0..128`) and NO sky light; the
+//! dimension has a fixed time (handled by the client's built-in `minecraft:the_end` type).
 
 use std::{
     collections::HashMap,
@@ -15,78 +14,23 @@ use std::{
 
 use mc_protocol::chunk::{ChunkSection, NETHER_SECTIONS, SECTION_VOLUME};
 
-use crate::{blocks, terrain};
+use crate::{blocks, worldgen::random::LegacyRandom};
 
 pub const MIN_Y: i32 = 0;
 pub const MAX_Y: i32 = 256;
 pub const SEA_LEVEL: i32 = 63;
 pub const WORLD_HEIGHT: usize = NETHER_SECTIONS * 16;
 
-/// Highest end stone block at the island center.
-pub const ISLAND_TOP_Y: i32 = 63;
-/// Y of the exit portal layer (the portal blocks / bedrock rim).
-pub const PODIUM_Y: i32 = 64;
 /// Pillar ring radius around the origin.
 pub const PILLAR_RING_RADIUS: f64 = 42.0;
 /// Obsidian arrival platform center (`x, y, z`); the player stands at `y + 1`.
 pub const PLATFORM_CENTER: (i32, i32, i32) = (100, 48, 0);
 /// Where a player arriving through an end portal is placed.
 pub const ARRIVAL_POS: [f64; 3] = [100.5, 49.0, 0.5];
-/// Outer islands only exist at least this far from the origin.
-pub const OUTER_ISLAND_MIN_DISTANCE: f64 = 1000.0;
-const OUTER_CELL: i32 = 120;
-
 pub const END_STONE: u32 = 9276;
 pub const END_PORTAL: u32 = 9267;
 pub const END_PORTAL_FRAME_MIN: u32 = 9268;
 pub const DRAGON_EGG: u32 = 9277;
-
-const END_SEED: u64 = terrain::SEED ^ 0x454E_4400_0000_0001;
-
-fn mix(mut z: u64) -> u64 {
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
-
-fn hash3(seed: u64, x: i32, y: i32, z: i32) -> u64 {
-    let mut h = mix(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
-    h = mix(h ^ u64::from(x as u32));
-    h = mix(h ^ (u64::from(y as u32) << 20) ^ 0x517c_c1b7);
-    mix(h ^ (u64::from(z as u32) << 8) ^ 0x2545_f491)
-}
-
-fn unit(hash: u64) -> f64 {
-    (hash >> 11) as f64 / (1_u64 << 53) as f64
-}
-
-fn fade(t: f64) -> f64 {
-    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
-}
-
-/// Smooth value noise in [-1, 1].
-fn noise2(seed: u64, x: f64, z: f64) -> f64 {
-    let (x0, z0) = (x.floor(), z.floor());
-    let (ix, iz) = (x0 as i32, z0 as i32);
-    let (u, v) = (fade(x - x0), fade(z - z0));
-    let corner = |dx: i32, dz: i32| unit(hash3(seed, ix + dx, 0, iz + dz)) * 2.0 - 1.0;
-    let a = corner(0, 0) + (corner(1, 0) - corner(0, 0)) * u;
-    let b = corner(0, 1) + (corner(1, 1) - corner(0, 1)) * u;
-    a + (b - a) * v
-}
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        mix(self.0)
-    }
-
-    fn below(&mut self, bound: u64) -> u64 {
-        self.next() % bound
-    }
-}
 
 // ---------------------------------------------------------------- states
 
@@ -154,8 +98,8 @@ fn iron_bars_state(north: bool, east: bool, south: bool, west: bool) -> u32 {
 
 pub const PILLAR_COUNT: usize = 10;
 
-/// One obsidian tower. The end crystal floats at `(x + 0.5, height + 1, z + 0.5)`
-/// above the bedrock cap at `(x, height, z)`.
+/// One obsidian tower (`EndSpikeFeature.EndSpike`). The end crystal floats at
+/// `(x + 0.5, height + 1, z + 0.5)` above the bedrock cap at `(x, height, z)`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Pillar {
     pub index: usize,
@@ -173,88 +117,97 @@ impl Pillar {
     }
 }
 
-/// The ten pillars: positions on a circle of radius 42 (slot `i` at angle
-/// `2*pi*i/10`), sizes shuffled deterministically from the world seed.
+/// `EndSpikeFeature.getSpikesForLevel`: the seed (`LegacyRandomSource(levelSeed).nextLong() &
+/// 65535`) shuffles `0..10` with `java.util.Random` (`Collections.shuffle`); spike `i` sits on
+/// the radius 42 circle at `2 * (-pi + pi / 10 * i)`.
+pub fn spikes_for_seed(level_seed: i64) -> [Pillar; PILLAR_COUNT] {
+    let l = LegacyRandom::new(level_seed).next_long() & 65535;
+    let mut list: Vec<i32> = (0..PILLAR_COUNT as i32).collect();
+    let mut random = LegacyRandom::new(l);
+    for i in (2..=list.len()).rev() {
+        let j = random.next_int_bound(i as i32) as usize;
+        list.swap(i - 1, j);
+    }
+    let mut out = [Pillar { index: 0, x: 0, z: 0, radius: 2, height: 76, guarded: false }; PILLAR_COUNT];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let angle = 2.0 * (-std::f64::consts::PI + (std::f64::consts::PI / 10.0) * i as f64);
+        let size = list[i];
+        *slot = Pillar {
+            index: i,
+            x: (PILLAR_RING_RADIUS * angle.cos()).floor() as i32,
+            z: (PILLAR_RING_RADIUS * angle.sin()).floor() as i32,
+            radius: 2 + size / 3,
+            height: 76 + size * 3,
+            guarded: size == 1 || size == 2,
+        };
+    }
+    out
+}
+
+/// The ten spikes of this world.
 pub fn pillars() -> &'static [Pillar; PILLAR_COUNT] {
     static PILLARS: OnceLock<[Pillar; PILLAR_COUNT]> = OnceLock::new();
-    PILLARS.get_or_init(|| {
-        let mut order: Vec<i32> = (0..PILLAR_COUNT as i32).collect();
-        let mut rng = Rng(END_SEED ^ 0x5049_4C4C_4152);
-        for i in (1..order.len()).rev() {
-            let j = rng.below(i as u64 + 1) as usize;
-            order.swap(i, j);
-        }
-        let mut out = [Pillar { index: 0, x: 0, z: 0, radius: 2, height: 76, guarded: false }; PILLAR_COUNT];
-        for (i, slot) in out.iter_mut().enumerate() {
-            let angle = std::f64::consts::TAU * i as f64 / PILLAR_COUNT as f64;
-            let size = order[i];
-            *slot = Pillar {
-                index: i,
-                x: (PILLAR_RING_RADIUS * angle.cos()).floor() as i32,
-                z: (PILLAR_RING_RADIUS * angle.sin()).floor() as i32,
-                radius: 2 + size / 3,
-                height: 76 + size * 3,
-                guarded: size == 1 || size == 2,
-            };
-        }
-        out
-    })
+    PILLARS.get_or_init(|| spikes_for_seed(crate::terrain::SEED as i64))
 }
 
-const PILLAR_BASE_Y: i32 = 36;
-
-/// Whether `(dx, dy, dz)` (relative to a guarded pillar's top) is part of its cage,
-/// where `dy = 1` is the crystal level. Walls span `dy 1..=3`, the roof is at `dy = 4`.
-fn cage_contains(dx: i32, dy: i32, dz: i32) -> bool {
-    if dx.abs() > 2 || dz.abs() > 2 {
-        return false;
-    }
-    match dy {
-        1..=3 => dx.abs() == 2 || dz.abs() == 2,
-        4 => true,
-        _ => false,
-    }
-}
-
+/// `EndSpikeFeature.placeSpike` as a pure function of the position: obsidian below the cap
+/// inside `r^2 + 1`, air above 65 in the square around it (up to `height + 10`), the iron bar
+/// cage of guarded spikes (`height ..= height + 3`) and the bedrock cap block.
 fn pillar_state_at(p: &Pillar, x: i32, y: i32, z: i32) -> Option<u32> {
     let (dx, dz) = (x - p.x, z - p.z);
-    if y >= PILLAR_BASE_Y && y <= p.height {
-        let r2 = p.radius * p.radius;
-        if dx * dx + dz * dz <= r2 + 1 {
-            return Some(if y == p.height && dx == 0 && dz == 0 {
-                blocks::BEDROCK
-            } else {
-                blocks::OBSIDIAN
-            });
+    if dx.abs() > p.radius.max(2) || dz.abs() > p.radius.max(2) || y < MIN_Y || y > p.height + 10 {
+        return None;
+    }
+    if p.guarded && dx.abs() <= 2 && dz.abs() <= 2 {
+        let m = y - p.height;
+        if (0..=3).contains(&m) {
+            let (k, l) = (dx, dz);
+            if k.abs() == 2 || l.abs() == 2 || m == 3 {
+                let bl4 = k == -2 || k == 2 || m == 3;
+                let bl5 = l == -2 || l == 2 || m == 3;
+                return Some(iron_bars_state(bl4 && l != -2, bl5 && k != 2, bl4 && l != 2, bl5 && k != -2));
+            }
         }
     }
-    if p.guarded && cage_contains(dx, y - p.height, dz) {
-        let has = |ox: i32, oz: i32| cage_contains(dx + ox, y - p.height, dz + oz);
-        return Some(iron_bars_state(has(0, -1), has(1, 0), has(0, 1), has(-1, 0)));
+    if dx == 0 && dz == 0 && y == p.height {
+        return Some(blocks::BEDROCK);
     }
-    None
+    if dx.abs() > p.radius || dz.abs() > p.radius {
+        return None;
+    }
+    if dx * dx + dz * dz <= p.radius * p.radius + 1 && y < p.height {
+        Some(blocks::OBSIDIAN)
+    } else if y > 65 {
+        Some(blocks::AIR)
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------- exit portal podium
 
-/// Block of the (inactive) bedrock exit portal fountain at the origin, if any.
-/// `active` fills the center disc with `end_portal`.
+/// Y of the exit portal layer: the topmost generated end stone block at the origin
+/// (`getHeightmapPos(MOTION_BLOCKING_NO_LEAVES, (0, 0)).below()` in the dragon fight).
+pub fn podium_y() -> i32 {
+    static Y: OnceLock<i32> = OnceLock::new();
+    *Y.get_or_init(|| {
+        let base = crate::worldgen::dim::end().base_chunk(0, 0);
+        (0..crate::worldgen::dim::NOISE_HEIGHT).rev().find(|&y| base.blocks[(y as usize) << 8] != 0).unwrap_or(62)
+    })
+}
+
+/// Block of the (inactive) bedrock exit portal fountain at the origin, if any
+/// (`EndPodiumFeature`); `active` fills the center disc with `end_portal`.
 pub fn podium_state(x: i32, y: i32, z: i32, active: bool) -> Option<u32> {
-    if x.abs() > 4 || z.abs() > 4 || !(PODIUM_Y - 1..=PODIUM_Y + 4).contains(&y) {
+    let origin = podium_y();
+    if x.abs() > 4 || z.abs() > 4 || !(origin - 1..=origin + 32).contains(&y) {
         return None;
     }
-    let d = f64::from(x * x + z * z).sqrt();
-    if d > 3.5 {
-        return None;
+    // Center pillar with the four wall torches.
+    if x == 0 && z == 0 && (origin..origin + 4).contains(&y) {
+        return Some(blocks::BEDROCK);
     }
-    if x == 0 && z == 0 {
-        return match y - PODIUM_Y {
-            -1..=2 => Some(blocks::BEDROCK),
-            _ => None,
-        };
-    }
-    // Wall torches on the central pillar.
-    if y == PODIUM_Y + 2 {
+    if y == origin + 2 {
         match (x, z) {
             (1, 0) => return Some(wall_torch_state("east")),
             (-1, 0) => return Some(wall_torch_state("west")),
@@ -263,11 +216,17 @@ pub fn podium_state(x: i32, y: i32, z: i32, active: bool) -> Option<u32> {
             _ => {}
         }
     }
-    if y < PODIUM_Y {
-        Some(blocks::BEDROCK)
-    } else if y > PODIUM_Y {
+    // Horizontal distance (`closerThan` against the origin at the same y).
+    let d2 = x * x + z * z;
+    let inner = f64::from(d2) < 6.25;
+    if !inner && f64::from(d2) >= 12.25 {
+        return None;
+    }
+    if y < origin {
+        Some(if inner { blocks::BEDROCK } else { END_STONE })
+    } else if y > origin {
         Some(blocks::AIR)
-    } else if d > 2.5 {
+    } else if !inner {
         Some(blocks::BEDROCK)
     } else if active {
         Some(END_PORTAL)
@@ -278,109 +237,38 @@ pub fn podium_state(x: i32, y: i32, z: i32, active: bool) -> Option<u32> {
 
 /// Positions (`x, y, z`) of the exit portal blocks (the disc around the central pillar).
 pub fn exit_portal_positions() -> Vec<(i32, i32, i32)> {
+    let origin = podium_y();
     let mut out = Vec::new();
     for z in -3..=3 {
         for x in -3..=3 {
-            if (x, z) == (0, 0) {
-                continue;
-            }
-            if f64::from(x * x + z * z).sqrt() <= 2.5 {
-                out.push((x, PODIUM_Y, z));
+            if (x, z) != (0, 0) && f64::from(x * x + z * z) < 6.25 {
+                out.push((x, origin, z));
             }
         }
     }
     out
 }
 
-/// Where the dragon egg appears after the dragon dies.
-pub const DRAGON_EGG_POS: (i32, i32, i32) = (0, PODIUM_Y + 3, 0);
+/// Where the dragon egg appears after the dragon dies (on top of the bedrock pillar).
+pub fn dragon_egg_pos() -> (i32, i32, i32) {
+    (0, podium_y() + 4, 0)
+}
 
 // ---------------------------------------------------------------- islands
 
-/// Inclusive `(bottom, top)` block rows of the main island at `(x, z)`.
-fn main_island_extent(x: i32, z: i32) -> Option<(i32, i32)> {
-    let (fx, fz) = (f64::from(x), f64::from(z));
-    let r = fx.hypot(fz);
-    if r >= 100.0 {
-        return None;
-    }
-    let angle = fz.atan2(fx);
-    let (c, s) = (angle.cos(), angle.sin());
-    let shape = 0.6 * noise2(END_SEED ^ 0x01, 2.0 * c + 10.0, 2.0 * s + 10.0)
-        + 0.4 * noise2(END_SEED ^ 0x02, 5.0 * c + 30.0, 5.0 * s + 30.0);
-    let radius = 85.0 + 15.0 * shape;
-    if r >= radius {
-        return None;
-    }
-    let u = r / radius;
-    let bump = noise2(END_SEED ^ 0x03, fx / 22.0, fz / 22.0);
-    let ramp = ((r - 12.0) / 30.0).clamp(0.0, 1.0);
-    let top = ISLAND_TOP_Y + (bump * 2.5 * ramp).round() as i32;
-    let under = 1.0 + 0.3 * noise2(END_SEED ^ 0x04, fx / 17.0, fz / 17.0);
-    let depth = (32.0 * (1.0 - u * u).max(0.0).sqrt() * under).round() as i32;
-    Some((top - depth.max(0), top))
-}
-
-struct OuterIsland {
-    cx: f64,
-    cz: f64,
-    radius: f64,
-    top: i32,
-    thickness: f64,
-}
-
-fn outer_island(cell_x: i32, cell_z: i32) -> Option<OuterIsland> {
-    let h = hash3(END_SEED ^ 0x77, cell_x, 0, cell_z);
-    if unit(h) >= 0.4 {
-        return None;
-    }
-    let mut rng = Rng(h);
-    let jitter = |rng: &mut Rng| (rng.below(61) as i32 - 30) as f64;
-    let cx = f64::from(cell_x * OUTER_CELL + OUTER_CELL / 2) + jitter(&mut rng);
-    let cz = f64::from(cell_z * OUTER_CELL + OUTER_CELL / 2) + jitter(&mut rng);
-    if cx.hypot(cz) < OUTER_ISLAND_MIN_DISTANCE {
-        return None;
-    }
-    Some(OuterIsland {
-        cx,
-        cz,
-        radius: 10.0 + rng.below(29) as f64,
-        top: 50 + rng.below(26) as i32,
-        thickness: 6.0 + rng.below(13) as f64,
-    })
-}
-
-fn outer_island_extent(x: i32, z: i32) -> Option<(i32, i32)> {
-    if f64::from(x).hypot(f64::from(z)) < OUTER_ISLAND_MIN_DISTANCE - 80.0 {
-        return None;
-    }
-    let (cell_x, cell_z) = (x.div_euclid(OUTER_CELL), z.div_euclid(OUTER_CELL));
-    let mut best: Option<(i32, i32)> = None;
-    for dz in -1..=1 {
-        for dx in -1..=1 {
-            let Some(island) = outer_island(cell_x + dx, cell_z + dz) else {
-                continue;
-            };
-            let d = (f64::from(x) - island.cx).hypot(f64::from(z) - island.cz);
-            if d >= island.radius {
-                continue;
-            }
-            let u = d / island.radius;
-            let wobble = 1.0 + 0.3 * noise2(END_SEED ^ 0x78, f64::from(x) / 9.0, f64::from(z) / 9.0);
-            let depth = (island.thickness * (1.0 - u * u).sqrt() * wobble).round() as i32;
-            let top = island.top - (1.5 * u * u).round() as i32;
-            let extent = (top - depth.max(0), top);
-            if best.is_none_or(|b| b.1 - b.0 < extent.1 - extent.0) {
-                best = Some(extent);
-            }
+/// Inclusive `(bottom, top)` rows of generated end stone at `(x, z)` (noise terrain only).
+pub fn island_extent(x: i32, z: i32) -> Option<(i32, i32)> {
+    let chunk = chunk_blocks(x.div_euclid(16), z.div_euclid(16));
+    let (lx, lz) = (x.rem_euclid(16) as usize, z.rem_euclid(16) as usize);
+    let mut bottom = None;
+    let mut top = None;
+    for y in 0..crate::worldgen::dim::NOISE_HEIGHT {
+        if u32::from(chunk[index(lx, y, lz)]) == END_STONE {
+            bottom.get_or_insert(y);
+            top = Some(y);
         }
     }
-    best
-}
-
-/// Inclusive `(bottom, top)` rows of island terrain at `(x, z)`.
-pub fn island_extent(x: i32, z: i32) -> Option<(i32, i32)> {
-    main_island_extent(x, z).or_else(|| outer_island_extent(x, z))
+    Some((bottom?, top?))
 }
 
 // ---------------------------------------------------------------- platform
@@ -422,41 +310,15 @@ fn index(x: usize, y: i32, z: usize) -> usize {
     ((y as usize) << 8) | (z << 4) | x
 }
 
-/// Generated (unmodified) End block at a position. Does not use the cache.
+/// Generated (unmodified) End block at a position.
 pub fn generated_block(x: i32, y: i32, z: i32) -> u32 {
-    if !(MIN_Y..MAX_Y).contains(&y) {
-        return blocks::AIR;
-    }
-    if let Some(s) = platform_state(x, y, z) {
-        return s;
-    }
-    if let Some(s) = podium_state(x, y, z, false) {
-        return s;
-    }
-    for p in pillars() {
-        if let Some(s) = pillar_state_at(p, x, y, z) {
-            return s;
-        }
-    }
-    match island_extent(x, z) {
-        Some((bottom, top)) if (bottom..=top).contains(&y) => END_STONE,
-        _ => blocks::AIR,
-    }
+    block_at(x, y, z)
 }
 
 fn generate_blocks(chunk_x: i32, chunk_z: i32) -> ChunkBlocks {
-    let mut data = vec![blocks::AIR as u16; WORLD_HEIGHT * 256];
+    let mut data = crate::worldgen::dim::end().base_chunk(chunk_x, chunk_z).blocks.clone();
+    crate::worldgen::dim_features::apply_end(&mut data, chunk_x, chunk_z);
     let (base_x, base_z) = (chunk_x * 16, chunk_z * 16);
-    for lz in 0..16 {
-        for lx in 0..16 {
-            let (x, z) = (base_x + lx as i32, base_z + lz as i32);
-            if let Some((bottom, top)) = island_extent(x, z) {
-                for y in bottom.max(MIN_Y)..=top.min(MAX_Y - 1) {
-                    data[index(lx, y, lz)] = END_STONE as u16;
-                }
-            }
-        }
-    }
     // Structures are pure functions of the position; only clip their bounding boxes.
     let overlaps = |x0: i32, x1: i32, z0: i32, z1: i32| {
         x1 >= base_x && x0 < base_x + 16 && z1 >= base_z && z0 < base_z + 16
@@ -476,19 +338,11 @@ fn generate_blocks(chunk_x: i32, chunk_z: i32) -> ChunkBlocks {
         }
     };
     for p in pillars() {
-        let r = p.radius.max(2) + 1;
-        apply(
-            &mut data,
-            p.x - r,
-            p.x + r,
-            p.z - r,
-            p.z + r,
-            PILLAR_BASE_Y,
-            p.height + 4,
-            &|x, y, z| pillar_state_at(p, x, y, z),
-        );
+        let r = p.radius.max(2);
+        apply(&mut data, p.x - r, p.x + r, p.z - r, p.z + r, MIN_Y, p.height + 10, &|x, y, z| pillar_state_at(p, x, y, z));
     }
-    apply(&mut data, -4, 4, -4, 4, PODIUM_Y - 1, PODIUM_Y + 4, &|x, y, z| podium_state(x, y, z, false));
+    let origin = podium_y();
+    apply(&mut data, -4, 4, -4, 4, origin - 1, origin + 32, &|x, y, z| podium_state(x, y, z, false));
     let (cx, cy, cz) = PLATFORM_CENTER;
     apply(&mut data, cx - 2, cx + 2, cz - 2, cz + 2, cy, cy + 3, &platform_state);
     data
@@ -496,25 +350,11 @@ fn generate_blocks(chunk_x: i32, chunk_z: i32) -> ChunkBlocks {
 
 // ---------------------------------------------------------------- cache & API
 
-const CACHE_CAPACITY: usize = 96;
-
-fn cache() -> &'static Mutex<HashMap<(i32, i32), Arc<ChunkBlocks>>> {
-    static CACHE: OnceLock<Mutex<HashMap<(i32, i32), Arc<ChunkBlocks>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
+const CACHE_CAPACITY: usize = 192;
 
 fn chunk_blocks(chunk_x: i32, chunk_z: i32) -> Arc<ChunkBlocks> {
-    let key = (chunk_x, chunk_z);
-    if let Some(found) = cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return found.clone();
-    }
-    let generated = Arc::new(generate_blocks(chunk_x, chunk_z));
-    let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= CACHE_CAPACITY {
-        guard.clear();
-    }
-    guard.insert(key, generated.clone());
-    generated
+    static CACHE: crate::worldgen::memo::Memo<(i32, i32), Arc<ChunkBlocks>> = crate::worldgen::memo::Memo::new(CACHE_CAPACITY);
+    CACHE.get_or_init((chunk_x, chunk_z), || Arc::new(generate_blocks(chunk_x, chunk_z)))
 }
 
 /// Generated (unmodified) End block state at world position `(x, y, z)`.
@@ -567,6 +407,7 @@ mod tests {
         let a = *pillars();
         let b = *pillars();
         assert_eq!(a, b);
+        assert_eq!(a, spikes_for_seed(crate::terrain::SEED as i64));
         let mut heights: Vec<i32> = a.iter().map(|p| p.height).collect();
         heights.sort_unstable();
         assert_eq!(heights, vec![76, 79, 82, 85, 88, 91, 94, 97, 100, 103]);
@@ -577,8 +418,18 @@ mod tests {
             assert!((40.0..=44.0).contains(&d), "pillar {p:?} at ring distance {d}");
             assert_eq!((p.height - 76) / 9 + 2, p.radius, "radius follows the size index");
         }
-        // Slot 0 sits at angle 0 -> (42, 0).
+        // Slot 0 sits at angle -2 pi -> (42, 0).
         assert_eq!((a[0].x, a[0].z), (42, 0));
+        // The shuffle depends on the (masked) world seed only.
+        assert_eq!(spikes_for_seed(7), spikes_for_seed(7));
+        let sizes = |seed: i64| spikes_for_seed(seed).iter().map(|p| p.height).collect::<Vec<_>>();
+        assert!((0..20).any(|s| sizes(s) != sizes(0)), "different seeds shuffle differently");
+        // Vanilla positions: floor(42 * cos / sin(2 * (-pi + pi / 10 * i))).
+        for (i, p) in a.iter().enumerate() {
+            let angle = 2.0 * (-std::f64::consts::PI + std::f64::consts::PI / 10.0 * i as f64);
+            assert_eq!(p.x, (42.0 * angle.cos()).floor() as i32);
+            assert_eq!(p.z, (42.0 * angle.sin()).floor() as i32);
+        }
     }
 
     #[test]
@@ -587,69 +438,129 @@ mod tests {
             assert_eq!(generated_block(p.x, p.height, p.z), blocks::BEDROCK);
             assert_eq!(generated_block(p.x, p.height - 1, p.z), blocks::OBSIDIAN);
             assert_eq!(generated_block(p.x, p.height + 1, p.z), blocks::AIR, "crystal space stays free");
+            assert_eq!(generated_block(p.x, 66, p.z), if p.height > 66 { blocks::OBSIDIAN } else { blocks::AIR });
             let bars = generated_block(p.x + 2, p.height + 2, p.z);
             if p.guarded {
                 assert_eq!(blocks::by_state(bars).unwrap().name, "iron_bars");
-                assert_eq!(blocks::by_state(generated_block(p.x, p.height + 4, p.z)).unwrap().name, "iron_bars");
+                assert_eq!(blocks::by_state(generated_block(p.x, p.height + 3, p.z)).unwrap().name, "iron_bars");
+                assert_eq!(generated_block(p.x, p.height + 4, p.z), blocks::AIR);
             } else {
                 assert_eq!(bars, blocks::AIR);
             }
         }
     }
 
+    /// Distance (blocks) from the origin along `angle` to the last column holding end stone.
+    fn island_radius(angle: f64) -> i32 {
+        (0..220)
+            .rev()
+            .find(|r| island_extent((f64::from(*r) * angle.cos()) as i32, (f64::from(*r) * angle.sin()) as i32).is_some())
+            .unwrap_or(0)
+    }
+
     #[test]
-    fn main_island_is_end_stone_with_underside() {
+    fn main_island_is_end_stone_with_underside_and_vanilla_radius() {
         let (bottom, top) = island_extent(20, 20).unwrap();
-        assert!((ISLAND_TOP_Y - 3..=ISLAND_TOP_Y + 3).contains(&top));
         assert_eq!(generated_block(20, top, 20), END_STONE);
         assert_eq!(generated_block(20, top + 1, 20), blocks::AIR);
-        assert!(bottom < top - 10, "island has thickness");
+        assert!(bottom < top - 10, "island has thickness: {bottom}..{top}");
         assert_eq!(generated_block(20, bottom - 1, 20), blocks::AIR);
-        assert_eq!(island_extent(500, 500), None);
-        // The edge of the island is noise-shaped: the radius differs across angles.
-        let radii: Vec<i32> = (0..8)
-            .map(|k| {
-                let a = f64::from(k) * std::f64::consts::FRAC_PI_4;
-                (0..120)
-                    .rev()
-                    .find(|r| island_extent((f64::from(*r) * a.cos()) as i32, (f64::from(*r) * a.sin()) as i32).is_some())
-                    .unwrap()
-            })
-            .collect();
-        assert!(radii.iter().all(|r| (60..=100).contains(r)), "{radii:?}");
-        assert!(radii.iter().min() != radii.iter().max());
+        // The island surface sits near y 62 at its center.
+        let (_, center_top) = island_extent(0, 20).unwrap();
+        assert!((58..=66).contains(&center_top), "center top {center_top}");
+        // `end_islands` gives a main island of about 80..100 blocks radius that is noise shaped.
+        let radii: Vec<i32> = (0..8).map(|k| island_radius(f64::from(k) * std::f64::consts::FRAC_PI_4 + 0.3)).collect();
+        assert!(radii.iter().all(|r| (55..=140).contains(r)), "{radii:?}");
+        assert!(radii.iter().min() != radii.iter().max(), "{radii:?}");
+        // Void beyond it up to the outer ring.
+        for r in [150, 300, 600, 800] {
+            assert_eq!(island_extent(r, 0), None);
+            assert_eq!(island_extent(0, -r), None);
+        }
     }
 
     #[test]
     fn outer_islands_exist_far_away() {
-        let mut found = 0;
-        for cx in -40..40 {
-            for cz in -40..40 {
-                if island_extent(cx * 16 + 8, cz * 16 + 8).is_some() {
-                    found += 1;
-                    let d = f64::from(cx * 16 + 8).hypot(f64::from(cz * 16 + 8));
-                    assert!(d > 900.0 || d < 110.0, "island at distance {d}");
-                }
+        // Terrain only (no decoration): a coarse scan, checked in parallel.
+        let coords: Vec<(i32, i32)> = (-120..120).step_by(5).flat_map(|cx| (-120..120).step_by(5).map(move |cz| (cx, cz))).collect();
+        let found = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for part in coords.chunks(coords.len() / 8 + 1) {
+                let found = &found;
+                s.spawn(move || {
+                    for &(cx, cz) in part {
+                        let base = crate::worldgen::dim::end().base_chunk(cx, cz);
+                        if base.top.iter().any(|&t| t >= 0) {
+                            found.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let d = f64::from(cx * 16 + 8).hypot(f64::from(cz * 16 + 8));
+                            assert!(d > 700.0 || d < 150.0, "island at distance {d}");
+                        }
+                    }
+                });
             }
-        }
-        assert!(found > 20, "found {found}");
+        });
+        let found = found.into_inner();
+        assert!(found > 8, "found {found}");
     }
 
     #[test]
     fn podium_is_inactive_bedrock_ring_with_pillar_and_torches() {
-        assert_eq!(generated_block(0, PODIUM_Y, 0), blocks::BEDROCK);
-        assert_eq!(generated_block(0, PODIUM_Y + 2, 0), blocks::BEDROCK);
-        assert_eq!(generated_block(1, PODIUM_Y, 0), blocks::AIR, "portal disc is empty until activated");
-        assert_eq!(generated_block(3, PODIUM_Y, 0), blocks::BEDROCK);
-        assert_eq!(generated_block(0, PODIUM_Y - 1, 1), blocks::BEDROCK);
-        assert_eq!(blocks::by_state(generated_block(1, PODIUM_Y + 2, 0)).unwrap().name, "wall_torch");
-        assert_eq!(podium_state(1, PODIUM_Y, 0, true), Some(END_PORTAL));
+        let y0 = podium_y();
+        assert!((58..=66).contains(&y0), "podium y {y0}");
+        assert_eq!(generated_block(0, y0, 0), blocks::BEDROCK);
+        assert_eq!(generated_block(0, y0 + 3, 0), blocks::BEDROCK);
+        assert_eq!(generated_block(0, y0 + 4, 0), blocks::AIR);
+        assert_eq!(generated_block(1, y0, 0), blocks::AIR, "portal disc is empty until activated");
+        assert_eq!(generated_block(3, y0, 0), blocks::BEDROCK);
+        assert_eq!(generated_block(3, y0 - 1, 0), END_STONE, "end stone below the ring");
+        assert_eq!(generated_block(0, y0 - 1, 1), blocks::BEDROCK);
+        assert_eq!(blocks::by_state(generated_block(1, y0 + 2, 0)).unwrap().name, "wall_torch");
+        assert_eq!(podium_state(1, y0, 0, true), Some(END_PORTAL));
+        assert_eq!(dragon_egg_pos(), (0, y0 + 4, 0));
         let positions = exit_portal_positions();
-        assert!(positions.contains(&(2, PODIUM_Y, 0)));
-        assert!(!positions.contains(&(0, PODIUM_Y, 0)));
+        assert!(positions.contains(&(2, y0, 0)));
+        assert!(!positions.contains(&(0, y0, 0)));
+        assert_eq!(positions.len(), 20);
         for (x, y, z) in positions {
             assert_eq!(podium_state(x, y, z, true), Some(END_PORTAL));
         }
+    }
+
+    #[test]
+    fn decoration_places_chorus_and_small_islands() {
+        use crate::worldgen::dim;
+        let end = dim::end();
+        let (highlands, small) = (biome_id("end_highlands"), biome_id("small_end_islands"));
+        let (mut chorus, mut extra_island_blocks) = (0, 0);
+        let (mut seen_high, mut seen_small) = (false, false);
+        'scan: for cx in (-200..200).step_by(3) {
+            for cz in (-200..200).step_by(3) {
+                let id = end.columns(cx, cz).0[0];
+                if id == highlands && !seen_high && chorus < 5 {
+                    seen_high = true;
+                }
+                if id == highlands && chorus < 5 {
+                    let data = chunk_blocks(cx, cz);
+                    chorus += data.iter().filter(|&&b| blocks::by_state(u32::from(b)).is_some_and(|d| d.name == "chorus_plant")).count();
+                }
+                if id == small && extra_island_blocks == 0 {
+                    seen_small = true;
+                    let data = chunk_blocks(cx, cz);
+                    let base = end.base_chunk(cx, cz);
+                    extra_island_blocks += data.iter().zip(base.blocks.iter()).filter(|(a, b)| a != b).count();
+                }
+                if chorus >= 5 && extra_island_blocks > 0 {
+                    break 'scan;
+                }
+            }
+        }
+        assert!(seen_high && seen_small);
+        assert!(chorus > 0, "chorus plants on highlands islands");
+        assert!(extra_island_blocks > 0, "end_island_decorated blobs on small islands");
+    }
+
+    fn biome_id(name: &str) -> u8 {
+        crate::worldgen::surface::biome_registry_id(name)
     }
 
     #[test]
@@ -677,13 +588,27 @@ mod tests {
     }
 
     #[test]
-    fn chunk_data_matches_pointwise_generation() {
+    fn chunk_data_is_deterministic_and_matches_block_at() {
         for (cx, cz) in [(0, 0), (6, 0), (2, 2), (-3, 1)] {
             let data = generate_blocks(cx, cz);
+            assert_eq!(data, generate_blocks(cx, cz));
             for (lx, y, lz) in [(0, 63, 0), (5, 70, 9), (15, 48, 15), (8, 100, 3), (2, 30, 2)] {
                 let (x, z) = (cx * 16 + lx, cz * 16 + lz);
                 assert_eq!(u32::from(data[index(lx as usize, y, lz as usize)]), generated_block(x, y, z), "{x} {y} {z}");
             }
         }
+    }
+
+    #[test]
+    fn end_chunk_generation_is_fast_enough() {
+        // Warm up (compiles the density graph), then time uncached chunks.
+        let _ = generate_blocks(40, 40);
+        let start = std::time::Instant::now();
+        for i in 0..8 {
+            let _ = crate::worldgen::dim::end().generate(100 + i, 100);
+        }
+        let per_chunk = start.elapsed() / 8;
+        eprintln!("end chunk: {per_chunk:?}");
+        assert!(per_chunk < std::time::Duration::from_millis(500));
     }
 }

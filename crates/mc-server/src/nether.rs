@@ -1,7 +1,7 @@
-//! Deterministic Nether terrain generator (`minecraft:the_nether`, biome
-//! `minecraft:nether_wastes`): netherrack with large caves, lava sea at y <= 31,
-//! bedrock floor y 0..=4 and ceiling y 123..=127, soul sand and gravel patches,
-//! glowstone clusters hanging from the ceiling, and nether quartz ore.
+//! Vanilla Nether generator (`minecraft:the_nether`): `noise_settings/nether.json` terrain
+//! (lava sea at y <= 31, bedrock floor / ceiling via the surface rule), the five multi-noise
+//! nether biomes with their surface blocks, vanilla decoration features
+//! (`worldgen::nether_features`) and the fortress pieces of `nether_fortress`.
 //!
 //! Chunks have 16 sections (`y = 0..256`, logical interior `0..128`) and NO
 //! sky light; block light is computed from emissive blocks (lava, glowstone,
@@ -20,7 +20,7 @@ use mc_protocol::{
     registries::NETHER_WASTES_BIOME_ID,
 };
 
-use crate::{blocks, terrain};
+use crate::blocks;
 
 pub const MIN_Y: i32 = 0;
 pub const MAX_Y: i32 = 256;
@@ -28,242 +28,29 @@ pub const WORLD_HEIGHT: usize = NETHER_SECTIONS * 16;
 pub const LOGICAL_HEIGHT: i32 = 128;
 pub const LAVA_SEA_Y: i32 = 31;
 
-const NETHER_SEED: u64 = terrain::SEED ^ 0x4E45_5448_4552_0001;
-
-fn mix(mut z: u64) -> u64 {
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
-
-fn hash3(seed: u64, x: i32, y: i32, z: i32) -> u64 {
-    let mut h = mix(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
-    h = mix(h ^ u64::from(x as u32));
-    h = mix(h ^ (u64::from(y as u32) << 20) ^ 0x517c_c1b7);
-    mix(h ^ (u64::from(z as u32) << 8) ^ 0x2545_f491)
-}
-
-fn unit(hash: u64) -> f64 {
-    (hash >> 11) as f64 / (1_u64 << 53) as f64
-}
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        mix(self.0)
-    }
-
-    fn below(&mut self, bound: u64) -> u64 {
-        self.next() % bound
-    }
-
-    fn range(&mut self, min: i32, max: i32) -> i32 {
-        min + self.below((max - min + 1) as u64) as i32
-    }
-}
-
 type ChunkBlocks = Vec<u16>;
 
 fn index(x: usize, y: i32, z: usize) -> usize {
     ((y as usize) << 8) | (z << 4) | x
 }
 
-fn is_solid_nether_terrain(x: i32, y: i32, z: i32) -> bool {
-    let (fx, fy, fz) = (f64::from(x), f64::from(y), f64::from(z));
-    // Large cavern noise + medium detail.
-    let cavern = 0.65 * terrain::noise3(NETHER_SEED ^ 0x11, fx / 38.0, fy / 22.0, fz / 38.0)
-        + 0.35 * terrain::noise3(NETHER_SEED ^ 0x12, fx / 18.0, fy / 12.0, fz / 18.0);
-    // Broad 2D basin noise creates wide lava seas vs raised netherrack shelves.
-    let shelf = terrain::fbm2(NETHER_SEED ^ 0x13, fx / 84.0, fz / 84.0, 3);
-
-    let floor_bias = if y < 40 {
-        ((34.0 - fy) / 26.0).clamp(0.0, 0.9) + shelf * 0.35
-    } else {
-        shelf * 0.12
-    };
-    let ceiling_bias = if y > 92 {
-        ((fy - 92.0) / 24.0).powi(2) * 1.15
-    } else {
-        0.0
-    };
-    // Slight negative offset in the middle opens large caves.
-    let density = cavern + floor_bias + ceiling_bias - 0.14;
-    density > 0.0
-}
-
+/// Vanilla Nether chunk: `noise_settings/nether.json` noise fill + surface rule (bedrock,
+/// soul sand/soil, basalt, blackstone, nylium, gravel), then the decoration features and the
+/// fortress pieces overlapping the chunk.
 fn generate_blocks(chunk_x: i32, chunk_z: i32) -> ChunkBlocks {
-    let mut data = vec![blocks::AIR as u16; WORLD_HEIGHT * 256];
-    let (base_x, base_z) = (chunk_x * 16, chunk_z * 16);
-
-    // 1. Base bedrock floor/ceiling, netherrack caverns, and lava sea at y <= 31.
-    for lz in 0..16 {
-        for lx in 0..16 {
-            let (x, z) = (base_x + lx as i32, base_z + lz as i32);
-            for y in 0..LOGICAL_HEIGHT {
-                let state = if y == 0 || y == LOGICAL_HEIGHT - 1 {
-                    blocks::BEDROCK
-                } else if y <= 4
-                    && unit(hash3(NETHER_SEED ^ 0x21, x, y, z)) < f64::from(5 - y) / 5.0
-                {
-                    blocks::BEDROCK
-                } else if y >= 123
-                    && unit(hash3(NETHER_SEED ^ 0x22, x, y, z)) < f64::from(y - 122) / 5.0
-                {
-                    blocks::BEDROCK
-                } else if is_solid_nether_terrain(x, y, z) {
-                    blocks::NETHERRACK
-                } else if y <= LAVA_SEA_Y {
-                    blocks::LAVA
-                } else {
-                    blocks::AIR
-                };
-                data[index(lx, y, lz)] = state as u16;
-            }
-        }
-    }
-
-    // 2. Soul sand and gravel patches along lava shores and exposed shelves.
-    for lz in 0..16 {
-        for lx in 0..16 {
-            let (x, z) = (base_x + lx as i32, base_z + lz as i32);
-            let (fx, fz) = (f64::from(x), f64::from(z));
-            let soul_patch = terrain::noise2(NETHER_SEED ^ 0x31, fx / 26.0, fz / 26.0) > 0.36;
-            let gravel_patch = !soul_patch
-                && terrain::noise2(NETHER_SEED ^ 0x32, fx / 24.0, fz / 24.0) > 0.42;
-            if !soul_patch && !gravel_patch {
-                continue;
-            }
-            for y in 26..=42 {
-                let here = u32::from(data[index(lx, y, lz)]);
-                if here != blocks::NETHERRACK {
-                    continue;
-                }
-                let above = u32::from(data[index(lx, y + 1, lz)]);
-                let near_open = above == blocks::AIR
-                    || above == blocks::LAVA
-                    || (y + 2 < LOGICAL_HEIGHT
-                        && matches!(
-                            u32::from(data[index(lx, y + 2, lz)]),
-                            blocks::AIR | blocks::LAVA
-                        ));
-                if !near_open {
-                    continue;
-                }
-                if soul_patch {
-                    data[index(lx, y, lz)] = blocks::SOUL_SAND as u16;
-                } else if gravel_patch {
-                    // Only place gravel on top of solid support so it does not immediately fall.
-                    let below = u32::from(data[index(lx, y - 1, lz)]);
-                    if blocks::is_solid(below) {
-                        data[index(lx, y, lz)] = blocks::GRAVEL as u16;
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Nether quartz ore veins inside netherrack.
-    place_quartz_ore(&mut data, chunk_x, chunk_z);
-
-    // 4. Glowstone clusters hanging from the ceiling.
-    place_glowstone(&mut data, chunk_x, chunk_z);
-
-    // 5. Nether fortress pieces (deterministic per region, clipped per chunk).
+    let mut data = crate::worldgen::dim::nether().base_chunk(chunk_x, chunk_z).blocks.clone();
+    crate::worldgen::dim_features::apply(&mut data, chunk_x, chunk_z);
     crate::nether_fortress::apply_to_chunk(&mut data, chunk_x, chunk_z);
-
     data
-}
-
-fn place_quartz_ore(data: &mut ChunkBlocks, chunk_x: i32, chunk_z: i32) {
-    let mut rng = Rng(hash3(NETHER_SEED ^ 0x41, chunk_x, 0, chunk_z));
-    for _ in 0..16 {
-        let mut x = rng.range(0, 15);
-        let mut y = rng.range(10, 117);
-        let mut z = rng.range(0, 15);
-        let vein_size = rng.range(6, 12);
-        for _ in 0..vein_size {
-            if (0..16).contains(&x) && (0..16).contains(&z) && (5..123).contains(&y) {
-                let slot = &mut data[index(x as usize, y, z as usize)];
-                if u32::from(*slot) == blocks::NETHERRACK {
-                    *slot = blocks::NETHER_QUARTZ_ORE as u16;
-                }
-            }
-            x += rng.range(-1, 1);
-            y += rng.range(-1, 1);
-            z += rng.range(-1, 1);
-        }
-    }
-}
-
-fn place_glowstone(data: &mut ChunkBlocks, chunk_x: i32, chunk_z: i32) {
-    let mut rng = Rng(hash3(NETHER_SEED ^ 0x51, chunk_x, 0, chunk_z));
-    for _ in 0..10 {
-        let sx = rng.range(2, 13);
-        let sz = rng.range(2, 13);
-        // Find a ceiling underside: netherrack directly above air.
-        let mut anchor_y = None;
-        for y in (45..=121).rev() {
-            if u32::from(data[index(sx as usize, y, sz as usize)]) == blocks::NETHERRACK
-                && u32::from(data[index(sx as usize, y - 1, sz as usize)]) == blocks::AIR
-            {
-                anchor_y = Some(y - 1);
-                break;
-            }
-        }
-        let Some(ay) = anchor_y else {
-            continue;
-        };
-        data[index(sx as usize, ay, sz as usize)] = blocks::GLOWSTONE as u16;
-        let mut placed = vec![(sx, ay, sz)];
-        let steps = rng.range(12, 26);
-        for _ in 0..steps {
-            let (px, py, pz) = placed[rng.below(placed.len() as u64) as usize];
-            let (dx, dy, dz) = match rng.below(6) {
-                0 => (1, 0, 0),
-                1 => (-1, 0, 0),
-                2 => (0, 0, 1),
-                3 => (0, 0, -1),
-                _ => (0, -1, 0), // bias downward into stalactite shape
-            };
-            let (nx, ny, nz) = (px + dx, py + dy, pz + dz);
-            if !(1..15).contains(&nx)
-                || !(1..15).contains(&nz)
-                || !(34..ay).contains(&ny)
-            {
-                continue;
-            }
-            let slot = &mut data[index(nx as usize, ny, nz as usize)];
-            if u32::from(*slot) == blocks::AIR {
-                *slot = blocks::GLOWSTONE as u16;
-                placed.push((nx, ny, nz));
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------- cache & API
 
-const CACHE_CAPACITY: usize = 96;
-
-fn cache() -> &'static Mutex<HashMap<(i32, i32), Arc<ChunkBlocks>>> {
-    static CACHE: OnceLock<Mutex<HashMap<(i32, i32), Arc<ChunkBlocks>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
+const CACHE_CAPACITY: usize = 192;
 
 fn chunk_blocks(chunk_x: i32, chunk_z: i32) -> Arc<ChunkBlocks> {
-    let key = (chunk_x, chunk_z);
-    if let Some(found) = cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return found.clone();
-    }
-    let generated = Arc::new(generate_blocks(chunk_x, chunk_z));
-    let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= CACHE_CAPACITY {
-        guard.clear();
-    }
-    guard.insert(key, generated.clone());
-    generated
+    static CACHE: crate::worldgen::memo::Memo<(i32, i32), Arc<ChunkBlocks>> = crate::worldgen::memo::Memo::new(CACHE_CAPACITY);
+    CACHE.get_or_init((chunk_x, chunk_z), || Arc::new(generate_blocks(chunk_x, chunk_z)))
 }
 
 /// Generated (unmodified) Nether block state at world position `(x, y, z)`.
@@ -507,11 +294,32 @@ mod tests {
         assert!(*counts.get(&blocks::NETHERRACK).unwrap_or(&0) > 10_000);
         assert!(*counts.get(&blocks::AIR).unwrap_or(&0) > 10_000, "expected large caves");
         assert!(lava_at_31 > 0, "expected lava sea at y 31");
-        assert_eq!(lava_above_31, 0, "lava sea should not exceed y 31");
-        assert!(*counts.get(&blocks::SOUL_SAND).unwrap_or(&0) > 0, "expected soul sand patches");
+        // Only delta lava pools and springs put lava above the sea (the base terrain never does).
+        assert!(lava_above_31 * 4 < lava_at_31 * 10, "lava above the sea: {lava_above_31}");
+        let count = |name: &str| *counts.get(&crate::wgblocks::state(name)).unwrap_or(&0);
+        let surface_blocks: usize = ["soul_sand", "soul_soil", "crimson_nylium", "warped_nylium", "blackstone"].iter().map(|n| count(n)).sum();
+        assert!(surface_blocks > 0, "expected biome surface blocks");
         assert!(*counts.get(&blocks::GRAVEL).unwrap_or(&0) > 0, "expected gravel patches");
         assert!(*counts.get(&blocks::GLOWSTONE).unwrap_or(&0) > 0, "expected glowstone on ceiling");
+        assert!(*counts.get(&crate::wgblocks::state("magma_block")).unwrap_or(&0) > 0, "expected magma");
+        assert!(*counts.get(&crate::wgblocks::state("nether_gold_ore")).unwrap_or(&0) > 0, "expected nether gold");
         assert!(*counts.get(&blocks::NETHER_QUARTZ_ORE).unwrap_or(&0) > 0, "expected quartz ore");
+    }
+
+    #[test]
+    fn nether_chunk_generation_speed() {
+        let _ = generate_blocks(300, 300); // warm-up: compiles the density graph and features
+        let start = std::time::Instant::now();
+        let mut n = 0;
+        for cx in 320..326 {
+            for cz in 320..326 {
+                let _ = chunk_blocks(cx, cz);
+                n += 1;
+            }
+        }
+        let per_chunk = start.elapsed() / n;
+        eprintln!("nether chunk incl. decoration: {per_chunk:?}");
+        assert!(per_chunk < std::time::Duration::from_millis(400), "{per_chunk:?}");
     }
 
     #[test]

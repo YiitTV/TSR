@@ -1,6 +1,6 @@
 //! Vanilla Perlin-family noise: `ImprovedNoise`, `PerlinNoise`, `NormalNoise`, `BlendedNoise`.
 
-use super::random::Xoroshiro;
+use super::random::NoiseRng;
 
 const GRADIENT: [[i32; 3]; 16] = [
     [1, 1, 0],
@@ -45,7 +45,7 @@ pub struct ImprovedNoise {
 }
 
 impl ImprovedNoise {
-    pub fn new(random: &mut Xoroshiro) -> Self {
+    pub fn new<R: NoiseRng>(random: &mut R) -> Self {
         let xo = random.next_double() * 256.0;
         let yo = random.next_double() * 256.0;
         let zo = random.next_double() * 256.0;
@@ -129,8 +129,8 @@ pub struct PerlinNoise {
 
 impl PerlinNoise {
     /// `PerlinNoise.create` (new initialization: one forked octave stream per level).
-    pub fn create(random: &mut Xoroshiro, first_octave: i32, amplitudes: &[f64]) -> Self {
-        let factory = random.fork_positional();
+    pub fn create<R: NoiseRng>(random: &mut R, first_octave: i32, amplitudes: &[f64]) -> Self {
+        let factory = random.fork_factory();
         let levels = amplitudes
             .iter()
             .enumerate()
@@ -145,7 +145,7 @@ impl PerlinNoise {
     }
 
     /// `PerlinNoise.createLegacyForBlendedNoise` for octaves `-count+1..=0` (all amplitude 1).
-    pub fn legacy(random: &mut Xoroshiro, octave_count: usize) -> Self {
+    pub fn legacy<R: NoiseRng>(random: &mut R, octave_count: usize) -> Self {
         let n = octave_count;
         let mut levels: Vec<Option<ImprovedNoise>> = vec![None; n];
         levels[n - 1] = Some(ImprovedNoise::new(random));
@@ -153,6 +153,27 @@ impl PerlinNoise {
             levels[m] = Some(ImprovedNoise::new(random));
         }
         Self::finish(levels, vec![1.0; n], -(n as i32 - 1))
+    }
+
+    /// `PerlinNoise.createLegacyForLegacyNetherBiome`: the pre-1.18 octave initialisation
+    /// (high-frequency octaves skip 262144 values each).
+    pub fn legacy_nether_biome<R: NoiseRng>(random: &mut R, first_octave: i32, amplitudes: &[f64]) -> Self {
+        let n = amplitudes.len();
+        let j = -first_octave;
+        let mut levels: Vec<Option<ImprovedNoise>> = vec![None; n];
+        let zero = ImprovedNoise::new(random);
+        if j >= 0 && (j as usize) < n && amplitudes[j as usize] != 0.0 {
+            levels[j as usize] = Some(zero);
+        }
+        for k in (0..j.max(0)).rev() {
+            if (k as usize) < n && amplitudes[k as usize] != 0.0 {
+                levels[k as usize] = Some(ImprovedNoise::new(random));
+            } else {
+                random.skip_octave();
+            }
+        }
+        assert!(j >= n as i32 - 1, "positive octaves are not supported");
+        Self::finish(levels, amplitudes.to_vec(), first_octave)
     }
 
     fn finish(levels: Vec<Option<ImprovedNoise>>, amplitudes: Vec<f64>, first_octave: i32) -> Self {
@@ -193,9 +214,20 @@ pub struct NormalNoise {
 }
 
 impl NormalNoise {
-    pub fn create(random: &mut Xoroshiro, first_octave: i32, amplitudes: &[f64]) -> Self {
+    pub fn create<R: NoiseRng>(random: &mut R, first_octave: i32, amplitudes: &[f64]) -> Self {
         let first = PerlinNoise::create(random, first_octave, amplitudes);
         let second = PerlinNoise::create(random, first_octave, amplitudes);
+        Self::with_levels(first, second, amplitudes)
+    }
+
+    /// `NormalNoise.createLegacyNetherBiome` (nether temperature / vegetation noise).
+    pub fn create_legacy_nether_biome<R: NoiseRng>(random: &mut R, first_octave: i32, amplitudes: &[f64]) -> Self {
+        let first = PerlinNoise::legacy_nether_biome(random, first_octave, amplitudes);
+        let second = PerlinNoise::legacy_nether_biome(random, first_octave, amplitudes);
+        Self::with_levels(first, second, amplitudes)
+    }
+
+    fn with_levels(first: PerlinNoise, second: PerlinNoise, amplitudes: &[f64]) -> Self {
         let mut min = i32::MAX;
         let mut max = i32::MIN;
         for (i, &a) in amplitudes.iter().enumerate() {
@@ -229,8 +261,8 @@ pub struct BlendedNoise {
 }
 
 impl BlendedNoise {
-    pub fn new(
-        random: &mut Xoroshiro,
+    pub fn new<R: NoiseRng>(
+        random: &mut R,
         xz_scale: f64,
         y_scale: f64,
         xz_factor: f64,
@@ -308,6 +340,7 @@ impl BlendedNoise {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::random::Xoroshiro;
 
     #[test]
     fn improved_noise_is_zero_at_lattice_points_and_bounded() {

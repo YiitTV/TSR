@@ -10,13 +10,46 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use super::noise::{BlendedNoise, NormalNoise};
-use super::random::{Xoroshiro, XoroshiroFactory};
+use super::{
+    random::{AnyFactory, LegacyRandom, Xoroshiro, XoroshiroFactory},
+    simplex::EndIslands,
+};
 
 pub const MIN_Y: i32 = -64;
 pub const CELL_W: i32 = 4;
 pub const CELL_H: i32 = 8;
 pub const GRID_XZ: usize = 5;
 pub const GRID_Y: usize = 49;
+
+/// Interpolation grid geometry of a noise settings block (`noise.min_y/height/size_*`).
+#[derive(Clone, Copy, Debug)]
+pub struct GridCfg {
+    pub min_y: i32,
+    pub cell_w: i32,
+    pub cell_h: i32,
+    pub grid_xz: usize,
+    pub grid_y: usize,
+}
+
+impl GridCfg {
+    pub const OVERWORLD: GridCfg = GridCfg { min_y: MIN_Y, cell_w: CELL_W, cell_h: CELL_H, grid_xz: GRID_XZ, grid_y: GRID_Y };
+
+    /// From `noise_settings.noise` (`size_horizontal`/`size_vertical` are in quarts).
+    pub fn from_json(noise: &Value) -> Self {
+        let min_y = noise["min_y"].as_i64().unwrap() as i32;
+        let height = noise["height"].as_i64().unwrap() as i32;
+        let cell_w = noise["size_horizontal"].as_i64().unwrap() as i32 * 4;
+        let cell_h = noise["size_vertical"].as_i64().unwrap() as i32 * 4;
+        Self { min_y, cell_w, cell_h, grid_xz: (16 / cell_w + 1) as usize, grid_y: (height / cell_h + 1) as usize }
+    }
+}
+
+/// How the density graph's randoms are seeded (`RandomState`).
+#[derive(Clone, Copy, Debug)]
+pub struct DensitySeed {
+    pub factory: AnyFactory,
+    pub level_seed: i64,
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Unary {
@@ -60,9 +93,12 @@ enum Node {
     Cache2D { inner: usize, slot: usize },
     CacheOnce { inner: usize, slot: usize },
     FindTop { density: usize, lower: i32, upper: usize, cell_h: i32 },
+    EndIslands(usize),
 }
 
 pub struct Density {
+    cfg: GridCfg,
+    islands: Vec<EndIslands>,
     nodes: Vec<Node>,
     noises: Vec<NormalNoise>,
     blended: Vec<BlendedNoise>,
@@ -85,7 +121,8 @@ pub struct Ctx {
 
 struct Builder<'a> {
     json: &'a Value,
-    factory: XoroshiroFactory,
+    seed: DensitySeed,
+    islands: Vec<EndIslands>,
     nodes: Vec<Node>,
     named: HashMap<String, usize>,
     noise_ids: HashMap<String, usize>,
@@ -118,8 +155,17 @@ impl<'a> Builder<'a> {
         let params = &self.json["noise"][name];
         let first = params["firstOctave"].as_i64().unwrap_or_else(|| panic!("unknown noise {name}")) as i32;
         let amps: Vec<f64> = params["amplitudes"].as_array().expect("amplitudes").iter().map(|v| v.as_f64().unwrap()).collect();
-        let mut random = self.factory.from_hash_of(name);
-        self.noises.push(NormalNoise::create(&mut random, first, &amps));
+        let legacy = self.seed.factory.is_legacy();
+        let noise = if legacy && (name == "minecraft:temperature" || name == "minecraft:vegetation") {
+            // RandomState.NoiseWiringHelper: nether climate noise keeps the pre-1.18 seeding.
+            let salt = i64::from(name == "minecraft:vegetation");
+            let mut random = LegacyRandom::new(self.seed.level_seed.wrapping_add(salt));
+            NormalNoise::create_legacy_nether_biome(&mut random, -7, &[1.0, 1.0])
+        } else {
+            let mut random = self.seed.factory.from_hash_of(name);
+            NormalNoise::create(&mut random, first, &amps)
+        };
+        self.noises.push(noise);
         self.noise_ids.insert(name.to_string(), self.noises.len() - 1);
         self.noises.len() - 1
     }
@@ -231,15 +277,18 @@ impl<'a> Builder<'a> {
                 self.push(Node::Weird { input, noise, type2 })
             }
             "old_blended_noise" => {
-                let mut random: Xoroshiro = self.factory.from_hash_of("minecraft:terrain");
-                self.blended.push(BlendedNoise::new(
-                    &mut random,
-                    num(v, "xz_scale"),
-                    num(v, "y_scale"),
-                    num(v, "xz_factor"),
-                    num(v, "y_factor"),
-                    num(v, "smear_scale_multiplier"),
-                ));
+                let (xs, ys, xf, yf, sm) =
+                    (num(v, "xz_scale"), num(v, "y_scale"), num(v, "xz_factor"), num(v, "y_factor"), num(v, "smear_scale_multiplier"));
+                if self.seed.factory.is_legacy() {
+                    let mut random = LegacyRandom::new(self.seed.level_seed);
+                    self.blended.push(BlendedNoise::new(&mut random, xs, ys, xf, yf, sm));
+                } else {
+                    let mut random: Xoroshiro = match self.seed.factory {
+                        AnyFactory::X(f) => f.from_hash_of("minecraft:terrain"),
+                        AnyFactory::L(_) => unreachable!(),
+                    };
+                    self.blended.push(BlendedNoise::new(&mut random, xs, ys, xf, yf, sm));
+                }
                 let idx = self.blended.len() - 1;
                 self.push(Node::Blended(idx))
             }
@@ -269,6 +318,11 @@ impl<'a> Builder<'a> {
                 self.push(Node::CacheOnce { inner, slot })
             }
             "cache_all_in_cell" | "blend_density" => self.build(&v["argument"]),
+            "end_islands" => {
+                self.islands.push(EndIslands::new(self.seed.level_seed));
+                let idx = self.islands.len() - 1;
+                self.push(Node::EndIslands(idx))
+            }
             "blend_alpha" => self.push(Node::Const(1.0)),
             "blend_offset" | "beardifier" => self.push(Node::Const(0.0)),
             "find_top_surface" => {
@@ -306,9 +360,20 @@ impl<'a> Builder<'a> {
 impl Density {
     /// Compiles the named roots (density function ids or inline JSON values) against a seed factory.
     pub fn compile(json: &Value, factory: XoroshiroFactory, roots: &[(&str, &Value)]) -> (Self, HashMap<String, usize>) {
+        Self::compile_with(json, DensitySeed { factory: AnyFactory::X(factory), level_seed: 0 }, GridCfg::OVERWORLD, roots)
+    }
+
+    /// [`Self::compile`] for any dimension: seeding scheme and interpolation grid are explicit.
+    pub fn compile_with(
+        json: &Value,
+        seed: DensitySeed,
+        cfg: GridCfg,
+        roots: &[(&str, &Value)],
+    ) -> (Self, HashMap<String, usize>) {
         let mut b = Builder {
             json,
-            factory,
+            seed,
+            islands: Vec::new(),
             nodes: Vec::new(),
             named: HashMap::new(),
             noise_ids: HashMap::new(),
@@ -326,6 +391,8 @@ impl Density {
         }
         (
             Self {
+                cfg,
+                islands: b.islands,
                 nodes: b.nodes,
                 noises: b.noises,
                 blended: b.blended,
@@ -358,14 +425,15 @@ impl Density {
         c.oz = oz;
         for slot in 0..self.interp_nodes.len() {
             let Node::Interpolated { inner, .. } = self.nodes[self.interp_nodes[slot]] else { unreachable!() };
-            let mut grid = vec![0.0; GRID_XZ * GRID_XZ * GRID_Y];
-            for ix in 0..GRID_XZ {
-                for iz in 0..GRID_XZ {
-                    for iy in 0..GRID_Y {
-                        let x = ox + ix as i32 * CELL_W;
-                        let z = oz + iz as i32 * CELL_W;
-                        let y = MIN_Y + iy as i32 * CELL_H;
-                        grid[(ix * GRID_XZ + iz) * GRID_Y + iy] = self.eval(inner, c, x, y, z);
+            let cfg = self.cfg;
+            let mut grid = vec![0.0; cfg.grid_xz * cfg.grid_xz * cfg.grid_y];
+            for ix in 0..cfg.grid_xz {
+                for iz in 0..cfg.grid_xz {
+                    for iy in 0..cfg.grid_y {
+                        let x = ox + ix as i32 * cfg.cell_w;
+                        let z = oz + iz as i32 * cfg.cell_w;
+                        let y = cfg.min_y + iy as i32 * cfg.cell_h;
+                        grid[(ix * cfg.grid_xz + iz) * cfg.grid_y + iy] = self.eval(inner, c, x, y, z);
                     }
                 }
             }
@@ -446,9 +514,9 @@ impl Density {
             Node::Blended(i) => self.blended[*i].compute(x, y, z),
             Node::Interpolated { inner, slot } => {
                 if c.grid_active {
-                    let (lx, ly, lz) = (x - c.ox, y - MIN_Y, z - c.oz);
-                    if (0..=16).contains(&lx) && (0..=(GRID_Y as i32 - 1) * CELL_H).contains(&ly) && (0..=16).contains(&lz) {
-                        return trilinear(&c.grids[*slot], lx, ly, lz);
+                    let (lx, ly, lz) = (x - c.ox, y - self.cfg.min_y, z - c.oz);
+                    if (0..=16).contains(&lx) && (0..=(self.cfg.grid_y as i32 - 1) * self.cfg.cell_h).contains(&ly) && (0..=16).contains(&lz) {
+                        return trilinear(&self.cfg, &c.grids[*slot], lx, ly, lz);
                     }
                 }
                 self.eval(*inner, c, x, y, z)
@@ -480,6 +548,7 @@ impl Density {
                 c.once[*slot] = (x, y, z, v);
                 v
             }
+            Node::EndIslands(i) => self.islands[*i].compute(x, z),
             Node::FindTop { density, lower, upper, cell_h } => {
                 let top = (self.eval(*upper, c, x, y, z) / f64::from(*cell_h)).floor() as i32 * cell_h;
                 if top <= *lower {
@@ -526,14 +595,15 @@ impl Density {
 }
 
 #[inline]
-fn trilinear(grid: &[f64], lx: i32, ly: i32, lz: i32) -> f64 {
-    let cx = (lx / CELL_W).min(GRID_XZ as i32 - 2);
-    let cz = (lz / CELL_W).min(GRID_XZ as i32 - 2);
-    let cy = (ly / CELL_H).min(GRID_Y as i32 - 2);
-    let fx = f64::from(lx - cx * CELL_W) / f64::from(CELL_W);
-    let fz = f64::from(lz - cz * CELL_W) / f64::from(CELL_W);
-    let fy = f64::from(ly - cy * CELL_H) / f64::from(CELL_H);
-    let at = |dx: i32, dz: i32, dy: i32| grid[((cx + dx) as usize * GRID_XZ + (cz + dz) as usize) * GRID_Y + (cy + dy) as usize];
+fn trilinear(cfg: &GridCfg, grid: &[f64], lx: i32, ly: i32, lz: i32) -> f64 {
+    let (cell_w, cell_h, gxz, gy) = (cfg.cell_w, cfg.cell_h, cfg.grid_xz, cfg.grid_y);
+    let cx = (lx / cell_w).min(gxz as i32 - 2);
+    let cz = (lz / cell_w).min(gxz as i32 - 2);
+    let cy = (ly / cell_h).min(gy as i32 - 2);
+    let fx = f64::from(lx - cx * cell_w) / f64::from(cell_w);
+    let fz = f64::from(lz - cz * cell_w) / f64::from(cell_w);
+    let fy = f64::from(ly - cy * cell_h) / f64::from(cell_h);
+    let at = |dx: i32, dz: i32, dy: i32| grid[((cx + dx) as usize * gxz + (cz + dz) as usize) * gy + (cy + dy) as usize];
     let lerp = |t: f64, a: f64, b: f64| a + t * (b - a);
     let y00 = lerp(fy, at(0, 0, 0), at(0, 0, 1));
     let y10 = lerp(fy, at(1, 0, 0), at(1, 0, 1));

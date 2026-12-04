@@ -13,14 +13,52 @@ use super::{
     HEIGHT, MIN_Y,
     biome_source::ChunkBiomes,
     noise::NormalNoise,
-    random::{Xoroshiro, XoroshiroFactory},
+    random::{AnyFactory, NoiseRng, Xoroshiro},
 };
 use crate::{biomes::Biome, blocks};
 
+/// Per-chunk biome lookup used by the `biome` / `temperature` conditions
+/// (`(qy * 4 + qz) * 4 + qx` cell, registry id result).
+pub trait BiomeCells {
+    fn cell_id(&self, qx: usize, qy: usize, qz: usize) -> u8;
+}
+
+impl BiomeCells for ChunkBiomes {
+    fn cell_id(&self, qx: usize, qy: usize, qz: usize) -> u8 {
+        self.cell(qx, qy, qz).registry_id()
+    }
+}
+
+impl BiomeCells for std::sync::MutexGuard<'_, ChunkBiomes> {
+    fn cell_id(&self, qx: usize, qy: usize, qz: usize) -> u8 {
+        self.cell(qx, qy, qz).registry_id()
+    }
+}
+
+/// Network id of a biome registry entry (`minecraft:` prefix optional).
+pub fn biome_registry_id(name: &str) -> u8 {
+    let full = if name.contains(':') { name.to_owned() } else { format!("minecraft:{name}") };
+    let (_, entries) = mc_protocol::registries::SYNCED_REGISTRIES
+        .iter()
+        .find(|(id, _)| *id == "minecraft:worldgen/biome")
+        .expect("biome registry");
+    entries.iter().position(|e| *e == full).unwrap_or_else(|| panic!("biome {full}")) as u8
+}
+
+/// Dimension parameters of a [`SurfaceSystem`].
+#[derive(Clone, Copy, Debug)]
+pub struct SurfaceCfg {
+    pub min_y: i32,
+    pub height: i32,
+    pub default_block: u32,
+    pub legacy_random: bool,
+    pub overworld: bool,
+}
+
 enum Cond {
-    Biome(Vec<Biome>),
+    Biome(Vec<u8>),
     Noise { noise: usize, min: f64, max: f64 },
-    Gradient { factory: XoroshiroFactory, true_at: i32, false_at: i32 },
+    Gradient { factory: AnyFactory, true_at: i32, false_at: i32 },
     YAbove { anchor: i32, mult: i32, stone: bool },
     Water { offset: i32, mult: i32, stone: bool },
     Temperature,
@@ -44,8 +82,9 @@ pub struct SurfaceSystem {
     surface_noise: usize,
     secondary_noise: usize,
     clay_offset_noise: usize,
-    noise_random: XoroshiroFactory,
+    noise_random: AnyFactory,
     bands: Vec<u32>,
+    cfg: SurfaceCfg,
 }
 
 /// Per-position evaluation state.
@@ -62,21 +101,21 @@ struct Ctx<'a> {
     steep: Cell<Option<bool>>,
     /// WORLD_SURFACE heights (top non-air y) of the chunk, `[z * 16 + x]`.
     heights: &'a [i16; 256],
-    biomes: &'a ChunkBiomes,
-    biome: Cell<Option<Biome>>,
+    biomes: &'a dyn BiomeCells,
+    biome: Cell<Option<u8>>,
 }
 
 fn is_fluid(state: u32) -> bool {
     (blocks::WATER..=blocks::WATER + 15).contains(&state) || (blocks::LAVA..=blocks::LAVA + 15).contains(&state)
 }
 
-fn anchor(v: &Value) -> i32 {
+fn anchor(v: &Value, min_y: i32, height: i32) -> i32 {
     if let Some(n) = v["absolute"].as_i64() {
         n as i32
     } else if let Some(n) = v["above_bottom"].as_i64() {
-        MIN_Y + n as i32
+        min_y + n as i32
     } else if let Some(n) = v["below_top"].as_i64() {
-        MIN_Y + HEIGHT - 1 - n as i32
+        min_y + height - 1 - n as i32
     } else {
         panic!("unknown vertical anchor {v}")
     }
@@ -84,7 +123,9 @@ fn anchor(v: &Value) -> i32 {
 
 struct Compiler<'a> {
     json: &'a Value,
-    factory: XoroshiroFactory,
+    factory: AnyFactory,
+    min_y: i32,
+    height: i32,
     noises: Vec<NormalNoise>,
     names: Vec<String>,
 }
@@ -122,7 +163,7 @@ impl Compiler<'_> {
                     .as_array()
                     .unwrap()
                     .iter()
-                    .map(|b| Biome::from_name(b.as_str().unwrap()).unwrap_or_else(|| panic!("biome {b}")))
+                    .map(|b| biome_registry_id(b.as_str().unwrap()))
                     .collect(),
             ),
             "noise_threshold" => Cond::Noise {
@@ -131,12 +172,12 @@ impl Compiler<'_> {
                 max: v["max_threshold"].as_f64().unwrap(),
             },
             "vertical_gradient" => Cond::Gradient {
-                factory: self.factory.from_hash_of(v["random_name"].as_str().unwrap()).fork_positional(),
-                true_at: anchor(&v["true_at_and_below"]),
-                false_at: anchor(&v["false_at_and_above"]),
+                factory: self.factory.from_hash_of(v["random_name"].as_str().unwrap()).fork_factory(),
+                true_at: anchor(&v["true_at_and_below"], self.min_y, self.height),
+                false_at: anchor(&v["false_at_and_above"], self.min_y, self.height),
             },
             "y_above" => Cond::YAbove {
-                anchor: anchor(&v["anchor"]),
+                anchor: anchor(&v["anchor"], self.min_y, self.height),
                 mult: int("surface_depth_multiplier"),
                 stone: flag("add_stone_depth"),
             },
@@ -218,21 +259,34 @@ fn generate_bands(random: &mut Xoroshiro) -> Vec<u32> {
 impl SurfaceSystem {
     pub fn new(seed: i64) -> Self {
         let json: Value = serde_json::from_str(super::DATA).expect("bundled worldgen data");
-        let factory = Xoroshiro::from_seed(seed).fork_positional();
-        let mut compiler = Compiler { json: &json, factory, noises: Vec::new(), names: Vec::new() };
-        let rule = compiler.rule(&json["noise_settings"]["surface_rule"]);
+        let cfg = SurfaceCfg { min_y: MIN_Y, height: HEIGHT, default_block: blocks::STONE, legacy_random: false, overworld: true };
+        Self::with_rule(&json, &json["noise_settings"]["surface_rule"], seed, cfg)
+    }
+
+    /// Compiles `rule` against a noise dictionary (`json["noise"]`) for any dimension.
+    pub fn with_rule(json: &Value, rule: &Value, seed: i64, cfg: SurfaceCfg) -> Self {
+        let factory = AnyFactory::from_seed(seed, cfg.legacy_random);
+        let mut compiler =
+            Compiler { json, factory, min_y: cfg.min_y, height: cfg.height, noises: Vec::new(), names: Vec::new() };
+        let rule = compiler.rule(rule);
         let surface_noise = compiler.noise("minecraft:surface");
         let secondary_noise = compiler.noise("minecraft:surface_secondary");
         let clay_offset_noise = compiler.noise("minecraft:clay_bands_offset");
-        let mut band_random = factory.from_hash_of("minecraft:clay_bands");
+        let bands = if cfg.overworld {
+            let AnyFactory::X(xf) = factory else { unreachable!() };
+            generate_bands(&mut xf.from_hash_of("minecraft:clay_bands"))
+        } else {
+            Vec::new()
+        };
         Self {
             rule,
             noises: compiler.noises,
             surface_noise,
             secondary_noise,
             clay_offset_noise,
-            noise_random: factory.from_hash_of("minecraft:surface").fork_positional(),
-            bands: generate_bands(&mut band_random),
+            noise_random: factory.from_hash_of("minecraft:surface").fork_factory(),
+            bands,
+            cfg,
         }
     }
 
@@ -248,13 +302,13 @@ impl SurfaceSystem {
         self.bands[((y + off + len).rem_euclid(len)) as usize]
     }
 
-    fn biome(&self, ctx: &Ctx) -> Biome {
+    fn biome(&self, ctx: &Ctx) -> u8 {
         if let Some(b) = ctx.biome.get() {
             return b;
         }
-        let b = ctx.biomes.cell(
+        let b = ctx.biomes.cell_id(
             ((ctx.x & 15) >> 2) as usize,
-            ((ctx.y - MIN_Y) >> 2) as usize,
+            ((ctx.y - self.cfg.min_y) >> 2) as usize,
             ((ctx.z & 15) >> 2) as usize,
         );
         ctx.biome.set(Some(b));
@@ -295,7 +349,7 @@ impl SurfaceSystem {
                     || ctx.y + if *stone { ctx.stone_above } else { 0 }
                         >= ctx.water_height + offset + ctx.surface_depth * mult
             }
-            Cond::Temperature => matches!(self.biome(ctx), Biome::FrozenOcean),
+            Cond::Temperature => self.biome(ctx) == Biome::FrozenOcean.registry_id(),
             Cond::Steep => {
                 if let Some(v) = ctx.steep.get() {
                     return v;
@@ -343,7 +397,7 @@ impl SurfaceSystem {
         x: i32,
         z: i32,
         heights: &'a [i16; 256],
-        biomes: &'a ChunkBiomes,
+        biomes: &'a dyn BiomeCells,
         prelim: &[i32; 16],
     ) -> Ctx<'a> {
         let surface_depth = self.surface_depth(x, z);
@@ -387,35 +441,36 @@ impl SurfaceSystem {
         data: &[u16],
         surface: &[i16; 256],
         floor: &[i16; 256],
-        biomes: &ChunkBiomes,
+        biomes: &dyn BiomeCells,
         chunk_x: i32,
         chunk_z: i32,
     ) -> [Option<u32>; 256] {
-        let prelim = Self::prelim_levels(chunk_x, chunk_z);
+        let prelim = if self.cfg.overworld { Self::prelim_levels(chunk_x, chunk_z) } else { [0; 16] };
+        let (min_y, height) = (self.cfg.min_y, self.cfg.height);
         let mut out = [None; 256];
         for lz in 0..16_usize {
             for lx in 0..16_usize {
                 let col = lz * 16 + lx;
                 let top = i32::from(floor[col]);
-                if top < MIN_Y {
+                if top < min_y {
                     continue;
                 }
-                let at = (((top - MIN_Y) as usize) << 8) | col;
-                if u32::from(data[at]) != blocks::STONE {
+                let at = (((top - min_y) as usize) << 8) | col;
+                if u32::from(data[at]) != self.cfg.default_block {
                     continue;
                 }
                 let (x, z) = (chunk_x * 16 + lx as i32, chunk_z * 16 + lz as i32);
                 let mut ctx = self.make_ctx(x, z, surface, biomes, &prelim);
                 // Fluid directly above the floor sets the water height.
                 let mut y = top + 1;
-                while y < MIN_Y + HEIGHT && is_fluid(u32::from(data[(((y - MIN_Y) as usize) << 8) | col])) {
+                while y < min_y + height && is_fluid(u32::from(data[(((y - min_y) as usize) << 8) | col])) {
                     y += 1;
                 }
                 ctx.water_height = if y > top + 1 { y } else { i32::MIN };
                 let mut k = top - 1;
-                let mut below = MIN_Y;
-                while k >= MIN_Y {
-                    let s = u32::from(data[(((k - MIN_Y) as usize) << 8) | col]);
+                let mut below = min_y;
+                while k >= min_y {
+                    let s = u32::from(data[(((k - min_y) as usize) << 8) | col]);
                     if s == blocks::AIR || is_fluid(s) {
                         below = k + 1;
                         break;
@@ -436,24 +491,25 @@ impl SurfaceSystem {
         &self,
         data: &mut [u16],
         surface: &[i16; 256],
-        biomes: &ChunkBiomes,
+        biomes: &dyn BiomeCells,
         chunk_x: i32,
         chunk_z: i32,
     ) {
-        let prelim = Self::prelim_levels(chunk_x, chunk_z);
+        let prelim = if self.cfg.overworld { Self::prelim_levels(chunk_x, chunk_z) } else { [0; 16] };
+        let min_y = self.cfg.min_y;
         for lz in 0..16_usize {
             for lx in 0..16_usize {
                 let col = lz * 16 + lx;
                 let start = i32::from(surface[col]);
-                if start < MIN_Y {
+                if start < min_y {
                     continue;
                 }
                 let (x, z) = (chunk_x * 16 + lx as i32, chunk_z * 16 + lz as i32);
                 let mut ctx = self.make_ctx(x, z, surface, biomes, &prelim);
                 let (mut stone_above, mut water_height) = (0, i32::MIN);
                 let mut next_ceiling = i32::MAX;
-                for y in (MIN_Y..=start).rev() {
-                    let at = (((y - MIN_Y) as usize) << 8) | col;
+                for y in (min_y..=start).rev() {
+                    let at = (((y - min_y) as usize) << 8) | col;
                     let state = u32::from(data[at]);
                     if state == blocks::AIR {
                         stone_above = 0;
@@ -467,10 +523,10 @@ impl SurfaceSystem {
                         continue;
                     }
                     if next_ceiling >= y {
-                        next_ceiling = MIN_Y;
+                        next_ceiling = min_y;
                         let mut k = y - 1;
-                        while k >= MIN_Y {
-                            let s = u32::from(data[(((k - MIN_Y) as usize) << 8) | col]);
+                        while k >= min_y {
+                            let s = u32::from(data[(((k - min_y) as usize) << 8) | col]);
                             if s == blocks::AIR || is_fluid(s) {
                                 next_ceiling = k + 1;
                                 break;
@@ -479,7 +535,7 @@ impl SurfaceSystem {
                         }
                     }
                     stone_above += 1;
-                    if state != blocks::STONE {
+                    if state != self.cfg.default_block {
                         continue;
                     }
                     ctx.y = y;

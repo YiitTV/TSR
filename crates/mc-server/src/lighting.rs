@@ -250,6 +250,8 @@ impl CachedChunk {
             .collect();
         let data = if matches!(spec.dim, Dimension::Overworld) {
             mc_protocol::chunk::encode_chunk_data_with_biome_cells(&sections, &terrain::chunk_biome_cells(cx, cz))
+        } else if let Some(cols) = crate::worldgen::dim::biome_columns(spec.dim, cx, cz) {
+            mc_protocol::chunk::encode_chunk_data_with_biome_columns(&sections, &cols)
         } else {
             encode_chunk_data_with_biome(&sections, spec.biome_id)
         };
@@ -833,14 +835,37 @@ impl DimLightCache {
     where
         F: Fn(i32, i32) -> Option<BTreeMap<(i32, i32, i32), u32>>,
     {
+        self.ensure_chunk_loaded_with(cx, cz, changes_for_chunk, None)
+    }
+
+    /// [`Self::ensure_chunk_loaded`] with an optionally pre-built local chunk (built outside
+    /// the dimension lock by [`LightEngine::encode_chunk_packet`]).
+    fn ensure_chunk_loaded_with<F>(
+        &mut self,
+        cx: i32,
+        cz: i32,
+        changes_for_chunk: &F,
+        prebuilt: Option<CachedChunk>,
+    ) -> HashMap<(i32, i32), (u64, u64)>
+    where
+        F: Fn(i32, i32) -> Option<BTreeMap<(i32, i32, i32), u32>>,
+    {
         let ts = self.bump_clock();
         if let Some(existing) = self.chunks.get_mut(&(cx, cz)) {
             existing.last_used = ts;
             return HashMap::new();
         }
         self.evict_if_full((cx, cz));
-        let changes = changes_for_chunk(cx, cz);
-        let chunk = build_local_chunk(self.spec, cx, cz, changes.as_ref(), ts);
+        let chunk = match prebuilt {
+            Some(mut chunk) => {
+                chunk.last_used = ts;
+                chunk
+            }
+            None => {
+                let changes = changes_for_chunk(cx, cz);
+                build_local_chunk(self.spec, cx, cz, changes.as_ref(), ts)
+            }
+        };
         self.chunks.insert((cx, cz), chunk);
 
         let mut sky_queue = VecDeque::new();
@@ -1159,8 +1184,18 @@ impl LightEngine {
     where
         F: Fn(i32, i32) -> Option<BTreeMap<(i32, i32, i32), u32>>,
     {
+        // Generate + locally light the chunk before taking the dimension lock so several
+        // chunks can be built on different threads at once.
+        let prebuilt = {
+            let cache = self.cache_for(dim);
+            if cache.chunks.contains_key(&(cx, cz)) { None } else { Some(cache.spec) }
+        }
+        .map(|spec| {
+            let changes = changes_for_chunk(cx, cz);
+            build_local_chunk(spec, cx, cz, changes.as_ref(), 0)
+        });
         let mut cache = self.cache_for(dim);
-        let dirty = cache.ensure_chunk_loaded(cx, cz, &changes_for_chunk);
+        let dirty = cache.ensure_chunk_loaded_with(cx, cz, &changes_for_chunk, prebuilt);
         let neighbor_updates = cache.build_update_packets(&dirty, Some((cx, cz)));
         let signs = self.signs.read().unwrap_or_else(|e| e.into_inner()).clone();
         let packet = cache.chunks[&(cx, cz)].encode_chunk_packet(cache.spec, cx, cz, signs.as_deref());

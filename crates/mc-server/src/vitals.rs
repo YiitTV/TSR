@@ -7,7 +7,7 @@
 //!   `0x02` crouching, `0x08` sprinting, `0x10` swimming, `0x20` invisible,
 //!   `0x40` glowing, `0x80` elytra flying.
 //! * Entity metadata index 1 = air supply ticks (serializer 1, varint).
-//! * `Player` metadata index 15 = absorption amount (serializer 3, float).
+//! * `Player` metadata index 17 = absorption amount (serializer 3, float).
 //! * Drown damage type id 6 (registry order of `minecraft:damage_type`).
 //! * Game Event 4 = win game (`1.0` shows the credits, `0.0` respawns directly).
 //!   The client leaves the credits with Client Command 0 (perform respawn).
@@ -40,7 +40,7 @@ pub const DAMAGE_TYPE_DROWN: i32 = 6;
 /// Entity metadata index of the air supply.
 pub const META_AIR: u8 = 1;
 /// `Player` metadata index of the absorption amount.
-pub const META_PLAYER_ABSORPTION: u8 = 15;
+pub const META_PLAYER_ABSORPTION: u8 = 17;
 /// Translation key of the drowning death message.
 pub const DROWN_DEATH_KEY: &str = "death.attack.drown";
 /// Game Event "win game".
@@ -242,7 +242,7 @@ pub fn encode_air_metadata(entity_id: i32, air: i32) -> Vec<u8> {
     writer.into_inner()
 }
 
-/// Player absorption metadata (index 15, float).
+/// Player absorption metadata (index 17, float).
 pub fn encode_absorption_metadata(entity_id: i32, amount: f32) -> Vec<u8> {
     let mut writer = PacketWriter::new();
     writer.put_varint(entity_id);
@@ -643,7 +643,7 @@ mod tests {
     fn absorption_metadata_and_damage_soaking() {
         assert_eq!(
             encode_absorption_metadata(5, 4.0),
-            vec![5, 15, 3, 0x40, 0x80, 0x00, 0x00, 0xff]
+            vec![5, 17, 3, 0x40, 0x80, 0x00, 0x00, 0xff]
         );
         let mut effects = ActiveEffects::default();
         let mut abs = Absorption::default();

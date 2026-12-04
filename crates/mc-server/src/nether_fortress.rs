@@ -1,6 +1,7 @@
 //! Simplified Nether fortress generator.
 //!
-//! One fortress is generated per 400x400 region (`REGION_SIZE`), fully
+//! Fortress starts follow the vanilla `nether_complexes` structure set (27 chunk `random_spread`
+//! cells, fortress/bastion chosen by weight 2:3 and by biome); a cell is a 432x432 region. Fully
 //! deterministic from the world seed and the region coordinates. The layout is
 //! a random spanning tree (plus a few loops) on a 5x5 grid of nodes with a
 //! pitch of [`NODE_PITCH`] blocks; nodes are crossings, blaze spawner rooms or
@@ -21,12 +22,15 @@ use std::{
 
 use crate::{blocks, terrain};
 
-pub const REGION_SIZE: i32 = 400;
+/// `structure_set/nether_complexes`: `random_spread` spacing (chunks) and separation.
+pub const SPACING: i32 = 27;
+pub const SEPARATION: i32 = 4;
+const SALT: i64 = 30_084_232;
+/// Size (blocks) of one `random_spread` cell.
+pub const REGION_SIZE: i32 = SPACING * 16;
 /// Distance between neighboring node centers.
 pub const NODE_PITCH: i32 = 16;
 const GRID_HALF: i32 = 2;
-/// Keeps the fortress (radius < 40) fully inside its region.
-const REGION_MARGIN: i32 = 44;
 /// Vertical extent of structure blocks above `y0` (roof of the tallest room).
 const TOP_OFFSET: i32 = 6;
 pub const SPAWNER_STATE: u32 = 3687;
@@ -392,11 +396,73 @@ impl Fortress {
     }
 }
 
+/// `RandomSpreadStructurePlacement.getPotentialStructureChunk` for the nether complexes.
+pub fn potential_chunk(rx: i32, rz: i32) -> (i32, i32) {
+    let seed = terrain::SEED as i64;
+    let mut random = crate::worldgen::random::LegacyRandom::new(0);
+    random.set_large_feature_with_salt(seed, rx, rz, SALT);
+    let k = SPACING - SEPARATION;
+    let l = random.next_int_bound(k);
+    let m = random.next_int_bound(k);
+    (rx * SPACING + l, rz * SPACING + m)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Complex {
+    Fortress,
+    Bastion,
+}
+
+/// Which complex (if any) the vanilla structure set places in region `(rx, rz)`, with the start
+/// chunk. Selection follows `ChunkGenerator.tryGenerateStructures`: weighted pick (fortress 2,
+/// bastion 3), a pick whose biome is invalid is dropped and the next one tried.
+pub fn complex_at(rx: i32, rz: i32) -> Option<(Complex, i32, i32)> {
+    let (cx, cz) = potential_chunk(rx, rz);
+    let nether = crate::worldgen::dim::nether();
+    // Fortress: biome at (chunk min x, 64, chunk min z); bastion: jigsaw start at the same corner.
+    let biome = nether.biome_id_at(cx * 16, cz * 16);
+    let basalt = crate::worldgen::surface::biome_registry_id("basalt_deltas");
+    let mut list = vec![(Complex::Fortress, 2), (Complex::Bastion, 3)];
+    let mut random = crate::worldgen::random::LegacyRandom::new(0);
+    random.set_large_feature_seed(terrain::SEED as i64, cx, cz);
+    let mut total: i32 = 5;
+    while !list.is_empty() {
+        let mut i = random.next_int_bound(total);
+        let mut j = 0;
+        for (_, w) in &list {
+            i -= w;
+            if i < 0 {
+                break;
+            }
+            j += 1;
+        }
+        let (kind, weight) = list[j];
+        let valid = match kind {
+            Complex::Fortress => true,
+            Complex::Bastion => biome != basalt,
+        };
+        if valid {
+            return Some((kind, cx, cz));
+        }
+        list.remove(j);
+        total -= weight;
+    }
+    None
+}
+
+/// The fortress placed in region `(rx, rz)` by the structure set, if the region holds one.
+pub fn placed_fortress(rx: i32, rz: i32) -> Option<Arc<Fortress>> {
+    match complex_at(rx, rz) {
+        Some((Complex::Fortress, _, _)) => Some(fortress_for_region(rx, rz)),
+        _ => None,
+    }
+}
+
 fn build(rx: i32, rz: i32) -> Fortress {
     let mut rng = Rng::new(FORTRESS_SEED, rx, rz);
-    let span = REGION_SIZE - 2 * REGION_MARGIN;
-    let sx = rx * REGION_SIZE + REGION_MARGIN + rng.below(span as u64) as i32;
-    let sz = rz * REGION_SIZE + REGION_MARGIN + rng.below(span as u64) as i32;
+    let (pcx, pcz) = potential_chunk(rx, rz);
+    let sx = pcx * 16 + 8;
+    let sz = pcz * 16 + 8;
     let y0 = rng.range(50, 66);
 
     // Random spanning tree over the grid (randomized Prim).
@@ -589,7 +655,8 @@ fn cache() -> &'static Mutex<HashMap<(i32, i32), Arc<Fortress>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The fortress of region `(rx, rz)` (every region has exactly one).
+/// The fortress layout of region `(rx, rz)` built from its start chunk (whether or not the
+/// structure set actually places a fortress there; see [`placed_fortress`]).
 pub fn fortress_for_region(rx: i32, rz: i32) -> Arc<Fortress> {
     let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
     guard
@@ -600,14 +667,15 @@ pub fn fortress_for_region(rx: i32, rz: i32) -> Arc<Fortress> {
 
 /// Fortresses whose region intersects the square of half size `range` around `(x, z)`.
 pub fn fortresses_near(x: f64, z: f64, range: f64) -> Vec<Arc<Fortress>> {
-    let rx0 = ((x - range).floor() as i32).div_euclid(REGION_SIZE);
-    let rx1 = ((x + range).floor() as i32).div_euclid(REGION_SIZE);
-    let rz0 = ((z - range).floor() as i32).div_euclid(REGION_SIZE);
-    let rz1 = ((z + range).floor() as i32).div_euclid(REGION_SIZE);
+    // Fortresses reach ~45 blocks beyond their region cell.
+    let rx0 = ((x - range - 48.0).floor() as i32).div_euclid(REGION_SIZE);
+    let rx1 = ((x + range + 48.0).floor() as i32).div_euclid(REGION_SIZE);
+    let rz0 = ((z - range - 48.0).floor() as i32).div_euclid(REGION_SIZE);
+    let rz1 = ((z + range + 48.0).floor() as i32).div_euclid(REGION_SIZE);
     let mut out = Vec::new();
     for rx in rx0..=rx1 {
         for rz in rz0..=rz1 {
-            out.push(fortress_for_region(rx, rz));
+            out.extend(placed_fortress(rx, rz));
         }
     }
     out
@@ -617,7 +685,7 @@ pub fn fortresses_near(x: f64, z: f64, range: f64) -> Vec<Arc<Fortress>> {
 pub fn inside_fortress(x: i32, y: i32, z: i32) -> bool {
     let rx = x.div_euclid(REGION_SIZE);
     let rz = z.div_euclid(REGION_SIZE);
-    fortress_for_region(rx, rz).contains_point(x, y, z)
+    (rx - 1..=rx + 1).any(|a| (rz - 1..=rz + 1).any(|b| placed_fortress(a, b).is_some_and(|f| f.contains_point(x, y, z))))
 }
 
 fn index(x: usize, y: i32, z: usize) -> usize {
@@ -629,7 +697,16 @@ fn index(x: usize, y: i32, z: usize) -> usize {
 pub fn apply_to_chunk(data: &mut [u16], chunk_x: i32, chunk_z: i32) {
     let rx = (chunk_x * 16).div_euclid(REGION_SIZE);
     let rz = (chunk_z * 16).div_euclid(REGION_SIZE);
-    let fortress = fortress_for_region(rx, rz);
+    for a in rx - 1..=rx + 1 {
+        for b in rz - 1..=rz + 1 {
+            if let Some(f) = placed_fortress(a, b) {
+                apply_fortress(&f, data, chunk_x, chunk_z);
+            }
+        }
+    }
+}
+
+fn apply_fortress(fortress: &Fortress, data: &mut [u16], chunk_x: i32, chunk_z: i32) {
     if !fortress.bounds.overlaps_chunk(chunk_x, chunk_z) {
         return;
     }

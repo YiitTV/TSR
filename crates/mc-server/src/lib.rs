@@ -46,6 +46,7 @@ mod redstone;
 #[rustfmt::skip]
 mod recipes_data;
 mod players;
+mod chunkgen;
 mod server;
 mod sounds;
 mod stronghold;
@@ -57,7 +58,6 @@ mod signs;
 mod text;
 mod trade_items;
 mod trading;
-mod village;
 mod world;
 mod wgblocks;
 mod worldgen;

@@ -9,10 +9,16 @@
 //! * [`heights`] / [`height_at`]: cached top-solid heights.
 
 pub mod aquifer;
+pub mod memo;
 pub mod biome_source;
 pub mod density;
+pub mod features;
+pub mod dim;
+pub mod dim_features;
 pub mod noise;
 pub mod random;
+pub mod structure;
+pub mod simplex;
 pub mod surface;
 
 use std::{
@@ -206,58 +212,31 @@ pub fn sample(name: &str, x: i32, y: i32, z: i32) -> f64 {
 
 type HeightMap = Arc<[i16; 256]>;
 
-struct Caches {
-    heights: HashMap<(i32, i32), HeightMap>,
-    fills: HashMap<(i32, i32), Arc<ChunkFill>>,
-    order: std::collections::VecDeque<(i32, i32)>,
-}
+static HEIGHTS: memo::Memo<(i32, i32), HeightMap> = memo::Memo::new(4096);
+static FILLS: memo::Memo<(i32, i32), Arc<ChunkFill>> = memo::Memo::new(128);
 
-const FILL_CACHE: usize = 128;
-const HEIGHT_CACHE: usize = 4096;
-
-fn caches() -> &'static Mutex<Caches> {
-    static CACHE: OnceLock<Mutex<Caches>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        Mutex::new(Caches { heights: HashMap::new(), fills: HashMap::new(), order: Default::default() })
-    })
-}
-
-/// Generates a chunk with the global router (uncached) and records its column heights.
+/// Generates a chunk with the global router (uncached).
 pub fn fill_chunk(chunk_x: i32, chunk_z: i32) -> ChunkFill {
-    let fill = router().fill_chunk(chunk_x, chunk_z);
-    let mut c = caches().lock().unwrap_or_else(|e| e.into_inner());
-    if c.heights.len() >= HEIGHT_CACHE {
-        c.heights.clear();
-    }
-    c.heights.insert((chunk_x, chunk_z), Arc::new(fill.floor));
-    fill
+    router().fill_chunk(chunk_x, chunk_z)
 }
 
-/// Like [`fill_chunk`] but shared through a small FIFO cache (neighbouring-chunk queries).
+/// Like [`fill_chunk`] but shared through a FIFO cache; concurrent callers of the same chunk
+/// wait for one computation (neighbouring-chunk queries from many threads).
 pub fn fill_cached(chunk_x: i32, chunk_z: i32) -> Arc<ChunkFill> {
-    let key = (chunk_x, chunk_z);
-    if let Some(found) = caches().lock().unwrap_or_else(|e| e.into_inner()).fills.get(&key) {
-        return found.clone();
-    }
-    let fill = Arc::new(fill_chunk(chunk_x, chunk_z));
-    let mut c = caches().lock().unwrap_or_else(|e| e.into_inner());
-    if c.fills.insert(key, fill.clone()).is_none() {
-        c.order.push_back(key);
-        while c.order.len() > FILL_CACHE {
-            if let Some(old) = c.order.pop_front() {
-                c.fills.remove(&old);
-            }
-        }
-    }
-    fill
+    FILLS.get_or_init((chunk_x, chunk_z), || {
+        let fill = Arc::new(fill_chunk(chunk_x, chunk_z));
+        HEIGHTS.get_or_init((chunk_x, chunk_z), || Arc::new(fill.floor));
+        fill
+    })
 }
 
 /// Cached top-solid heights of a chunk (`[z * 16 + x]`).
 pub fn heights(chunk_x: i32, chunk_z: i32) -> HeightMap {
-    if let Some(found) = caches().lock().unwrap_or_else(|e| e.into_inner()).heights.get(&(chunk_x, chunk_z)) {
-        return found.clone();
+    if let Some(found) = HEIGHTS.peek(&(chunk_x, chunk_z)) {
+        return found;
     }
-    Arc::new(fill_cached(chunk_x, chunk_z).floor)
+    let fill = fill_cached(chunk_x, chunk_z);
+    HEIGHTS.get_or_init((chunk_x, chunk_z), || Arc::new(fill.floor))
 }
 
 /// Cheap surface estimate (vanilla `preliminary_surface_level`, 8-block steps) without

@@ -104,7 +104,7 @@ pub async fn handle(
             let Some(profile) = profile else {
                 return Ok(());
             };
-            let client_view_distance =
+            let (client_view_distance, skin_parts) =
                 timeout(config.login_timeout(), handle_configuration(&mut transport))
                     .await
                     .map_err(|_| ConnectionError::Timeout)??;
@@ -113,6 +113,7 @@ pub async fn handle(
                 config,
                 &profile,
                 client_view_distance,
+                skin_parts,
                 world,
                 players,
                 entities,
@@ -275,7 +276,7 @@ async fn handle_login(
 
 async fn handle_configuration(
     transport: &mut ServerTransport,
-) -> Result<Option<u8>, ConnectionError> {
+) -> Result<(Option<u8>, u8), ConnectionError> {
     let vanilla_pack = configuration::KnownPack::vanilla();
     let packs = configuration::encode_known_packs(std::slice::from_ref(&vanilla_pack))?;
     transport
@@ -289,6 +290,7 @@ async fn handle_configuration(
         .await?;
     let mut finish_sent = false;
     let mut client_view_distance = None;
+    let mut skin_parts = crate::players::DEFAULT_SKIN_PARTS;
     loop {
         let frame = read_required_frame(transport).await?;
         match frame.id {
@@ -319,7 +321,7 @@ async fn handle_configuration(
                 if !frame.payload.is_empty() {
                     return Err(CodecError::TrailingBytes(frame.payload.len()).into());
                 }
-                return Ok(client_view_distance);
+                return Ok((client_view_distance, skin_parts));
             }
             configuration::CLIENT_KEEP_ALIVE_ID => {
                 let mut reader = PacketReader::new(&frame.payload);
@@ -331,6 +333,7 @@ async fn handle_configuration(
             }
             configuration::CLIENT_SETTINGS_ID => {
                 if let Ok(settings) = play::ClientSettings::decode(&frame.payload) {
+                    skin_parts = settings.skin_parts;
                     if settings.view_distance >= 2 {
                         client_view_distance = Some(settings.view_distance as u8);
                     }
@@ -355,6 +358,7 @@ async fn handle_play(
     config: Arc<Config>,
     profile: &GameProfile,
     client_view_distance: Option<u8>,
+    skin_parts: u8,
     world: Arc<World>,
     players: Arc<PlayerRegistry>,
     entities: Arc<crate::entities::EntityManager>,
@@ -364,6 +368,7 @@ async fn handle_play(
     peer_ip: IpAddr,
 ) -> Result<(), ConnectionError> {
     let entity_id = players.allocate_entity_id();
+    crate::players::set_skin_parts(entity_id, skin_parts);
     let mut view_distance = client_view_distance
         .map_or(config.play.view_distance, |d| d.clamp(2, config.play.view_distance));
     let mut state = world.load_player(profile.uuid).await?;
@@ -574,6 +579,14 @@ async fn handle_play(
         view_distance,
         Some(peer_ip),
     )?;
+    // Own skin layers: the client renders its own model from this metadata too.
+    players.send_to_entity(
+        entity_id,
+        crate::players::Packet::new(
+            play::SERVER_ENTITY_METADATA_ID,
+            crate::players::skin_parts_metadata(entity_id),
+        ),
+    );
     entities.sync_viewer(entity_id);
     let mut shutdown_rx = shutdown.subscribe();
     let cmd_ctx = commands::CommandContext {
@@ -1553,6 +1566,13 @@ async fn handle_play(
                         players.update_latency(entity_id, rtt_ms);
                     } else if frame.id == play::CLIENT_SETTINGS_ID {
                         if let Ok(settings) = play::ClientSettings::decode(&frame.payload) {
+                            crate::players::set_skin_parts(entity_id, settings.skin_parts);
+                            let skin = crate::players::skin_parts_metadata(entity_id);
+                            transport.write_frame(play::SERVER_ENTITY_METADATA_ID, &skin).await?;
+                            players.broadcast(
+                                crate::players::Packet::new(play::SERVER_ENTITY_METADATA_ID, skin),
+                                Some(entity_id),
+                            );
                             let requested = settings.view_distance.max(2) as u8;
                             let new_vd = requested.clamp(2, config.play.view_distance);
                             if new_vd != view_distance {
@@ -1739,7 +1759,12 @@ async fn handle_play(
                     } else if frame.id == play::CLIENT_PLAYER_INPUT_ID {
                         let flags = play::decode_player_input(&frame.payload)?;
                         sneaking = flags & 0x20 != 0;
-                        sprinting = !sneaking && flags & 0x40 != 0 && state.food > 6;
+                        // Like vanilla, the sprint key bit does not decide the sprint state:
+                        // the client keeps sprinting after Ctrl is released and reports
+                        // start/stop through Player Command (entity action 1/2).
+                        if sneaking {
+                            sprinting = false;
+                        }
                     } else if frame.id == play::CLIENT_BLOCK_DIG_ID {
                         if pending_teleport.is_some() {
                             return Err(ConnectionError::ActionBeforeTeleport);
@@ -2925,6 +2950,13 @@ async fn handle_respawn(
     transport
         .write_frame(play::SERVER_RESPAWN_ID, &login.encode_respawn(0)?)
         .await?;
+    // A respawn without kept metadata resets the player's skin layers on the client.
+    transport
+        .write_frame(
+            play::SERVER_ENTITY_METADATA_ID,
+            &crate::players::skin_parts_metadata(login.entity_id),
+        )
+        .await?;
     transport
         .write_frame(
             play::SERVER_SPAWN_POSITION_ID,
@@ -3297,14 +3329,14 @@ async fn update_chunks(
         transport
             .write_frame(play::SERVER_CHUNK_BATCH_START_ID, &[])
             .await?;
-        for (x, z) in &additions {
-            let packet = world.chunk_packet_in(dim, *x, *z).await?;
-            transport
-                .write_frame(play::SERVER_CHUNK_ID, &packet)
-                .await?;
+        let mut stream = crate::chunkgen::ChunkStream::start(world, dim, additions.clone());
+        let mut sent = 0;
+        while let Some((_, _, packet)) = stream.next().await {
+            transport.write_frame(play::SERVER_CHUNK_ID, &packet?).await?;
+            sent += 1;
         }
         let mut finished = PacketWriter::new();
-        finished.put_varint(additions.len() as i32);
+        finished.put_varint(sent as i32);
         transport
             .write_frame(play::SERVER_CHUNK_BATCH_FINISHED_ID, &finished.into_inner())
             .await?;
@@ -3704,7 +3736,7 @@ mod tests {
     async fn serves_status_and_pong_over_tcp() {
         let (address, server, world) = spawn_server().await;
         let stream = TcpStream::connect(address).await.unwrap();
-        let mut client = Transport::new(stream, 64 * 1024);
+        let mut client = Transport::new(stream, 4 * 1024 * 1024);
         send_handshake(&mut client, address, 1).await;
         client.write_frame(STATUS_REQUEST_ID, &[]).await.unwrap();
 
@@ -3767,7 +3799,7 @@ mod tests {
             world.set_block_sync(bx + 1, h2 + dy, bz, 0).unwrap();
         }
         let stream = TcpStream::connect(address).await.unwrap();
-        let mut client = Transport::new(stream, 64 * 1024);
+        let mut client = Transport::new(stream, 4 * 1024 * 1024);
         send_handshake(&mut client, address, 2).await;
 
         let username = "Test_Player";
@@ -3967,7 +3999,7 @@ mod tests {
             world.set_block_sync(bx, h + dy, bz, 0).unwrap();
         }
         let stream = TcpStream::connect(address).await.unwrap();
-        let mut client = Transport::new(stream, 64 * 1024);
+        let mut client = Transport::new(stream, 4 * 1024 * 1024);
         send_handshake(&mut client, address, 2).await;
         let username = "Falling_Player";
         let mut start = PacketWriter::new();
@@ -4029,6 +4061,7 @@ mod tests {
             .unwrap();
         for expected in [
             play::SERVER_RESPAWN_ID,
+            play::SERVER_ENTITY_METADATA_ID,
             play::SERVER_SPAWN_POSITION_ID,
             play::SERVER_ABILITIES_ID,
             play::SERVER_UPDATE_HEALTH_ID,
@@ -4152,7 +4185,7 @@ mod tests {
             LoginService::new_with_session_server(config.login.clone(), session_url).unwrap();
         let (address, server, world) = spawn_server_with_login(config, login).await;
         let stream = TcpStream::connect(address).await.unwrap();
-        let mut client = Transport::new(stream, 64 * 1024);
+        let mut client = Transport::new(stream, 4 * 1024 * 1024);
         send_handshake(&mut client, address, 2).await;
 
         let username = "Test_Player";
@@ -4228,7 +4261,7 @@ mod tests {
 
     async fn connect_offline(address: SocketAddr, username: &str) -> ServerTransport {
         let stream = TcpStream::connect(address).await.unwrap();
-        let mut client = Transport::new(stream, 64 * 1024);
+        let mut client = Transport::new(stream, 4 * 1024 * 1024);
         send_handshake(&mut client, address, 2).await;
         let mut start = PacketWriter::new();
         start.put_string(username, 16).unwrap();
@@ -4650,7 +4683,7 @@ mod tests {
         let login = LoginService::new(config.login.clone()).unwrap();
         let (address, server, world) = spawn_server_with_admin(config.clone(), login, admin).await;
         let stream = TcpStream::connect(address).await.unwrap();
-        let mut client = Transport::new(stream, 64 * 1024);
+        let mut client = Transport::new(stream, 4 * 1024 * 1024);
         send_handshake(&mut client, address, 2).await;
         let mut start = PacketWriter::new();
         start.put_string("BadGuy", 16).unwrap();
@@ -4673,7 +4706,7 @@ mod tests {
         let login = LoginService::new(config.login.clone()).unwrap();
         let (address, server, world) = spawn_server_with_admin(config, login, admin_wl).await;
         let stream = TcpStream::connect(address).await.unwrap();
-        let mut client = Transport::new(stream, 64 * 1024);
+        let mut client = Transport::new(stream, 4 * 1024 * 1024);
         send_handshake(&mut client, address, 2).await;
         let mut start = PacketWriter::new();
         start.put_string("Stranger", 16).unwrap();

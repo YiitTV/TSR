@@ -98,6 +98,11 @@ impl Server {
             warn!("offline mode is enabled; player identities are not authenticated");
         }
 
+        {
+            let spawn = (self.config.world.spawn_x.floor() as i32 >> 4, self.config.world.spawn_z.floor() as i32 >> 4);
+            let radius = self.config.play.view_distance.min(10);
+            crate::chunkgen::spawn_pregen(self.world.clone(), crate::world::Dimension::Overworld, spawn, radius);
+        }
         let game_tick = self.game.spawn_tick_task();
         let entity_tick = self.entities.spawn_tick_task();
         let block_tick = self.block_ticks.spawn_tick_task();

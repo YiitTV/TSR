@@ -130,12 +130,21 @@ mod tests {
         let get = |x, y, z| map.get(&(x, y, z)).copied().unwrap_or(0);
         let (x, y, z, _) = stronghold::frame_positions(0, 0)[0];
         assert_eq!(find_complete_portal(&get, x, y, z), None);
+        // Deterministic: turn the first frame (in ring order) to face the opposite way.
         let mut wrong = ring_map(None);
-        let key = *wrong.keys().next().unwrap();
-        wrong.insert(key, end::portal_frame_state("east", true));
+        let frames = stronghold::frame_positions(0, 0);
+        let (kx, ky, kz, facing) = frames[0];
+        let key = (kx, ky, kz);
+        let opposite = match facing {
+            "north" => "south",
+            "south" => "north",
+            "east" => "west",
+            _ => "east",
+        };
+        wrong.insert(key, end::portal_frame_state(opposite, true));
         let get = |x, y, z| wrong.get(&(x, y, z)).copied().unwrap_or(0);
-        let other = *wrong.keys().find(|k| **k != key).unwrap();
-        assert_eq!(find_complete_portal(&get, other.0, other.1, other.2), None);
+        let (ox, oy, oz, _) = frames[1];
+        assert_eq!(find_complete_portal(&get, ox, oy, oz), None);
     }
 
     #[test]

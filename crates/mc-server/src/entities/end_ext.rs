@@ -743,7 +743,7 @@ impl EntityManager {
             }
         }
         if first_kill {
-            let (x, y, z) = end::DRAGON_EGG_POS;
+            let (x, y, z) = end::dragon_egg_pos();
             if self.world.set_block_sync_in(Dimension::End, x, y, z, end::DRAGON_EGG).is_ok() {
                 changes.push((x, y, z, end::DRAGON_EGG));
             }
@@ -908,7 +908,7 @@ mod tests {
         let r = entities.attack_end_entity(eye, true, dragon.id + 1, 500.0, attacker).unwrap();
         assert!(r.died);
         assert_eq!(
-            world.block_state_sync_in(Dimension::End, 1, end::PODIUM_Y, 0).unwrap(),
+            world.block_state_sync_in(Dimension::End, 1, end::podium_y(), 0).unwrap(),
             blocks::AIR,
             "portal stays inactive while the dragon dies"
         );
@@ -919,7 +919,7 @@ mod tests {
         for (x, y, z) in end::exit_portal_positions() {
             assert_eq!(world.block_state_sync_in(Dimension::End, x, y, z).unwrap(), end::END_PORTAL);
         }
-        let (ex, ey, ez) = end::DRAGON_EGG_POS;
+        let (ex, ey, ez) = end::dragon_egg_pos();
         assert_eq!(world.block_state_sync_in(Dimension::End, ex, ey, ez).unwrap(), end::DRAGON_EGG);
         let fight = entities.end_fight();
         assert!(fight.killed && fight.portal_active);

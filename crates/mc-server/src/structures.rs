@@ -14,25 +14,15 @@ use std::{
 };
 
 use crate::{
-    biomes::Biome,
     blk, blocks,
     loot::LootKind,
     mobs::MobKind,
     terrain::{self, MIN_Y, WORLD_HEIGHT},
     wgblocks,
+    worldgen::structure::{self, Body, Start, place as structure_place},
 };
 
 pub const STRUCTURE_SEED: u64 = terrain::SEED ^ 0x5354_5255_4354_0001;
-
-/// Village regions are `VILLAGE_REGION_CHUNKS` chunks wide; at most one village each.
-pub const VILLAGE_REGION_CHUNKS: i32 = 24;
-const VILLAGE_REGION_BLOCKS: i32 = VILLAGE_REGION_CHUNKS * 16;
-/// Distance a village center keeps from its region edge so that the whole
-/// village (radius < 60) stays inside the region.
-const VILLAGE_MARGIN: i32 = 64;
-pub const TEMPLE_REGION_CHUNKS: i32 = 32;
-const TEMPLE_REGION_BLOCKS: i32 = TEMPLE_REGION_CHUNKS * 16;
-const TEMPLE_MARGIN: i32 = 20;
 
 pub fn mix(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -217,21 +207,6 @@ impl Structure {
 
 type RegionCache = Mutex<HashMap<(i32, i32), Option<Arc<Structure>>>>;
 
-fn village_cache() -> &'static RegionCache {
-    static CACHE: OnceLock<RegionCache> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn temple_cache() -> &'static RegionCache {
-    static CACHE: OnceLock<RegionCache> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn dungeon_cache() -> &'static RegionCache {
-    static CACHE: OnceLock<RegionCache> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 fn cached(
     cache: &'static RegionCache,
     key: (i32, i32),
@@ -250,37 +225,77 @@ fn cached(
     built
 }
 
-/// The village of village region `(rx, rz)`, if any.
-pub fn village_for_region(rx: i32, rz: i32) -> Option<Arc<Structure>> {
-    cached(village_cache(), (rx, rz), 256, || crate::village::generate(rx, rz))
-}
-
-pub fn temple_for_region(rx: i32, rz: i32) -> Option<Arc<Structure>> {
-    cached(temple_cache(), (rx, rz), 256, || generate_temple(rx, rz))
-}
-
-pub fn dungeon_for_chunk(chunk_x: i32, chunk_z: i32) -> Option<Arc<Structure>> {
-    cached(dungeon_cache(), (chunk_x, chunk_z), 1024, || generate_dungeon(chunk_x, chunk_z))
-}
-
-pub fn village_region_of_chunk(chunk_x: i32, chunk_z: i32) -> (i32, i32) {
-    (chunk_x.div_euclid(VILLAGE_REGION_CHUNKS), chunk_z.div_euclid(VILLAGE_REGION_CHUNKS))
+/// Converts a template based start into the block bucket representation (cached per start).
+fn converted(start: &Arc<Start>) -> Option<Arc<Structure>> {
+    type Key = (&'static str, i32, i32);
+    static CACHE: OnceLock<Mutex<HashMap<Key, Option<Arc<Structure>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (start.structure, start.chunk.0, start.chunk.1);
+    if let Some(found) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return found.clone();
+    }
+    let built = match &start.body {
+        Body::Blocks(placed) => {
+            let mut b = Builder::default();
+            for &(x, y, z, state) in &placed.puts {
+                b.set(x, y, z, state);
+            }
+            for (pos, table) in &placed.chests {
+                b.chests.push(ChestSpot { pos: *pos, loot: structure_place::loot_kind(table) });
+            }
+            b.villagers.extend(placed.villagers.iter().copied());
+            let kind = if start.structure.starts_with("village") { StructureKind::Village } else { StructureKind::DesertTemple };
+            Some(Arc::new(b.finish(kind)))
+        }
+        Body::DesertPyramid => {
+            let (cx, cz) = (start.chunk.0 * 16 + 8, start.chunk.1 * 16 + 8);
+            let mut rng = Rng::new(STRUCTURE_SEED ^ 0x7E4D, start.chunk.0, start.chunk.1);
+            let mut b = Builder::default();
+            build_temple(&mut b, cx, cz, &mut rng);
+            Some(Arc::new(b.finish(StructureKind::DesertTemple)))
+        }
+        Body::Mineshaft(_) => None,
+    };
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 256 {
+        guard.clear();
+    }
+    guard.insert(key, built.clone());
+    built
 }
 
 /// Structures that may put blocks into chunk `(chunk_x, chunk_z)`.
 pub fn structures_in_chunk(chunk_x: i32, chunk_z: i32) -> Vec<Arc<Structure>> {
     let mut found = Vec::new();
-    let (rx, rz) = village_region_of_chunk(chunk_x, chunk_z);
-    found.extend(village_for_region(rx, rz).filter(|s| s.touches_chunk(chunk_x, chunk_z)));
-    let (tx, tz) = (chunk_x.div_euclid(TEMPLE_REGION_CHUNKS), chunk_z.div_euclid(TEMPLE_REGION_CHUNKS));
-    found.extend(temple_for_region(tx, tz).filter(|s| s.touches_chunk(chunk_x, chunk_z)));
-    found.extend(dungeon_for_chunk(chunk_x, chunk_z));
+    for start in structure::starts_near(chunk_x, chunk_z, structure::START_RADIUS).iter() {
+        let (x0, z0) = (chunk_x * 16, chunk_z * 16);
+        if !start.bbox.intersects_xz(x0, z0, x0 + 15, z0 + 15) {
+            continue;
+        }
+        if let Some(s) = converted(start).filter(|s| s.touches_chunk(chunk_x, chunk_z)) {
+            found.push(s);
+        }
+    }
     found
+}
+
+fn mineshafts_in_chunk(chunk_x: i32, chunk_z: i32) -> Vec<Arc<Start>> {
+    let (x0, z0) = (chunk_x * 16, chunk_z * 16);
+    structure::starts_near(chunk_x, chunk_z, structure::START_RADIUS)
+        .iter()
+        .filter(|s| matches!(s.body, Body::Mineshaft(_)) && s.bbox.intersects_xz(x0, z0, x0 + 15, z0 + 15))
+        .cloned()
+        .collect()
 }
 
 /// Called by terrain generation after trees and plants; overwrites the terrain
 /// with every structure piece that falls inside the chunk.
 pub fn apply_to_chunk(data: &mut [u16], chunk_x: i32, chunk_z: i32) {
+    for start in mineshafts_in_chunk(chunk_x, chunk_z) {
+        if let Body::Mineshaft(m) = &start.body {
+            m.apply(data, chunk_x, chunk_z, MIN_Y, WORLD_HEIGHT as i32);
+        }
+    }
     for structure in structures_in_chunk(chunk_x, chunk_z) {
         structure.apply(data, chunk_x, chunk_z);
     }
@@ -288,51 +303,61 @@ pub fn apply_to_chunk(data: &mut [u16], chunk_x: i32, chunk_z: i32) {
 
 /// Loot chest placed by a structure at the given position, if any.
 pub fn chest_spot_at(x: i32, y: i32, z: i32) -> Option<ChestSpot> {
-    structures_in_chunk(x.div_euclid(16), z.div_euclid(16))
-        .iter()
-        .flat_map(|s| s.chests.iter())
-        .find(|c| c.pos == [x, y, z])
-        .copied()
+    let (cx, cz) = (x.div_euclid(16), z.div_euclid(16));
+    if let Some(spot) = structures_in_chunk(cx, cz).iter().flat_map(|s| s.chests.iter()).find(|c| c.pos == [x, y, z]) {
+        return Some(*spot);
+    }
+    if let Some(spot) = mineshafts_in_chunk(cx, cz).iter().find_map(|s| match &s.body {
+        Body::Mineshaft(m) if m.chests.contains(&[x, y, z]) => Some(ChestSpot { pos: [x, y, z], loot: LootKind::Dungeon }),
+        _ => None,
+    }) {
+        return Some(spot);
+    }
+    // Chests of the vanilla `monster_room` feature.
+    crate::worldgen::features::overworld::decorator().chests_in_chunk(cx, cz).into_iter().find(|c| c.pos == [x, y, z])
 }
 
 /// Villages within `range` blocks (horizontally) of `(x, z)`.
 pub fn villages_near(x: i32, z: i32, range: i32) -> Vec<Arc<Structure>> {
+    let r = (range / 16 + 1).min(structure::START_RADIUS);
+    let (cx, cz) = (x.div_euclid(16), z.div_euclid(16));
     let mut out = Vec::new();
-    let (min_r, max_r) = (
-        village_region_of_chunk((x - range).div_euclid(16), (z - range).div_euclid(16)),
-        village_region_of_chunk((x + range).div_euclid(16), (z + range).div_euclid(16)),
-    );
-    for rz in min_r.1..=max_r.1 {
-        for rx in min_r.0..=max_r.0 {
-            if let Some(village) = village_for_region(rx, rz) {
-                if village.min[0] - range <= x
-                    && x <= village.max[0] + range
-                    && village.min[2] - range <= z
-                    && z <= village.max[2] + range
-                {
-                    out.push(village);
-                }
+    for start in structure::starts_near(cx, cz, structure::START_RADIUS + r).iter() {
+        if !start.structure.starts_with("village") {
+            continue;
+        }
+        if let Some(village) = converted(start) {
+            if village.min[0] - range <= x && x <= village.max[0] + range && village.min[2] - range <= z && z <= village.max[2] + range {
+                out.push(village);
             }
         }
     }
     out
 }
 
-/// Stable id of a village (its region), used to remember spawned villagers.
+/// Stable id of a village (its center chunk), used to remember spawned villagers.
 pub fn village_id(structure: &Structure) -> (i32, i32) {
     let c = structure.center();
-    village_region_of_chunk(c[0].div_euclid(16), c[2].div_euclid(16))
+    (c[0].div_euclid(16), c[2].div_euclid(16))
 }
 
-/// Spawners of dungeons and temples near a position (for the spawner ticker).
+/// Spawners of dungeons and mineshafts near a position (for the spawner ticker).
 pub fn spawners_near(x: f64, z: f64, range: f64) -> Vec<SpawnerSpot> {
     let (cx, cz) = ((x.floor() as i32).div_euclid(16), (z.floor() as i32).div_euclid(16));
     let chunk_range = (range / 16.0).ceil() as i32;
     let mut out = Vec::new();
     for dz in -chunk_range..=chunk_range {
         for dx in -chunk_range..=chunk_range {
-            if let Some(dungeon) = dungeon_for_chunk(cx + dx, cz + dz) {
-                out.extend(dungeon.spawners.iter().copied());
+            // Monster rooms are the vanilla `monster_room` feature.
+            out.extend(crate::worldgen::features::overworld::decorator().spawners_in_chunk(cx + dx, cz + dz));
+        }
+    }
+    for start in structure::starts_near(cx, cz, structure::START_RADIUS).iter() {
+        if let Body::Mineshaft(m) = &start.body {
+            for pos in &m.spawners {
+                if (f64::from(pos[0]) - x).abs() <= range && (f64::from(pos[2]) - z).abs() <= range {
+                    out.push(SpawnerSpot { pos: *pos, mob: MobKind::Spider });
+                }
             }
         }
     }
@@ -355,25 +380,6 @@ pub fn dir_name(dx: i32, dz: i32) -> &'static str {
     }
 }
 
-pub(crate) fn region_candidates(
-    seed: u64,
-    rx: i32,
-    rz: i32,
-    region_blocks: i32,
-    margin: i32,
-    attempts: i32,
-) -> Vec<(i32, i32)> {
-    let mut rng = Rng::new(seed, rx, rz);
-    (0..attempts)
-        .map(|_| {
-            (
-                rx * region_blocks + margin + rng.below((region_blocks - 2 * margin) as u64) as i32,
-                rz * region_blocks + margin + rng.below((region_blocks - 2 * margin) as u64) as i32,
-            )
-        })
-        .collect()
-}
-
 /// Max minus min ground height over a square of `radius` around a point; `None`
 /// if any sample is water or not dry land.
 pub fn flatness(x: i32, z: i32, radius: i32) -> Option<i32> {
@@ -392,24 +398,6 @@ pub fn flatness(x: i32, z: i32, radius: i32) -> Option<i32> {
 }
 
 // ---------------------------------------------------------------- desert temple
-
-fn generate_temple(rx: i32, rz: i32) -> Option<Structure> {
-    let mut rng = Rng::new(STRUCTURE_SEED ^ 0x7E4D, rx, rz);
-    if !rng.chance(0.85) {
-        return None;
-    }
-    let (cx, cz) = region_candidates(STRUCTURE_SEED ^ 0x7E4E, rx, rz, TEMPLE_REGION_BLOCKS, TEMPLE_MARGIN, 24)
-        .into_iter()
-        .find(|&(x, z)| {
-            terrain::column(x, z).biome == Biome::Desert
-                && terrain::column(x - 12, z - 12).biome == Biome::Desert
-                && terrain::column(x + 12, z + 12).biome == Biome::Desert
-                && flatness(x, z, 10).is_some_and(|d| d <= 6)
-        })?;
-    let mut b = Builder::default();
-    build_temple(&mut b, cx, cz, &mut rng);
-    Some(b.finish(StructureKind::DesertTemple))
-}
 
 /// Pyramid centered on `(cx, cz)`; entrance on the south face.
 fn build_temple(b: &mut Builder, cx: i32, cz: i32, rng: &mut Rng) {
@@ -501,63 +489,6 @@ fn build_temple(b: &mut Builder, cx: i32, cz: i32, rng: &mut Rng) {
     let _ = rng;
 }
 
-// ---------------------------------------------------------------- dungeon
-
-const DUNGEON_CHANCE_PERCENT: u64 = 12;
-
-fn generate_dungeon(chunk_x: i32, chunk_z: i32) -> Option<Structure> {
-    let mut rng = Rng::new(STRUCTURE_SEED ^ 0xD0_46E0, chunk_x, chunk_z);
-    if rng.below(100) >= DUNGEON_CHANCE_PERCENT {
-        return None;
-    }
-    let (sx, sz) = (if rng.chance(0.5) { 5 } else { 7 }, if rng.chance(0.5) { 5 } else { 7 });
-    // The room including walls always fits inside this chunk.
-    let x0 = chunk_x * 16 + rng.range(0, 16 - (sx + 2));
-    let z0 = chunk_z * 16 + rng.range(0, 16 - (sz + 2));
-    let surface = [(0, 0), (sx + 1, 0), (0, sz + 1), (sx + 1, sz + 1)]
-        .iter()
-        .map(|(dx, dz)| ground(x0 + dx, z0 + dz))
-        .min()
-        .unwrap_or(terrain::SEA_LEVEL);
-    let (lo, hi) = (-40, (surface - 12).min(48));
-    if hi < lo {
-        return None;
-    }
-    let floor_y = rng.range(lo, hi);
-    let mossy = blk!("mossy_cobblestone");
-    let cobble = blocks::COBBLESTONE;
-    let mut b = Builder::default();
-    b.fill(x0, floor_y, z0, x0 + sx + 1, floor_y + 4, z0 + sz + 1, cobble);
-    b.fill(x0 + 1, floor_y + 1, z0 + 1, x0 + sx, floor_y + 3, z0 + sz, blocks::AIR);
-    for dz in 0..sz + 2 {
-        for dx in 0..sx + 2 {
-            let on_floor = rng.chance(0.6);
-            if on_floor {
-                b.set(x0 + dx, floor_y, z0 + dz, mossy);
-            }
-        }
-    }
-    let center = [x0 + 1 + sx / 2, floor_y + 1, z0 + 1 + sz / 2];
-    let mob = *rng.pick(&[MobKind::Zombie, MobKind::Skeleton, MobKind::Zombie, MobKind::Spider]);
-    b.spawner(center, mob);
-    // One or two chests against the walls.
-    let mut placed = Vec::new();
-    for _ in 0..rng.range(1, 2) {
-        let (x, z, facing) = match rng.below(4) {
-            0 => (x0 + 1, z0 + 1 + rng.range(0, sz - 1), "east"),
-            1 => (x0 + sx, z0 + 1 + rng.range(0, sz - 1), "west"),
-            2 => (x0 + 1 + rng.range(0, sx - 1), z0 + 1, "south"),
-            _ => (x0 + 1 + rng.range(0, sx - 1), z0 + sz, "north"),
-        };
-        if [x, floor_y + 1, z] == center || placed.contains(&(x, z)) {
-            continue;
-        }
-        placed.push((x, z));
-        b.chest([x, floor_y + 1, z], facing, LootKind::Dungeon);
-    }
-    Some(b.finish(StructureKind::Dungeon))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,67 +517,32 @@ mod tests {
     }
 
     #[test]
-    fn dungeons_are_deterministic_fit_one_chunk_and_hold_a_spawner_and_chest() {
-        let mut found = 0;
-        for cz in -10..10 {
-            for cx in -10..10 {
-                let first = dungeon_for_chunk(cx, cz);
-                let second = generate_dungeon(cx, cz);
-                assert_eq!(first.is_some(), second.is_some());
-                let Some(d) = first else { continue };
-                found += 1;
-                assert_eq!(d.placement_count(), second.unwrap().placement_count());
-                assert_eq!(d.chunks.len(), 1, "dungeon stays inside its chunk");
-                assert!(d.touches_chunk(cx, cz));
-                assert_eq!(d.spawners.len(), 1);
-                assert!(!d.chests.is_empty() && d.chests.len() <= 2);
-            }
-        }
-        assert!(found >= 10, "only {found} dungeons in 400 chunks");
-    }
-
-    #[test]
-    fn dungeon_blocks_land_in_generated_chunks() {
-        let (cx, cz) = (-10..10)
-            .flat_map(|z| (-10..10).map(move |x| (x, z)))
-            .find(|&(x, z)| dungeon_for_chunk(x, z).is_some())
-            .expect("a dungeon exists");
-        let dungeon = dungeon_for_chunk(cx, cz).unwrap();
-        let spawner = dungeon.spawners[0];
-        assert_eq!(
-            terrain::block_at(spawner.pos[0], spawner.pos[1], spawner.pos[2]),
-            blk!("spawner")
-        );
-        let chest = dungeon.chests[0];
-        assert!(crate::container::is_chest(terrain::block_at(chest.pos[0], chest.pos[1], chest.pos[2])));
-        assert_eq!(chest_spot_at(chest.pos[0], chest.pos[1], chest.pos[2]), Some(chest));
-    }
-
-    #[test]
-    fn desert_temples_exist_and_are_consistent_across_chunks() {
-        let mut checked = 0;
-        'outer: for rz in -8..8 {
-            for rx in -8..8 {
-                let Some(temple) = temple_for_region(rx, rz) else { continue };
-                assert_eq!(temple.chests.len(), 4);
-                assert_eq!(terrain::column(temple.center()[0], temple.center()[2]).biome, Biome::Desert);
-                // Union of per-chunk placements equals the full set.
-                let total: usize = temple.chunks.values().map(Vec::len).sum();
-                assert_eq!(total, temple.placement_count());
-                for chest in &temple.chests {
-                    assert!(crate::container::is_chest(terrain::block_at(chest.pos[0], chest.pos[1], chest.pos[2])));
+    fn vanilla_structures_generate_and_chunks_clip_consistently() {
+        let mut villages = 0;
+        let mut mineshafts = 0;
+        'outer: for cz in (-60..60).step_by(3) {
+            for cx in (-60..60).step_by(3) {
+                for start in structure::starts_near(cx, cz, 2).iter() {
+                    match &start.body {
+                        Body::Blocks(p) if start.structure.starts_with("village") => {
+                            villages += 1;
+                            assert!(p.puts.len() > 500);
+                            let s = converted(start).unwrap();
+                            // Every placement lands in exactly the chunk that owns it.
+                            let total: usize = s.chunks.values().map(Vec::len).sum();
+                            assert_eq!(total, s.placement_count());
+                            assert!(s.chunks.keys().all(|&(x, z)| s.touches_chunk(x, z)));
+                        }
+                        Body::Mineshaft(_) => mineshafts += 1,
+                        _ => {}
+                    }
                 }
-                let plate = temple.chests[0].pos;
-                assert_eq!(
-                    terrain::block_at(plate[0], plate[1] - 1, plate[2] + 2),
-                    blk!("stone_pressure_plate")
-                );
-                checked += 1;
-                if checked >= 2 {
+                if villages >= 1 && mineshafts >= 1 {
                     break 'outer;
                 }
             }
         }
-        assert!(checked >= 1, "no desert temple within 8 regions");
+        assert!(villages >= 1, "no village found");
+        assert!(mineshafts >= 1, "no mineshaft found");
     }
 }

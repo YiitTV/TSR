@@ -190,6 +190,10 @@ fn send_player_spawn_to(sender: &mpsc::UnboundedSender<Packet>, subject: &Player
         play::SERVER_ENTITY_HEAD_ROTATION_ID,
         play::encode_head_rotation(subject.entity_id, subject.yaw),
     ));
+    let _ = sender.send(Packet::new(
+        play::SERVER_ENTITY_METADATA_ID,
+        skin_parts_metadata(subject.entity_id),
+    ));
     if subject.sleeping.is_some() {
         let _ = sender.send(Packet::new(
             play::SERVER_ENTITY_METADATA_ID,
@@ -209,6 +213,39 @@ fn send_player_spawn_to(sender: &mpsc::UnboundedSender<Packet>, subject: &Player
             pose_payload(subject.entity_id, subject.sneaking, subject.sprinting),
         ));
     }
+}
+
+/// Vanilla default: every skin layer shown (cape, jacket, sleeves, pants, hat).
+pub const DEFAULT_SKIN_PARTS: u8 = 0x7f;
+/// `Player` metadata index 16 (`player_mode_customisation`, byte serializer).
+pub const META_PLAYER_SKIN_PARTS: u8 = 16;
+
+fn skin_parts_map() -> &'static std::sync::Mutex<std::collections::HashMap<i32, u8>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<i32, u8>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(Default::default)
+}
+
+/// Remembers the displayed skin layers a player's client reported.
+pub fn set_skin_parts(entity_id: i32, parts: u8) {
+    skin_parts_map().lock().unwrap().insert(entity_id, parts);
+}
+
+/// Set Entity Metadata payload carrying a player's displayed skin layers.
+pub fn skin_parts_metadata(entity_id: i32) -> Vec<u8> {
+    let parts = skin_parts_map()
+        .lock()
+        .unwrap()
+        .get(&entity_id)
+        .copied()
+        .unwrap_or(DEFAULT_SKIN_PARTS);
+    let mut writer = mc_protocol::codec::PacketWriter::new();
+    writer.put_varint(entity_id);
+    writer.put_u8(META_PLAYER_SKIN_PARTS);
+    writer.put_varint(0); // byte serializer
+    writer.put_u8(parts);
+    writer.put_u8(0xff);
+    writer.into_inner()
 }
 
 fn sleeping_payload(

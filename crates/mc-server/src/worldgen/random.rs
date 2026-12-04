@@ -165,6 +165,208 @@ impl LegacyRandom {
     }
 }
 
+
+/// Java `String.hashCode` (UTF-16 code units).
+pub fn java_hash(name: &str) -> i32 {
+    let mut h: i32 = 0;
+    for u in name.encode_utf16() {
+        h = h.wrapping_mul(31).wrapping_add(i32::from(u));
+    }
+    h
+}
+
+impl LegacyRandom {
+    pub fn set_seed(&mut self, seed: i64) {
+        self.seed = (seed as u64 ^ 0x5_DEEC_E66D) & Self::MASK;
+    }
+
+    pub fn next_boolean(&mut self) -> bool {
+        self.next(1) != 0
+    }
+
+    /// `WorldgenRandom.setLargeFeatureSeed`.
+    pub fn set_large_feature_seed(&mut self, seed: i64, chunk_x: i32, chunk_z: i32) {
+        self.set_seed(seed);
+        let l = self.next_long();
+        let m = self.next_long();
+        let n = i64::from(chunk_x).wrapping_mul(l) ^ i64::from(chunk_z).wrapping_mul(m) ^ seed;
+        self.set_seed(n);
+    }
+
+    /// `WorldgenRandom.setLargeFeatureWithSalt`.
+    pub fn set_large_feature_with_salt(&mut self, seed: i64, region_x: i32, region_z: i32, salt: i64) {
+        let l = i64::from(region_x)
+            .wrapping_mul(341_873_128_712)
+            .wrapping_add(i64::from(region_z).wrapping_mul(132_897_987_541))
+            .wrapping_add(seed)
+            .wrapping_add(salt);
+        self.set_seed(l);
+    }
+
+    /// `WorldgenRandom.setDecorationSeed` (returns the decoration seed).
+    pub fn set_decoration_seed(&mut self, level_seed: i64, min_x: i32, min_z: i32) -> i64 {
+        self.set_seed(level_seed);
+        let l = self.next_long() | 1;
+        let m = self.next_long() | 1;
+        let n = i64::from(min_x).wrapping_mul(l).wrapping_add(i64::from(min_z).wrapping_mul(m)) ^ level_seed;
+        self.set_seed(n);
+        n
+    }
+
+    /// `WorldgenRandom.setFeatureSeed`.
+    pub fn set_feature_seed(&mut self, decoration_seed: i64, index: i32, step: i32) {
+        self.set_seed(decoration_seed.wrapping_add(i64::from(index)).wrapping_add(i64::from(10_000 * step)));
+    }
+
+    pub fn next_float(&mut self) -> f32 {
+        self.next(24) as f32 * 5.960_464_5e-8
+    }
+
+    /// `LegacyRandomSource.forkPositional`.
+    pub fn fork_positional(&mut self) -> LegacyFactory {
+        LegacyFactory { seed: self.next_long() }
+    }
+
+    /// `RandomSource.consumeCount`.
+    pub fn skip(&mut self, count: usize) {
+        for _ in 0..count {
+            self.next_int();
+        }
+    }
+}
+
+/// `LegacyRandomSource.LegacyPositionalRandomFactory`.
+#[derive(Clone, Copy, Debug)]
+pub struct LegacyFactory {
+    seed: i64,
+}
+
+impl LegacyFactory {
+    pub fn from_hash_of(&self, name: &str) -> LegacyRandom {
+        LegacyRandom::new(i64::from(java_hash(name)) ^ self.seed)
+    }
+
+    pub fn at(&self, x: i32, y: i32, z: i32) -> LegacyRandom {
+        LegacyRandom::new(get_seed(x, y, z) ^ self.seed)
+    }
+}
+
+/// Random source usable by the noise constructors (Xoroshiro or legacy LCG).
+pub trait NoiseRng {
+    fn next_double(&mut self) -> f64;
+    fn next_float(&mut self) -> f32;
+    fn next_int_bound(&mut self, bound: i32) -> i32;
+    fn skip_octave(&mut self);
+    fn fork_factory(&mut self) -> AnyFactory;
+}
+
+impl NoiseRng for Xoroshiro {
+    fn next_double(&mut self) -> f64 {
+        Xoroshiro::next_double(self)
+    }
+    fn next_float(&mut self) -> f32 {
+        Xoroshiro::next_float(self)
+    }
+    fn next_int_bound(&mut self, bound: i32) -> i32 {
+        Xoroshiro::next_int_bound(self, bound)
+    }
+    fn skip_octave(&mut self) {
+        self.skip(262_144);
+    }
+    fn fork_factory(&mut self) -> AnyFactory {
+        AnyFactory::X(self.fork_positional())
+    }
+}
+
+impl NoiseRng for LegacyRandom {
+    fn next_double(&mut self) -> f64 {
+        LegacyRandom::next_double(self)
+    }
+    fn next_float(&mut self) -> f32 {
+        LegacyRandom::next_float(self)
+    }
+    fn next_int_bound(&mut self, bound: i32) -> i32 {
+        LegacyRandom::next_int_bound(self, bound)
+    }
+    fn skip_octave(&mut self) {
+        self.skip(262_144);
+    }
+    fn fork_factory(&mut self) -> AnyFactory {
+        AnyFactory::L(self.fork_positional())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum AnyRandom {
+    X(Xoroshiro),
+    L(LegacyRandom),
+}
+
+impl NoiseRng for AnyRandom {
+    fn next_double(&mut self) -> f64 {
+        match self {
+            Self::X(r) => r.next_double(),
+            Self::L(r) => r.next_double(),
+        }
+    }
+    fn next_float(&mut self) -> f32 {
+        match self {
+            Self::X(r) => r.next_float(),
+            Self::L(r) => r.next_float(),
+        }
+    }
+    fn next_int_bound(&mut self, bound: i32) -> i32 {
+        match self {
+            Self::X(r) => r.next_int_bound(bound),
+            Self::L(r) => r.next_int_bound(bound),
+        }
+    }
+    fn skip_octave(&mut self) {
+        match self {
+            Self::X(r) => r.skip(262_144),
+            Self::L(r) => r.skip(262_144),
+        }
+    }
+    fn fork_factory(&mut self) -> AnyFactory {
+        match self {
+            Self::X(r) => AnyFactory::X(r.fork_positional()),
+            Self::L(r) => AnyFactory::L(r.fork_positional()),
+        }
+    }
+}
+
+/// Positional factory of either algorithm (`RandomState.random`).
+#[derive(Clone, Copy, Debug)]
+pub enum AnyFactory {
+    X(XoroshiroFactory),
+    L(LegacyFactory),
+}
+
+impl AnyFactory {
+    /// `new <algorithm>(seed).forkPositional()`.
+    pub fn from_seed(seed: i64, legacy: bool) -> Self {
+        if legacy { Self::L(LegacyRandom::new(seed).fork_positional()) } else { Self::X(Xoroshiro::from_seed(seed).fork_positional()) }
+    }
+
+    pub fn from_hash_of(&self, name: &str) -> AnyRandom {
+        match self {
+            Self::X(f) => AnyRandom::X(f.from_hash_of(name)),
+            Self::L(f) => AnyRandom::L(f.from_hash_of(name)),
+        }
+    }
+
+    pub fn at(&self, x: i32, y: i32, z: i32) -> AnyRandom {
+        match self {
+            Self::X(f) => AnyRandom::X(f.at(x, y, z)),
+            Self::L(f) => AnyRandom::L(f.at(x, y, z)),
+        }
+    }
+
+    pub fn is_legacy(&self) -> bool {
+        matches!(self, Self::L(_))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,5 +413,15 @@ mod tests {
         assert_ne!(f.from_hash_of("minecraft:a").next_long(), f.from_hash_of("minecraft:b").next_long());
         assert_ne!(f.at(1, 2, 3).next_long(), f.at(3, 2, 1).next_long());
         assert_eq!(f.at(1, 2, 3).next_long(), f.at(1, 2, 3).next_long());
+    }
+
+    #[test]
+    fn java_hash_and_legacy_factory() {
+        assert_eq!(java_hash("minecraft:offset"), java_hash("minecraft:offset"));
+        assert_eq!(java_hash("a"), 97);
+        assert_eq!(java_hash("ab"), 97 * 31 + 98);
+        let f = LegacyRandom::new(5).fork_positional();
+        assert_eq!(f.at(1, 2, 3).next_int(), f.at(1, 2, 3).next_int());
+        assert_ne!(f.from_hash_of("a").next_int(), f.from_hash_of("b").next_int());
     }
 }
