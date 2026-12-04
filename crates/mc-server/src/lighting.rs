@@ -227,7 +227,13 @@ impl CachedChunk {
         self.heightmaps.motion_blocking[col] = motion_blocking;
     }
 
-    fn encode_chunk_packet(&self, spec: DimSpec, cx: i32, cz: i32) -> Vec<u8> {
+    fn encode_chunk_packet(
+        &self,
+        spec: DimSpec,
+        cx: i32,
+        cz: i32,
+        signs: Option<&crate::signs::SignStore>,
+    ) -> Vec<u8> {
         let sections: Vec<ChunkSection> = (0..spec.sections)
             .map(|s| {
                 let slice = &self.blocks[s * SECTION_VOLUME..(s + 1) * SECTION_VOLUME];
@@ -243,7 +249,7 @@ impl CachedChunk {
             })
             .collect();
         let data = if matches!(spec.dim, Dimension::Overworld) {
-            mc_protocol::chunk::encode_chunk_data_with_biome_columns(&sections, &terrain::chunk_biome_columns(cx, cz))
+            mc_protocol::chunk::encode_chunk_data_with_biome_cells(&sections, &terrain::chunk_biome_cells(cx, cz))
         } else {
             encode_chunk_data_with_biome(&sections, spec.biome_id)
         };
@@ -275,13 +281,19 @@ impl CachedChunk {
             &sky_arrays,
             &block_arrays,
             spec.light_sections,
-            &self.block_entities(spec),
+            &self.block_entities(spec, cx, cz, signs),
         )
     }
 
     /// Block entities of the chunk, found while walking the section data
     /// (uniform sections are checked once instead of per block).
-    fn block_entities(&self, spec: DimSpec) -> Vec<mc_protocol::block_entities::ChunkBlockEntity> {
+    fn block_entities(
+        &self,
+        spec: DimSpec,
+        cx: i32,
+        cz: i32,
+        signs: Option<&crate::signs::SignStore>,
+    ) -> Vec<mc_protocol::block_entities::ChunkBlockEntity> {
         use mc_protocol::block_entities::{ChunkBlockEntity, block_entity_type, default_nbt};
         let spawner_entity = if matches!(spec.dim, Dimension::Nether) {
             "minecraft:blaze"
@@ -298,12 +310,21 @@ impl CachedChunk {
             }
             for (index, &state) in slice.iter().enumerate() {
                 if let Some(type_id) = block_entity_type(u32::from(state)) {
+                    let (lx, lz) = ((index & 15) as u8, ((index >> 4) & 15) as u8);
+                    let y = (spec.dim.min_y() + (section * 16 + (index >> 8)) as i32) as i16;
+                    let sign_nbt = if matches!(type_id, crate::signs::TYPE_SIGN | crate::signs::TYPE_HANGING_SIGN) {
+                        signs.and_then(|store| {
+                            store.nbt_at(spec.dim, (cx * 16 + i32::from(lx), i32::from(y), cz * 16 + i32::from(lz)))
+                        })
+                    } else {
+                        None
+                    };
                     out.push(ChunkBlockEntity {
-                        x: (index & 15) as u8,
-                        z: ((index >> 4) & 15) as u8,
-                        y: (spec.dim.min_y() + (section * 16 + (index >> 8)) as i32) as i16,
+                        x: lx,
+                        z: lz,
+                        y,
                         type_id,
-                        nbt: default_nbt(type_id, spawner_entity),
+                        nbt: sign_nbt.unwrap_or_else(|| default_nbt(type_id, spawner_entity)),
                     });
                 }
             }
@@ -1091,6 +1112,8 @@ pub struct LightEngine {
     overworld: Mutex<DimLightCache>,
     nether: Mutex<DimLightCache>,
     end: Mutex<DimLightCache>,
+    /// Sign text of the world, put into the chunk packets' block entities.
+    signs: std::sync::RwLock<Option<std::sync::Arc<crate::signs::SignStore>>>,
 }
 
 impl Default for LightEngine {
@@ -1105,7 +1128,13 @@ impl LightEngine {
             overworld: Mutex::new(DimLightCache::new(Dimension::Overworld)),
             nether: Mutex::new(DimLightCache::new(Dimension::Nether)),
             end: Mutex::new(DimLightCache::new(Dimension::End)),
+            signs: std::sync::RwLock::new(None),
         }
+    }
+
+    /// Gives the engine the world's sign text store.
+    pub fn set_sign_store(&self, store: std::sync::Arc<crate::signs::SignStore>) {
+        *self.signs.write().unwrap_or_else(|e| e.into_inner()) = Some(store);
     }
 
     fn cache_for(&self, dim: Dimension) -> std::sync::MutexGuard<'_, DimLightCache> {
@@ -1133,7 +1162,8 @@ impl LightEngine {
         let mut cache = self.cache_for(dim);
         let dirty = cache.ensure_chunk_loaded(cx, cz, &changes_for_chunk);
         let neighbor_updates = cache.build_update_packets(&dirty, Some((cx, cz)));
-        let packet = cache.chunks[&(cx, cz)].encode_chunk_packet(cache.spec, cx, cz);
+        let signs = self.signs.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let packet = cache.chunks[&(cx, cz)].encode_chunk_packet(cache.spec, cx, cz, signs.as_deref());
         (packet, neighbor_updates)
     }
 
@@ -1350,6 +1380,9 @@ mod tests {
     #[test]
     fn sky_light_crosses_chunk_border_and_relights_after_covering_and_uncovering_column() {
         let world = temp_world();
+        // Terrain is not flat: build the test structures well above every nearby tree.
+        let o = (4..=19).flat_map(|x| (4..=10).map(move |z| (x, z)))
+            .map(|(x, z)| crate::terrain::column(x, z).height).max().unwrap() + 18 - 65;
         let updates: Arc<Mutex<Vec<(i32, i32, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = updates.clone();
         world.set_light_update_hook(Arc::new(move |_, cx, cz, payload| {
@@ -1361,11 +1394,11 @@ mod tests {
 
         // Build a sealed stone room spanning the chunk border (interior at (15, 65..=69, 8) and (16, 65..=69, 8))
         // with a 1-block skylight opening at (15, 70, 8).
-        for y in 65..=70 {
+        for y in 64 + o..=70 + o {
             for z in 7..=9 {
                 for x in 14..=17 {
-                    let is_interior = (x == 15 || x == 16) && z == 8 && y < 70;
-                    let is_skylight = x == 15 && z == 8 && y == 70;
+                    let is_interior = (x == 15 || x == 16) && z == 8 && y < 70 + o && y > 64 + o;
+                    let is_skylight = x == 15 && z == 8 && y == 70 + o;
                     if !is_interior && !is_skylight {
                         world.set_block_sync(x, y, z, blocks::STONE).unwrap();
                     }
@@ -1374,18 +1407,18 @@ mod tests {
         }
 
         // Direct sky column at x=15 has 15; across the border at x=16 under roof gets 14.
-        assert_eq!(world.sky_light_sync(15, 69, 8), 15);
-        assert_eq!(world.sky_light_sync(15, 65, 8), 15);
-        assert_eq!(world.sky_light_sync(16, 69, 8), 14);
-        assert_eq!(world.sky_light_sync(16, 65, 8), 14);
+        assert_eq!(world.sky_light_sync(15, 69 + o, 8), 15);
+        assert_eq!(world.sky_light_sync(15, 65 + o, 8), 15);
+        assert_eq!(world.sky_light_sync(16, 69 + o, 8), 14);
+        assert_eq!(world.sky_light_sync(16, 65 + o, 8), 14);
 
         // Cover the skylit column at (15, 70, 8) with stone -> entire room goes dark across both chunks!
         updates.lock().unwrap().clear();
-        world.set_block_sync(15, 70, 8, blocks::STONE).unwrap();
-        assert_eq!(world.sky_light_sync(15, 69, 8), 0);
-        assert_eq!(world.sky_light_sync(15, 65, 8), 0);
-        assert_eq!(world.sky_light_sync(16, 69, 8), 0);
-        assert_eq!(world.sky_light_sync(16, 65, 8), 0);
+        world.set_block_sync(15, 70 + o, 8, blocks::STONE).unwrap();
+        assert_eq!(world.sky_light_sync(15, 69 + o, 8), 0);
+        assert_eq!(world.sky_light_sync(15, 65 + o, 8), 0);
+        assert_eq!(world.sky_light_sync(16, 69 + o, 8), 0);
+        assert_eq!(world.sky_light_sync(16, 65 + o, 8), 0);
 
         let cover_updates: Vec<_> = updates.lock().unwrap().drain(..).collect();
         let cover_chunks: Vec<(i32, i32)> = cover_updates
@@ -1401,9 +1434,9 @@ mod tests {
         assert!(cover_chunks.contains(&(1, 0)));
 
         // Uncover (15, 70, 8) -> sky light floods back down and across the border!
-        world.set_block_sync(15, 70, 8, blocks::AIR).unwrap();
-        assert_eq!(world.sky_light_sync(15, 65, 8), 15);
-        assert_eq!(world.sky_light_sync(16, 65, 8), 14);
+        world.set_block_sync(15, 70 + o, 8, blocks::AIR).unwrap();
+        assert_eq!(world.sky_light_sync(15, 65 + o, 8), 15);
+        assert_eq!(world.sky_light_sync(16, 65 + o, 8), 14);
 
         std::fs::remove_dir_all(world.root()).unwrap();
     }

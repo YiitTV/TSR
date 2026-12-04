@@ -53,8 +53,10 @@ use crate::{
 };
 
 mod end_ext;
+mod fire_ext;
 mod nether_ext;
 mod structure_ext;
+mod vitals_ext;
 
 pub const SERVER_ENTITY_VELOCITY_ID: i32 = 0x63;
 pub const SERVER_TAKE_ITEM_ENTITY_ID: i32 = 0x7a;
@@ -287,6 +289,8 @@ pub struct EntityManager {
     spawner_timers: Mutex<std::collections::HashMap<[i32; 3], nether_mobs::SpawnerTimer>>,
     /// Ender dragon fight state, boss bar viewers (see `end_ext`).
     end: Mutex<end_ext::EndRuntime>,
+    /// Mob status effects, air supply and entity flag bytes (see `vitals_ext`).
+    vitals: Mutex<vitals_ext::MobVitals>,
 }
 
 // ---------------------------------------------------------------------------
@@ -638,6 +642,7 @@ impl EntityManager {
             hurt: Mutex::new(std::collections::HashMap::new()),
             spawner_timers: Mutex::new(std::collections::HashMap::new()),
             end: Mutex::new(end_ext::EndRuntime::load(&world_for_end)),
+            vitals: Mutex::new(vitals_ext::MobVitals::default()),
         });
         if let Err(error) = manager.load_persisted() {
             tracing::warn!(%error, "could not load persisted entities");
@@ -668,12 +673,14 @@ impl EntityManager {
                     wool_color,
                     panic_ticks,
                     attack_cooldown,
+                    villager,
                 } => EntityKind::Mob(crate::entity_store::PersistedEntity::into_mob_state(
                     kind,
                     persistent,
                     wool_color,
                     panic_ticks,
                     attack_cooldown,
+                    villager.as_deref(),
                 )),
             };
             let id = self.players.allocate_entity_id();
@@ -733,6 +740,7 @@ impl EntityManager {
                             wool_color: if mob.kind == MobKind::MagmaCube { mob.size } else { mob.wool_color },
                             panic_ticks: mob.panic_ticks,
                             attack_cooldown: mob.attack_cooldown,
+                            villager: mob.villager.as_ref().map(|v| v.encode()),
                         },
                         EntityKind::FallingBlock { .. }
                         | EntityKind::Projectile(_)
@@ -1123,6 +1131,50 @@ impl EntityManager {
         true
     }
 
+    /// Copy of a villager's trading data with its dimension and position.
+    pub fn villager_snapshot(&self, id: i32) -> Option<(crate::trading::VillagerData, Dimension, [f64; 3])> {
+        let inner = self.lock();
+        let entity = inner.entities.get(&id)?;
+        if entity.dying_ticks.is_some() {
+            return None;
+        }
+        match &entity.kind {
+            EntityKind::Mob(MobState { villager: Some(data), .. }) => {
+                Some(((**data).clone(), entity.dimension, entity.pos))
+            }
+            _ => None,
+        }
+    }
+
+    /// Edits a villager's trading data in place.
+    pub fn villager_edit<R>(
+        &self,
+        id: i32,
+        edit: impl FnOnce(&mut crate::trading::VillagerData, Dimension, [f64; 3]) -> R,
+    ) -> Option<R> {
+        let mut inner = self.lock();
+        let entity = inner.entities.get_mut(&id)?;
+        let (dimension, pos) = (entity.dimension, entity.pos);
+        match &mut entity.kind {
+            EntityKind::Mob(MobState { villager: Some(data), .. }) => Some(edit(data, dimension, pos)),
+            _ => None,
+        }
+    }
+
+    /// Sends the `villager_data` metadata (profession, level) to viewers.
+    pub fn send_villager_data(&self, id: i32) {
+        let inner = self.lock();
+        let Some(entity) = inner.entities.get(&id) else {
+            return;
+        };
+        if let EntityKind::Mob(MobState { villager: Some(data), .. }) = &entity.kind {
+            let meta = crate::trading::encode_villager_data_metadata(id, data);
+            for viewer in &entity.viewers {
+                self.players.send_to_entity(*viewer, Packet::new(play::SERVER_ENTITY_METADATA_ID, meta.clone()));
+            }
+        }
+    }
+
     /// Sends an Entity Effect (`0x82`) packet for entity `id` to all current viewers.
     pub fn send_effect_to_viewers(
         &self,
@@ -1491,6 +1543,7 @@ impl EntityManager {
     /// One 50 ms server tick: physics, mob AI, merging, despawn, visibility,
     /// movement broadcasts, and natural spawning.
     pub fn tick(&self) {
+        self.tick_mob_vitals();
         let players = self.players.list();
         let overworld_players: Vec<_> = players
             .iter()
@@ -1545,6 +1598,7 @@ impl EntityManager {
         let mut ambient_sounds: Vec<(Dimension, MobKind, [f64; 3])> = Vec::new();
         let mut creeper_fuses: Vec<(Dimension, [f64; 3])> = Vec::new();
         let mut arrow_hits: Vec<(Dimension, [f64; 3])> = Vec::new();
+        let mut fire_hurts: Vec<(i32, crate::fire::FireDamage, f32)> = Vec::new();
         let mut fireball_launches: Vec<(Dimension, nether_mobs::FireballLaunch)> = Vec::new();
         let mut fireball_impacts: Vec<(Dimension, nether_mobs::FireballState, nether_mobs::FireballImpact)> =
             Vec::new();
@@ -1798,6 +1852,31 @@ impl EntityManager {
                                 solid,
                             )
                         };
+                        // Burning: fire blocks, lava, sunlight, water/rain extinguishing.
+                        let fire_step = crate::fire::step_mob(
+                            &mut mob.fire,
+                            &crate::fire::MobFireInput {
+                                world,
+                                dim,
+                                pos: entity.pos,
+                                kind: mob.kind,
+                                day_time,
+                                raining: level.weather.raining || level.weather.thundering,
+                                salt: entity.id as u64,
+                            },
+                        );
+                        for (kind, amount) in fire_step.damages {
+                            fire_hurts.push((entity.id, kind, amount));
+                        }
+                        if let Some(flags) = fire_step.new_flags {
+                            let meta = crate::fire::encode_flags_metadata(entity.id, flags);
+                            for viewer in &entity.viewers {
+                                self.players.send_to_entity(
+                                    *viewer,
+                                    Packet::new(play::SERVER_ENTITY_METADATA_ID, meta.clone()),
+                                );
+                            }
+                        }
                     }
                     EntityKind::FallingBlock { block_state, age } => {
                         *age += 1;
@@ -2192,6 +2271,7 @@ impl EntityManager {
             );
         }
         let combat_now = crate::combat::now_tick();
+        self.apply_fire_hurts(fire_hurts, combat_now);
         for (dim, effect) in projectile_effects {
             match effect {
                 ProjectileEffect::HitPlayer {
@@ -2320,6 +2400,13 @@ impl EntityManager {
                         }
                     }
                 }
+                ProjectileEffect::Ignite { target_id, is_player, ticks } => {
+                    if is_player {
+                        self.players.send_command(target_id, PlayerCommand::Ignite { ticks });
+                    } else {
+                        self.ignite_mob(target_id, ticks);
+                    }
+                }
                 ProjectileEffect::EnderPearlTeleport { thrower_id, pos } => {
                     if let Some(thrower) = self.players.find_by_entity(thrower_id) {
                         if thrower.dimension == dim {
@@ -2347,6 +2434,17 @@ impl EntityManager {
                 }
                 ProjectileEffect::SpawnChicken { pos } => {
                     self.spawn_mob_in(dim, MobKind::Chicken, pos, false);
+                }
+                ProjectileEffect::ArrowPotion { target_id, is_player, potion } => {
+                    // Tipped arrows apply their potion for 1/8 of the duration.
+                    for command in crate::brewing::effect_commands(potion, 1.0, 0.125) {
+                        if is_player {
+                            self.players
+                                .send_command(target_id, PlayerCommand::Effect(command));
+                        } else {
+                            self.apply_effect_command(target_id, command);
+                        }
+                    }
                 }
                 ProjectileEffect::PotionShatter { pos, potion, lingering, direct_hit } => {
                     crate::brewing::shatter(self, &self.players, dim, pos, potion, lingering, direct_hit);
@@ -2752,17 +2850,23 @@ mod tests {
         ItemStack::new(1, count)
     }
 
+    /// A spot on the generated terrain (dry land): `(x, standing y, z)`.
+    fn ground() -> (f64, f64, f64) {
+        let (x, z) = crate::terrain::find_spawn(0.5, 0.5);
+        (x, crate::terrain::spawn_height(x, z), z)
+    }
+
     #[test]
     fn item_falls_and_lands_on_ground() {
         let (entities, _) = manager();
-        // The default world has its surface block at y=64, standing height 65.
-        let id = entities.spawn_item(stone(1), [0.5, 70.0, 0.5], [0.0; 3], 0).unwrap();
+        let (gx, gy, gz) = ground();
+        let id = entities.spawn_item(stone(1), [gx, gy + 5.0, gz], [0.0; 3], 0).unwrap();
         for _ in 0..40 {
             entities.tick();
         }
         let item = entities.get(id).unwrap();
         assert!(item.on_ground);
-        assert!((item.pos[1] - 65.0).abs() < 1e-6, "y = {}", item.pos[1]);
+        assert!((item.pos[1] - gy).abs() < 1e-6, "y = {} expected {gy}", item.pos[1]);
     }
 
     #[test]
@@ -2850,14 +2954,15 @@ mod tests {
     fn pickup_respects_delay_and_range() {
         let (entities, _) = manager();
         let mut inventory = Inventory::default();
-        entities.spawn_item(stone(1), [0.5, 65.0, 0.5], [0.0; 3], 40).unwrap();
-        assert!(entities.pickup(1, [0.5, 65.0, 0.5], &mut inventory).is_empty());
-        entities.spawn_item(stone(1), [20.5, 65.0, 0.5], [0.0; 3], 0).unwrap();
-        assert!(entities.pickup(1, [0.5, 65.0, 0.5], &mut inventory).is_empty());
+        let (gx, gy, gz) = ground();
+        entities.spawn_item(stone(1), [gx, gy, gz], [0.0; 3], 40).unwrap();
+        assert!(entities.pickup(1, [gx, gy, gz], &mut inventory).is_empty());
+        entities.spawn_item(stone(1), [gx + 20.0, gy, gz], [0.0; 3], 0).unwrap();
+        assert!(entities.pickup(1, [gx, gy, gz], &mut inventory).is_empty());
         for _ in 0..40 {
             entities.tick();
         }
-        assert_eq!(entities.pickup(1, [0.5, 65.0, 0.5], &mut inventory).len(), 1);
+        assert_eq!(entities.pickup(1, [gx, gy, gz], &mut inventory).len(), 1);
     }
 
     #[test]
@@ -3196,15 +3301,16 @@ mod tests {
     #[test]
     fn stuck_arrow_pickup_respects_creative_flag() {
         let (entities, _) = manager();
-        // Shoot an arrow straight down into the y=64 ground block.
+        // Shoot an arrow straight down into the ground block.
+        let (gx, gy, gz) = ground();
         let surv = entities.spawn_projectile(
             ProjectileState::arrow(1, "Surv".into(), true, false, true, projectiles::ARROW_BASE_DAMAGE),
-            [0.5, 65.5, 0.5],
+            [gx, gy + 0.5, gz],
             [0.0, -1.0, 0.0],
         );
         let crea = entities.spawn_projectile(
             ProjectileState::arrow(2, "Crea".into(), true, false, false, projectiles::ARROW_BASE_DAMAGE),
-            [0.5, 65.5, 0.5],
+            [gx, gy + 0.5, gz],
             [0.0, -1.0, 0.0],
         );
         entities.tick();
@@ -3218,7 +3324,7 @@ mod tests {
         ));
 
         let mut inv = Inventory::default();
-        let changed = entities.pickup(1, [0.5, 65.0, 0.5], &mut inv);
+        let changed = entities.pickup(1, [gx, gy, gz], &mut inv);
         assert_eq!(changed.len(), 1);
         assert_eq!(inv.slots[changed[0]], ItemStack::new(projectiles::ITEM_ARROW, 1));
         assert!(entities.get(surv).is_none(), "survival arrow picked up");
@@ -3228,6 +3334,7 @@ mod tests {
     #[test]
     fn ender_pearl_teleports_thrower_and_deals_five_damage() {
         let (entities, players) = manager();
+        let (gx, gy, gz) = ground();
         let pid = players.allocate_entity_id();
         let (_pkt_rx, mut cmd_rx) = players
             .join_with_commands(
@@ -3248,7 +3355,7 @@ mod tests {
             .unwrap();
         let pearl = entities.spawn_projectile(
             ProjectileState::thrown(ProjectileKind::EnderPearl, pid, "Pearler".into(), true),
-            [5.5, 65.5, 0.5],
+            [gx, gy + 0.5, gz],
             [0.0, -1.0, 0.0],
         );
         entities.tick();
@@ -3256,9 +3363,9 @@ mod tests {
         let cmd1 = cmd_rx.try_recv().expect("expected Teleport command");
         match cmd1 {
             PlayerCommand::Teleport { x, y, z, .. } => {
-                assert!((x - 5.5).abs() < 1e-6);
-                assert!((y - 65.0).abs() < 1e-6);
-                assert!((z - 0.5).abs() < 1e-6);
+                assert!((x - gx).abs() < 1e-6);
+                assert!((y - gy).abs() < 1e-6);
+                assert!((z - gz).abs() < 1e-6);
             }
             other => panic!("expected Teleport, got {other:?}"),
         }

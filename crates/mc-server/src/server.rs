@@ -76,6 +76,7 @@ impl Server {
         let entities = EntityManager::with_game(players.clone(), world.clone(), game.clone());
         let block_ticks = BlockTickManager::new(world.clone(), players.clone(), entities.clone());
         block_ticks.redstone().set_game(game.clone());
+        block_ticks.set_game(game.clone());
         Ok(Self {
             config: Arc::new(config),
             login,

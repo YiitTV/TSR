@@ -473,10 +473,18 @@ mod tests {
         });
         let entities = EntityManager::with_game(reg.clone(), world.clone(), game.clone());
 
-        let head = place_bed(&world, 0, 65, 0);
+        // Terrain is not flat: put the bed on the column's surface and clear the space around it.
+        let by = crate::terrain::column(0, 0).height + 1;
+        for dx in -2..=5 {
+            for dy in 0..3 {
+                world.set_block_sync(dx, by + dy, 0, blocks::AIR).unwrap();
+                world.set_block_sync(dx, by + dy, 1, blocks::AIR).unwrap();
+            }
+        }
+        let head = place_bed(&world, 0, by, 0);
         // Clicking the foot resolves to the head block.
         assert_eq!(
-            try_use_bed(&world, &reg, &entities, &game, None, 0, 65, 0),
+            try_use_bed(&world, &reg, &entities, &game, None, 0, by, 0),
             SleepAttempt::Started {
                 head,
                 respawn_updated: true,
@@ -484,14 +492,14 @@ mod tests {
         );
 
         // Passive mob nearby is fine; hostile mob within 8 blocks blocks with not_safe.
-        entities.spawn_mob(MobKind::Sheep, [2.0, 65.0, 0.0], true);
+        entities.spawn_mob(MobKind::Sheep, [2.0, f64::from(by), 0.0], true);
         assert!(matches!(
-            try_use_bed(&world, &reg, &entities, &game, Some(head), 0, 65, 0),
+            try_use_bed(&world, &reg, &entities, &game, Some(head), 0, by, 0),
             SleepAttempt::Started { respawn_updated: false, .. }
         ));
-        entities.spawn_mob(MobKind::Zombie, [4.0, 65.0, 0.0], true);
+        entities.spawn_mob(MobKind::Zombie, [4.0, f64::from(by), 0.0], true);
         assert_eq!(
-            try_use_bed(&world, &reg, &entities, &game, Some(head), 0, 65, 0),
+            try_use_bed(&world, &reg, &entities, &game, Some(head), 0, by, 0),
             SleepAttempt::Blocked {
                 reason_key: MSG_NOT_SAFE,
                 head,
@@ -501,7 +509,7 @@ mod tests {
 
         // Respawn at bed when intact, None when broken.
         let pos = find_respawn_position(&world, head).expect("bed exists");
-        assert!((pos[1] - 65.0).abs() <= 1.0);
+        assert!((pos[1] - f64::from(by)).abs() <= 1.0);
         world.set_block_sync(head.0, head.1, head.2, blocks::AIR).unwrap();
         assert!(find_respawn_position(&world, head).is_none());
 

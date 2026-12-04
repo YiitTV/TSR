@@ -50,6 +50,11 @@ pub const DAMAGE_TYPE_EXPLOSION: i32 = 9;
 pub const DAMAGE_TYPE_GENERIC: i32 = 18;
 /// Index of `minecraft:thrown` in the synced damage_type registry.
 pub const DAMAGE_TYPE_THROWN: i32 = 44;
+/// Indices of the fire damage types in the synced damage_type registry.
+pub const DAMAGE_TYPE_CAMPFIRE: i32 = 3;
+pub const DAMAGE_TYPE_IN_FIRE: i32 = 21;
+pub const DAMAGE_TYPE_LAVA: i32 = 24;
+pub const DAMAGE_TYPE_ON_FIRE: i32 = 31;
 
 pub const SURVIVAL_REACH: f64 = 4.5;
 pub const CREATIVE_REACH: f64 = 6.0;
@@ -362,6 +367,10 @@ pub enum DamageSource {
     Explosion,
     Generic,
     Thrown,
+    InFire,
+    OnFire,
+    Lava,
+    Campfire,
 }
 
 impl DamageSource {
@@ -375,6 +384,10 @@ impl DamageSource {
             DamageSource::Explosion => DAMAGE_TYPE_EXPLOSION,
             DamageSource::Generic => DAMAGE_TYPE_GENERIC,
             DamageSource::Thrown => DAMAGE_TYPE_THROWN,
+            DamageSource::InFire => DAMAGE_TYPE_IN_FIRE,
+            DamageSource::OnFire => DAMAGE_TYPE_ON_FIRE,
+            DamageSource::Lava => DAMAGE_TYPE_LAVA,
+            DamageSource::Campfire => DAMAGE_TYPE_CAMPFIRE,
         }
     }
 }
@@ -539,6 +552,13 @@ pub fn handle_attack(
                     },
                 },
             );
+            let fire_aspect = weapon.enchant_level(crate::enchant::ids::FIRE_ASPECT);
+            if fire_aspect > 0 {
+                players.send_command(
+                    target,
+                    PlayerCommand::Ignite { ticks: crate::fire::fire_aspect_ticks(fire_aspect) },
+                );
+            }
             if outcome.critical {
                 players.broadcast_near(
                     state.dimension,
@@ -601,6 +621,10 @@ pub fn handle_attack(
         crate::enchant::note_looting(target, crate::enchant::looting_level(&weapon));
         entities.provoke(target, entity_id);
         if let Some(hit) = hurt_entity(entities, target, damage, now) {
+            let fire_aspect = weapon.enchant_level(crate::enchant::ids::FIRE_ASPECT);
+            if fire_aspect > 0 && !hit.died {
+                entities.ignite_mob(target, crate::fire::fire_aspect_ticks(fire_aspect));
+            }
             let damage_event = encode_damage_event(target, DamageSource::PlayerAttack, Some(entity_id));
             let status = play::encode_entity_status(target, ENTITY_STATUS_DEATH);
             let crit = play::encode_entity_animation(target, ANIMATION_CRITICAL_HIT);

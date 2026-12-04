@@ -229,6 +229,8 @@ fn effect_color(effect: EffectType) -> u32 {
         E::Poison => 0x87_A3_63,
         E::Luck => 0x59_C1_06,
         E::SlowFalling => 0xF3_CF_B9,
+        E::Hunger => 0x58_76_53,
+        E::Absorption => 0x25_52_AE,
     }
 }
 
@@ -848,25 +850,8 @@ pub fn shatter(
         let Some(intensity) = splash_intensity(pos, entity.pos, mob.kind.height(), direct) else {
             continue;
         };
-        let undead = entity.kind.is_undead();
-        for &(effect, _, amplifier) in effects_of(potion) {
-            // Mobs have no status effect state: only instant effects apply.
-            let heal = match effect {
-                E::InstantHealth => !undead,
-                E::InstantDamage => undead,
-                _ => continue,
-            };
-            let base = if effect == E::InstantHealth {
-                effects::instant_health_amount(amplifier)
-            } else {
-                effects::instant_damage_amount(amplifier)
-            };
-            let amount = scaled_instant(base, intensity);
-            if heal {
-                entities.heal(entity.id, amount);
-            } else {
-                entities.damage(entity.id, amount);
-            }
+        for command in effect_commands(potion, intensity, scale) {
+            entities.apply_effect_command(entity.id, command);
         }
     }
 }

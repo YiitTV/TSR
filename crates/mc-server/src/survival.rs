@@ -87,7 +87,18 @@ pub fn tick(state: &mut PlayerState, rules: SurvivalRules) -> SurvivalUpdate {
         return update;
     }
 
-    if rules.natural_regeneration && state.food >= 18 && state.health < 20.0 {
+    if rules.natural_regeneration && state.food >= 20 && state.saturation > 0.0 && state.health < 20.0 {
+        // Full hunger bar with saturation left: fast regeneration every 10 ticks
+        // that burns `min(saturation, 6)` exhaustion (vanilla `FoodData`).
+        state.food_tick_timer += 1;
+        if state.food_tick_timer >= 10 {
+            state.food_tick_timer = 0;
+            let amount = state.saturation.min(6.0);
+            state.health = (state.health + amount / 6.0).min(20.0);
+            add_exhaustion(state, amount);
+            update.sync_health = true;
+        }
+    } else if rules.natural_regeneration && state.food >= 18 && state.health < 20.0 {
         state.food_tick_timer += 1;
         if state.food_tick_timer >= 80 {
             state.food_tick_timer = 0;
@@ -184,6 +195,7 @@ mod tests {
     fn natural_regeneration_heals_and_adds_exhaustion() {
         let mut state = player();
         state.health = 10.0;
+        state.saturation = 0.0;
         for _ in 0..79 {
             assert_eq!(tick(&mut state, RULES), SurvivalUpdate::default());
         }
@@ -192,6 +204,28 @@ mod tests {
         assert_eq!(state.health, 11.0);
         assert_eq!(state.exhaustion, 6.0);
         assert_eq!(state.food_tick_timer, 0);
+    }
+
+    #[test]
+    fn saturated_players_regenerate_fast_and_burn_saturation() {
+        let mut state = player();
+        state.health = 10.0;
+        state.saturation = 6.0;
+        for _ in 0..9 {
+            tick(&mut state, RULES);
+        }
+        assert_eq!(state.health, 10.0);
+        assert!(tick(&mut state, RULES).sync_health);
+        assert_eq!(state.health, 11.0);
+        assert_eq!(state.exhaustion, 6.0);
+        // Food below 20 falls back to the slow 4 second heal.
+        let mut hungry = player();
+        hungry.health = 10.0;
+        hungry.food = 19;
+        for _ in 0..79 {
+            tick(&mut hungry, RULES);
+        }
+        assert_eq!(hungry.health, 10.0);
     }
 
     #[test]

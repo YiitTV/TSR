@@ -148,6 +148,8 @@ pub struct ProjectileState {
     pub base_damage: f64,
     /// Arrow-only: punch enchantment level of the bow that shot it.
     pub punch: u8,
+    /// Arrow-only: shot from a bow with Flame (sets targets on fire).
+    pub flame: bool,
     /// Potions only: potion registry id carried by the thrown potion.
     pub potion: u8,
 }
@@ -174,6 +176,7 @@ impl ProjectileState {
             pickup_allowed,
             base_damage,
             punch: 0,
+            flame: false,
             potion: 0,
         }
     }
@@ -197,6 +200,7 @@ impl ProjectileState {
             pickup_allowed: false,
             base_damage: 0.0,
             punch: 0,
+            flame: false,
             potion: 0,
         }
     }
@@ -276,12 +280,12 @@ pub fn thrown_launch_velocity(yaw: f32, pitch: f32) -> [f64; 3] {
 /// Finds the first arrow slot in the player's inventory (offhand, hotbar, main).
 pub fn find_arrow_slot(inventory: &Inventory) -> Option<usize> {
     let offhand = inventory.slots[inventory::OFFHAND];
-    if !offhand.is_empty() && offhand.item_id == ITEM_ARROW {
+    if !offhand.is_empty() && (offhand.item_id == ITEM_ARROW || offhand.item_id == crate::brewing::TIPPED_ARROW) {
         return Some(inventory::OFFHAND);
     }
     for slot in inventory::HOTBAR.chain(inventory::MAIN) {
         let stack = inventory.slots[slot];
-        if !stack.is_empty() && stack.item_id == ITEM_ARROW {
+        if !stack.is_empty() && (stack.item_id == ITEM_ARROW || stack.item_id == crate::brewing::TIPPED_ARROW) {
             return Some(slot);
         }
     }
@@ -498,12 +502,24 @@ pub enum ProjectileEffect {
         knockback: Vec<Knockback>,
         critical: bool,
     },
+    /// Sets a hit target on fire (flame arrows).
+    Ignite {
+        target_id: i32,
+        is_player: bool,
+        ticks: i32,
+    },
     EnderPearlTeleport {
         thrower_id: i32,
         pos: [f64; 3],
     },
     SpawnChicken {
         pos: [f64; 3],
+    },
+    /// A tipped arrow hit a living target: apply its potion (1/8 duration).
+    ArrowPotion {
+        target_id: i32,
+        is_player: bool,
+        potion: u8,
     },
     /// A thrown splash/lingering potion broke at `pos`.
     PotionShatter {
@@ -660,7 +676,21 @@ pub fn step_projectile(
                 critical,
             });
         }
+        if proj.kind == ProjectileKind::Arrow && proj.potion != 0 {
+            outcome.effects.push(ProjectileEffect::ArrowPotion {
+                target_id: target.id,
+                is_player: target.is_player,
+                potion: proj.potion,
+            });
+        }
 
+        if proj.kind == ProjectileKind::Arrow && proj.flame {
+            outcome.effects.push(ProjectileEffect::Ignite {
+                target_id: target.id,
+                is_player: target.is_player,
+                ticks: crate::fire::FLAME_ARROW_TICKS,
+            });
+        }
         if proj.kind == ProjectileKind::Egg && rng.gen_range(0..8) == 0 {
             outcome.effects.push(ProjectileEffect::SpawnChicken { pos: hit_pos });
         } else if proj.kind == ProjectileKind::EnderPearl && proj.shooter_is_player {
@@ -888,6 +918,31 @@ mod tests {
         let mut sground = false;
         let sout = step_projectile(&mut sb, &mut spos, &mut svel, &mut yaw, &mut pitch, &mut sground, &[], &wall, &mut rng);
         assert!(sout.remove);
+    }
+
+    #[test]
+    fn tipped_arrows_add_a_potion_effect_on_hit() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut arrow = ProjectileState::arrow(1, "Alice".into(), true, false, true, ARROW_BASE_DAMAGE);
+        arrow.potion = crate::brewing::id::POISON;
+        let mut pos = [0.5, 66.0, 0.5];
+        let mut vel = [3.0, 0.0, 0.0];
+        let (mut yaw, mut pitch) = projectile_rotation(vel);
+        let mut on_ground = false;
+        let targets = [TargetBox { id: 99, is_player: false, pos: [2.0, 65.0, 0.5], half_width: 0.3, height: 1.95 }];
+        let out = step_projectile(&mut arrow, &mut pos, &mut vel, &mut yaw, &mut pitch, &mut on_ground, &targets, &|_, _, _| false, &mut rng);
+        assert_eq!(out.effects.len(), 2);
+        assert_eq!(
+            out.effects[1],
+            ProjectileEffect::ArrowPotion { target_id: 99, is_player: false, potion: crate::brewing::id::POISON }
+        );
+        // The potion applies at 1/8 of its duration (poison 45 s -> 113 ticks).
+        let commands = crate::brewing::effect_commands(crate::brewing::id::POISON, 1.0, 0.125);
+        assert_eq!(commands.len(), 1);
+        assert!(matches!(
+            commands[0],
+            crate::effects::EffectCommand::Give { effect: crate::effects::EffectType::Poison, duration_ticks: 113, amplifier: 0, .. }
+        ));
     }
 
     #[test]

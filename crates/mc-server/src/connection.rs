@@ -546,6 +546,7 @@ async fn handle_play(
             players.clone(),
         );
     }
+    let mut editing_sign: Option<(i32, i32, i32)> = None;
     let mut portal_tracker = crate::portals::PortalTracker::default();
     let mut active_dig = None;
     let mut interaction = crate::interact::Interaction::default();
@@ -553,6 +554,8 @@ async fn handle_play(
     let mut sleeping_bed: Option<(i32, i32, i32)> = None;
     let mut sleep_ticks: u16 = 0;
     let mut active_effects = crate::effects::ActiveEffects::default();
+    let mut fire = crate::fire::FireTicks::default();
+    let mut vitals = crate::vitals::PlayerVitals::default();
     let mut spam_limiter = chat::SpamLimiter::default();
     let (mut outbound, mut control_rx) = players.join_with_view_distance_in(
         JoinInfo {
@@ -776,7 +779,9 @@ async fn handle_play(
                                         players.set_sleeping(entity_id, None);
                                     }
                                     let (armor, toughness) = crate::combat::worn_armor(&state.inventory);
-                                    let dealt = if source == crate::combat::DamageSource::EnderPearl {
+                                    let dealt = if source == crate::combat::DamageSource::EnderPearl
+                                        || source == crate::combat::DamageSource::OnFire
+                                    {
                                         extra
                                     } else {
                                         crate::combat::reduce_damage(extra, armor, toughness)
@@ -787,10 +792,15 @@ async fn handle_play(
                                             crate::enchant::DamageClass::Projectile
                                         }
                                         crate::combat::DamageSource::EnderPearl => crate::enchant::DamageClass::Fall,
+                                        crate::combat::DamageSource::InFire
+                                        | crate::combat::DamageSource::OnFire
+                                        | crate::combat::DamageSource::Lava
+                                        | crate::combat::DamageSource::Campfire => crate::enchant::DamageClass::Fire,
                                         _ => crate::enchant::DamageClass::Generic,
                                     };
                                     let dealt = crate::enchant::protect(dealt, &state.inventory, class);
                                     let dealt = active_effects.reduce_damage(dealt);
+                                    let dealt = vitals.absorption.absorb(dealt);
                                     if matches!(
                                         source,
                                         crate::combat::DamageSource::PlayerAttack
@@ -821,6 +831,11 @@ async fn handle_play(
                                         }
                                     }
                                     state.health = (state.health - dealt).max(0.0);
+                                    let mut absorb_out = crate::vitals::VitalsOutput::default();
+                                    vitals.sync_absorption(entity_id, &mut absorb_out);
+                                    for pkt in absorb_out.packets {
+                                        transport.write_frame(pkt.id, &pkt.payload).await?;
+                                    }
                                     survival::add_exhaustion(&mut state, crate::combat::HURT_EXHAUSTION);
                                     players.broadcast_near(
                                         state.dimension,
@@ -899,6 +914,15 @@ async fn handle_play(
                                                     Text::plain("[Intentional Game Design]"),
                                                 ],
                                             ),
+                                            (_, crate::combat::DamageSource::InFire | crate::combat::DamageSource::Campfire) => {
+                                                chat::death_component(&profile.username, "death.attack.inFire")
+                                            }
+                                            (_, crate::combat::DamageSource::OnFire) => {
+                                                chat::death_component(&profile.username, "death.attack.onFire")
+                                            }
+                                            (_, crate::combat::DamageSource::Lava) => {
+                                                chat::death_component(&profile.username, "death.attack.lava")
+                                            }
                                             _ => chat::death_component(&profile.username, "death.attack.generic"),
                                         };
                                         let death_nbt = death_text.to_nbt();
@@ -923,6 +947,11 @@ async fn handle_play(
                                         crate::sounds::play_player_hurt(&players, [state.x, state.y, state.z]);
                                     }
                                 }
+                            }
+                        }
+                        PlayerCommand::Ignite { ticks } => {
+                            if state.health > 0.0 {
+                                fire.ignite(ticks);
                             }
                         }
                         PlayerCommand::Experience(action) => {
@@ -1164,6 +1193,11 @@ async fn handle_play(
                             )
                             .await?;
                         sync_inventory_slot(transport, &state, slot).await?;
+                        if let Some(item) = interaction.take_eaten() {
+                            for command in crate::vitals::food_effects(item, rand::random::<f32>()) {
+                                players.send_command(entity_id, players::PlayerCommand::Effect(command));
+                            }
+                        }
                         if let Some(potion) = interaction.take_drunk() {
                             for command in crate::brewing::drink_commands(potion) {
                                 players.send_command(entity_id, players::PlayerCommand::Effect(command));
@@ -1267,6 +1301,24 @@ async fn handle_play(
                     }
                     if state.health > 0.0
                         && pending_teleport.is_none()
+                        && state.dimension == Dimension::End
+                        && vitals.credits.should_start(true, entities.end_fight().killed)
+                        && crate::end_portal::player_in_end_portal(
+                            &world,
+                            state.dimension,
+                            state.x,
+                            state.y,
+                            state.z,
+                        )
+                    {
+                        // First trip through the exit portal after the dragon died: show the
+                        // credits and wait for the client's perform-respawn command.
+                        let payload = vitals.credits.start();
+                        transport.write_frame(play::SERVER_GAME_EVENT_ID, &payload).await?;
+                    }
+                    if state.health > 0.0
+                        && pending_teleport.is_none()
+                        && !vitals.credits.awaiting()
                         && matches!(state.dimension, Dimension::Overworld | Dimension::End)
                         && crate::end_portal::player_in_end_portal(
                             &world,
@@ -1352,8 +1404,71 @@ async fn handle_play(
                             )
                             .await?;
                     }
+                    players.set_invisible(
+                        entity_id,
+                        active_effects.has(crate::effects::EffectType::Invisibility),
+                    );
+                    let mut death_key = "death.attack.starve";
+                    let mut vitals_out = crate::vitals::VitalsOutput::default();
+                    if state.health > 0.0 {
+                        survival::add_exhaustion(&mut state, crate::vitals::hunger_exhaustion(&active_effects));
+                        if state.food <= 6 {
+                            sprinting = false;
+                        }
+                        let eye_in_water = crate::vitals::point_in_water(
+                            &world,
+                            state.dimension,
+                            state.x,
+                            state.y + 1.62,
+                            state.z,
+                        );
+                        let respiration = state.inventory.slots[crate::inventory::ARMOR]
+                            .first()
+                            .map_or(0, |helmet| helmet.enchant_level(crate::enchant::ids::RESPIRATION));
+                        vitals_out =
+                            vitals.tick(entity_id, state.game_mode, eye_in_water, respiration, &active_effects);
+                        for pkt in std::mem::take(&mut vitals_out.packets) {
+                            transport.write_frame(pkt.id, &pkt.payload).await?;
+                        }
+                    }
+                    crate::fire::tick_player(
+                        &mut fire,
+                        &world,
+                        &players,
+                        entity_id,
+                        state.dimension,
+                        [state.x, state.y, state.z],
+                        state.game_mode,
+                        state.health > 0.0,
+                        active_effects.has_fire_resistance(),
+                        &game.snapshot(),
+                    );
                     let health_before_tick = state.health;
-                    let update = survival::tick(&mut state, survival::SurvivalRules::from(&game.snapshot()));
+                    let mut update = survival::tick(&mut state, survival::SurvivalRules::from(&game.snapshot()));
+                    if vitals_out.drown && state.health > 0.0 && matches!(state.game_mode, 0 | 2) {
+                        let dealt = vitals.absorption.absorb(crate::vitals::DROWN_DAMAGE);
+                        state.health = (state.health - dealt).max(0.0);
+                        update.sync_health = true;
+                        if state.health <= 0.0 {
+                            update.died = true;
+                            death_key = crate::vitals::DROWN_DEATH_KEY;
+                        }
+                        players.broadcast_near(
+                            state.dimension,
+                            state.x,
+                            state.z,
+                            players::Packet::new(
+                                crate::combat::SERVER_DAMAGE_EVENT_ID,
+                                crate::vitals::encode_drown_damage_event(entity_id),
+                            ),
+                            None,
+                        );
+                        let mut absorb_out = crate::vitals::VitalsOutput::default();
+                        vitals.sync_absorption(entity_id, &mut absorb_out);
+                        for pkt in absorb_out.packets {
+                            transport.write_frame(pkt.id, &pkt.payload).await?;
+                        }
+                    }
                     if update.sync_health {
                         transport.write_frame(
                             play::SERVER_UPDATE_HEALTH_ID,
@@ -1388,7 +1503,7 @@ async fn handle_play(
                         )
                         .await?;
                         let death_nbt =
-                            chat::death_component(&profile.username, "death.attack.starve")
+                            chat::death_component(&profile.username, death_key)
                                 .to_nbt();
                         transport.write_frame(
                             play::SERVER_DEATH_COMBAT_EVENT_ID,
@@ -1567,7 +1682,9 @@ async fn handle_play(
                         let mut reader = PacketReader::new(&frame.payload);
                         let action = reader.read_varint()?;
                         reader.finish()?;
-                        if action == 0 && state.health <= 0.0 && pending_teleport.is_none() {
+                        if vitals.credits.on_client_command(action) {
+                            // Credits finished: the portal check on the next tick sends the player home.
+                        } else if action == 0 && state.health <= 0.0 && pending_teleport.is_none() {
                             let died_dim = state.dimension;
                             if !game.snapshot().rules.keep_inventory() {
                                 entities.scatter_inventory_in(died_dim, state.x, state.y, state.z, &mut state.inventory);
@@ -1587,6 +1704,7 @@ async fn handle_play(
                             for pkt in active_effects.clear(entity_id).1 {
                                 transport.write_frame(pkt.id, &pkt.payload).await?;
                             }
+                            vitals.reset();
                             players.set_dimension(entity_id, state.dimension, state.x, state.y, state.z, state.yaw, state.pitch);
                             pending_teleport = Some(next_teleport);
                             next_teleport = next_teleport.wrapping_add(1).max(1);
@@ -1629,6 +1747,10 @@ async fn handle_play(
                         let dig = play::BlockDig::decode(&frame.payload)?;
                         if dig.status == crate::interact::DIG_STATUS_RELEASE_USE_ITEM {
                             let bow_before = state.inventory.selected_slot();
+                            let tipped_potion = crate::projectiles::find_arrow_slot(&state.inventory)
+                                .map(|slot| state.inventory.slots[slot])
+                                .filter(|stack| stack.item_id == crate::brewing::TIPPED_ARROW)
+                                .and_then(|stack| stack.potion());
                             if let Some(release) = interaction.release_use(&mut state) {
                                 let infinity = crate::enchant::has_infinity(&bow_before);
                                 let origin = crate::projectiles::player_launch_origin(state.x, state.y, state.z);
@@ -1642,6 +1764,8 @@ async fn handle_play(
                                     crate::projectiles::ARROW_BASE_DAMAGE + crate::enchant::power_bonus(&bow_before),
                                 );
                                 arrow.punch = bow_before.enchant_level(crate::enchant::ids::PUNCH);
+                                arrow.flame = bow_before.enchant_level(crate::enchant::ids::FLAME) > 0;
+                                arrow.potion = tipped_potion.unwrap_or(0);
                                 entities.spawn_projectile_in(state.dimension, arrow, origin, vel);
                                 if state.game_mode != 1 {
                                     let index = state.inventory.selected_index();
@@ -1774,6 +1898,17 @@ async fn handle_play(
                                         (dig.x, dig.y, dig.z),
                                     );
                                 }
+                                if crate::hopper::is_hopper(removed_state)
+                                    || crate::hopper::is_dispenser_like(removed_state)
+                                {
+                                    crate::hopper::drop_contents_in(
+                                        &world.dim_root(state.dimension),
+                                        &entities,
+                                        state.dimension,
+                                        (dig.x, dig.y, dig.z),
+                                        removed_state,
+                                    );
+                                }
                                 if crate::furnace::kind_of_state(removed_state).is_some() {
                                     let dim_furnaces = crate::furnace::FurnaceStore::shared(
                                         &world.dim_root(state.dimension),
@@ -1793,6 +1928,32 @@ async fn handle_play(
                             return Err(ConnectionError::ActionBeforeTeleport);
                         }
                         let place = play::BlockPlace::decode(&frame.payload)?;
+                        if place.hand == 0 && (!sneaking || state.inventory.selected_slot().is_empty()) {
+                            let clicked = world.block_state_in(state.dimension, place.x, place.y, place.z).await?;
+                            if crate::signs::is_sign_state(clicked) {
+                                let pos = (place.x, place.y, place.z);
+                                transport
+                                    .write_frame(
+                                        play::SERVER_ACKNOWLEDGE_DIGGING_ID,
+                                        &play::encode_sequence(place.sequence),
+                                    )
+                                    .await?;
+                                let reach = (f64::from(pos.0) + 0.5 - state.x).powi(2)
+                                    + (f64::from(pos.1) + 0.5 - state.y).powi(2)
+                                    + (f64::from(pos.2) + 0.5 - state.z).powi(2);
+                                if reach <= crate::signs::EDIT_REACH_SQ {
+                                    let front = crate::signs::facing_front(clicked, pos, state.x, state.z);
+                                    editing_sign = Some(pos);
+                                    transport
+                                        .write_frame(
+                                            crate::signs::SERVER_OPEN_SIGN_EDITOR_ID,
+                                            &crate::signs::encode_open_sign_editor(pos, front),
+                                        )
+                                        .await?;
+                                }
+                                continue;
+                            }
+                        }
                         if containers
                             .try_open_block(transport, &world, &mut state, sneaking, &place)
                             .await?
@@ -2088,6 +2249,19 @@ async fn handle_play(
                         for (x, y, z) in changed {
                             broadcast_block(&players, &world, state.dimension, entity_id, x, y, z).await;
                         }
+                        if let Some((px, py, pz, pstate)) = placed_sound {
+                            if crate::signs::is_sign_state(pstate) {
+                                // A freshly placed sign opens its editor on the front.
+                                world.signs.remove(state.dimension, (px, py, pz));
+                                editing_sign = Some((px, py, pz));
+                                transport
+                                    .write_frame(
+                                        crate::signs::SERVER_OPEN_SIGN_EDITOR_ID,
+                                        &crate::signs::encode_open_sign_editor((px, py, pz), true),
+                                    )
+                                    .await?;
+                            }
+                        }
                     } else if frame.id == play::CLIENT_HELD_ITEM_SLOT_ID {
                         let mut reader = PacketReader::new(&frame.payload);
                         let slot = reader.read_i16()?;
@@ -2121,6 +2295,30 @@ async fn handle_play(
                         let furnace_xp = containers.take_earned_xp();
                         if furnace_xp > 0 {
                             entities.spawn_xp_orbs_in(state.dimension, [state.x, state.y + 0.5, state.z], furnace_xp);
+                        }
+                        crate::trading::sync_trades(&mut containers, transport, &entities).await?;
+                    } else if frame.id == crate::trading::CLIENT_SELECT_TRADE_ID {
+                        containers.handle_select_trade(transport, &mut state, &frame.payload).await?;
+                    } else if frame.id == crate::signs::CLIENT_UPDATE_SIGN_ID {
+                        let update = crate::signs::UpdateSign::decode(&frame.payload)?;
+                        if editing_sign.take() == Some(update.pos) {
+                            let (x, y, z) = update.pos;
+                            let near = (f64::from(x) + 0.5 - state.x).powi(2)
+                                + (f64::from(y) + 0.5 - state.y).powi(2)
+                                + (f64::from(z) + 0.5 - state.z).powi(2)
+                                <= crate::signs::EDIT_REACH_SQ;
+                            let sign_state = world.block_state_in(state.dimension, x, y, z).await?;
+                            if near && crate::signs::is_sign_state(sign_state) {
+                                let text = world.signs.update_side(state.dimension, update.pos, update.front, update.lines);
+                                players.broadcast_sign_text(
+                                    state.dimension,
+                                    x,
+                                    y,
+                                    z,
+                                    sign_state,
+                                    &crate::signs::sign_nbt(&text),
+                                );
+                            }
                         }
                     } else if frame.id == play::CLIENT_CONTAINER_CLOSE_ID {
                         containers.handle_close(transport, &mut state, &frame.payload).await?;
@@ -2363,6 +2561,18 @@ async fn handle_play(
                         }
                     } else if frame.id == crate::combat::CLIENT_USE_ENTITY_ID {
                         let use_entity = crate::combat::UseEntity::decode(&frame.payload)?;
+                        if let crate::combat::InteractKind::Interact { hand: 0 } = use_entity.kind {
+                            let world_age = game.snapshot().world_age;
+                            crate::trading::open_for_player(
+                                &mut containers,
+                                transport,
+                                &entities,
+                                &mut state,
+                                use_entity.target,
+                                world_age,
+                            )
+                            .await?;
+                        }
                         if matches!(use_entity.kind, crate::combat::InteractKind::Attack) {
                             let weapon_before = state.inventory.selected_slot();
                             crate::combat::handle_attack(
@@ -2462,6 +2672,9 @@ async fn broadcast_block(
     z: i32,
 ) {
     if let Ok(state) = world.block_state_in(dim, x, y, z).await {
+        if !crate::signs::is_sign_state(state) {
+            world.signs.remove(dim, (x, y, z));
+        }
         players.broadcast_block_change_in(dim, x, y, z, state, Some(entity_id));
     }
 }
@@ -2847,6 +3060,7 @@ async fn handle_block_dig(
                 .map_or(std::time::Duration::MAX, |time| time.mul_f32(0.8 / speed_scale));
             let creative = player.game_mode == 1 && dig_time.is_some();
             if creative && state != terrain::AIR {
+                drop_chest_contents(&world, &entities, dim, (dig.x, dig.y, dig.z), state);
                 world.set_block_in(dim, dig.x, dig.y, dig.z, terrain::AIR).await?;
                 state = terrain::AIR;
             }
@@ -2870,6 +3084,7 @@ async fn handle_block_dig(
                 let block_def = crate::blocks::by_state(state);
                 let drop = block_def
                     .and_then(|block| crate::enchant::block_drop(block, &held_stack, &mut rand::thread_rng()));
+                drop_chest_contents(&world, &entities, dim, (dig.x, dig.y, dig.z), state);
                 world.set_block_in(dim, dig.x, dig.y, dig.z, terrain::AIR).await?;
                 survival::add_exhaustion(player, 0.005);
                 state = terrain::AIR;
@@ -3139,6 +3354,10 @@ async fn apply_movement(
     if y < state.y {
         *fall_distance += state.y - y;
     }
+    if crate::vitals::fall_reset_at(world, state.dimension, x, y, z) {
+        // Water, ladders, vines, cobwebs and scaffolding cancel the fall.
+        *fall_distance = 0.0;
+    }
     if on_ground {
         let effective_fall = (*fall_distance - effects.fall_distance_reduction()).max(0.0);
         if state.game_mode == 0 && effective_fall > 3.0 && state.health > 0.0 {
@@ -3367,10 +3586,18 @@ mod tests {
         let world = Arc::new(World::open(config).unwrap());
         let mut state = world.load_player(Uuid::from_bytes([3; 16])).await.unwrap();
         let mut distance = 0.0;
+        // The generated terrain is not flat: derive the standing height from the column.
+        let (bx, bz) = (state.x.floor() as i32, state.z.floor() as i32);
+        let (px, pz) = (state.x, state.z);
+        let start_y = state.y;
+        let h = crate::terrain::column(bx, bz).height;
+        for y in h + 1..h + 4 {
+            world.set_block_sync(bx, y, bz, 0).unwrap();
+        }
         let collision = play::PlayerMovement {
-            x: Some(0.5),
-            y: Some(64.0),
-            z: Some(0.5),
+            x: Some(px),
+            y: Some(f64::from(h)),
+            z: Some(pz),
             on_ground: true,
             ..play::PlayerMovement::default()
         };
@@ -3385,14 +3612,14 @@ mod tests {
             .await
             .unwrap();
         assert!(update.corrected);
-        assert_eq!(state.y, 65.0);
+        assert_eq!(state.y, start_y);
 
-        state.y = 69.0;
+        state.y = f64::from(h + 5);
         state.on_ground = false;
         let landing = play::PlayerMovement {
-            x: Some(0.5),
-            y: Some(65.0),
-            z: Some(0.5),
+            x: Some(px),
+            y: Some(f64::from(h + 1)),
+            z: Some(pz),
             on_ground: true,
             ..play::PlayerMovement::default()
         };
@@ -3411,6 +3638,65 @@ mod tests {
         assert_eq!(state.health, 19.0);
         assert!(state.on_ground);
         assert_eq!(distance, 0.0);
+        std::fs::remove_dir_all(world.root()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn landing_in_water_or_on_a_ladder_does_not_hurt_and_ladders_are_not_walls() {
+        let config = crate::config::WorldConfig {
+            path: std::env::temp_dir().join(format!("rustmc-waterfall-{}", rand::random::<u64>())),
+            ..crate::config::WorldConfig::default()
+        };
+        let world = Arc::new(World::open(config).unwrap());
+        let mut state = world.load_player(Uuid::from_bytes([4; 16])).await.unwrap();
+        let effects = crate::effects::ActiveEffects::default();
+        // A pond: the surface block (y 64) and the cell above it are water.
+        for y in 64..=66 {
+            world
+                .set_block_sync_in(Dimension::Overworld, 0, y, 0, crate::blocks::WATER)
+                .unwrap();
+        }
+        state.y = 80.0;
+        state.x = 0.5;
+        state.z = 0.5;
+        let mut distance = 15.0;
+        let splash = play::PlayerMovement {
+            x: Some(0.5),
+            y: Some(65.0),
+            z: Some(0.5),
+            on_ground: true,
+            ..play::PlayerMovement::default()
+        };
+        let update = apply_movement(&world, &mut state, splash, &mut distance, false, &effects)
+            .await
+            .unwrap();
+        assert!(!update.corrected);
+        assert!(!update.health_changed, "landing in water must not hurt");
+        assert_eq!(state.health, 20.0);
+        assert_eq!(distance, 0.0);
+
+        // Walking into a ladder cell is not a collision.
+        let ladder = crate::blocks::by_name("ladder").unwrap().default_state;
+        world
+            .set_block_sync_in(Dimension::Overworld, 5, 66, 5, ladder)
+            .unwrap();
+        let mut dry = world.load_player(Uuid::from_bytes([5; 16])).await.unwrap();
+        dry.x = 5.5;
+        dry.y = 66.0;
+        dry.z = 4.5;
+        let climb = play::PlayerMovement {
+            x: Some(5.5),
+            y: Some(66.0),
+            z: Some(5.4),
+            on_ground: false,
+            ..play::PlayerMovement::default()
+        };
+        let mut fall = 9.0;
+        let update = apply_movement(&world, &mut dry, climb, &mut fall, false, &effects)
+            .await
+            .unwrap();
+        assert!(!update.corrected, "ladders must not reject movement");
+        assert_eq!(fall, 0.0, "ladders cancel the fall");
         std::fs::remove_dir_all(world.root()).unwrap();
     }
 
@@ -3452,6 +3738,34 @@ mod tests {
     #[tokio::test]
     async fn completes_compressed_offline_login() {
         let (address, server, world) = spawn_server().await;
+        // The terrain is not flat: dig the (20, -9) column's surface and build on (21, -9)'s.
+        let sp = world.spawn_state();
+        // Pick a dry column one chunk east / one chunk north of the spawn chunk and level it to
+        // the spawn height with a dirt pillar / cut (no fall damage on arrival).
+        let (sbx, sbz) = (sp.x.floor() as i32, sp.z.floor() as i32);
+        let (scx, scz) = (sbx.div_euclid(16), sbz.div_euclid(16));
+        let (bx, bz) = (16..32)
+            .flat_map(|dx| (-16..0).map(move |dz| (sbx + dx, sbz + dz)))
+            .find(|&(x, z)| {
+                x.div_euclid(16) == scx + 1
+                    && z.div_euclid(16) == scz - 1
+            })
+            .expect("a dry column next to the spawn");
+        let (tx, tz) = (f64::from(bx) + 0.5, f64::from(bz) + 0.75);
+        let h = sp.y.floor() as i32 - 1;
+        let h2 = h;
+        for x in [bx, bx + 1] {
+            let natural = crate::terrain::column(x, bz).height;
+            for y in natural.min(h) + 1..=natural.max(h) + 4 {
+                let state = if y <= h { crate::blocks::DIRT } else { 0 };
+                world.set_block_sync(x, y, bz, state).unwrap();
+            }
+        }
+        world.set_block_sync(bx, h, bz, crate::blocks::DIRT).unwrap();
+        for dy in 1..4 {
+            world.set_block_sync(bx, h + dy, bz, 0).unwrap();
+            world.set_block_sync(bx + 1, h2 + dy, bz, 0).unwrap();
+        }
         let stream = TcpStream::connect(address).await.unwrap();
         let mut client = Transport::new(stream, 64 * 1024);
         send_handshake(&mut client, address, 2).await;
@@ -3487,9 +3801,9 @@ mod tests {
             .unwrap();
         complete_configuration_and_play(&mut client).await;
         let mut movement = PacketWriter::new();
-        movement.put_f64(20.5);
-        movement.put_f64(65.0);
-        movement.put_f64(-8.25);
+        movement.put_f64(tx);
+        movement.put_f64(f64::from(h + 1));
+        movement.put_f64(tz);
         movement.put_u8(1);
         client
             .write_frame(play::CLIENT_POSITION_ID, &movement.into_inner())
@@ -3512,7 +3826,7 @@ mod tests {
 
         let mut start_dig = PacketWriter::new();
         start_dig.put_varint(0);
-        start_dig.put_position(20, 64, -9);
+        start_dig.put_position(bx, h, bz);
         start_dig.put_i8(0);
         start_dig.put_varint(7);
         client
@@ -3526,7 +3840,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(950)).await;
         let mut finish_dig = PacketWriter::new();
         finish_dig.put_varint(2);
-        finish_dig.put_position(20, 64, -9);
+        finish_dig.put_position(bx, h, bz);
         finish_dig.put_i8(0);
         finish_dig.put_varint(8);
         client
@@ -3538,16 +3852,16 @@ mod tests {
         let block = read_game_frame(&mut client).await;
         assert_eq!(block.id, play::SERVER_BLOCK_CHANGE_ID);
         let mut reader = PacketReader::new(&block.payload);
-        assert_eq!(reader.read_position().unwrap(), (20, 64, -9));
+        assert_eq!(reader.read_position().unwrap(), (bx, h, bz));
         assert_eq!(reader.read_varint().unwrap(), 0);
         reader.finish().unwrap();
         // The drop is an item entity; once its pickup delay is over the
         // player (standing next to the block) collects it.
         // Step into the hole so the item (resting at y=64) is in pickup range.
         let mut step = PacketWriter::new();
-        step.put_f64(20.5);
-        step.put_f64(64.0);
-        step.put_f64(-8.5);
+        step.put_f64(tx);
+        step.put_f64(f64::from(h));
+        step.put_f64(f64::from(bz) + 0.5);
         step.put_u8(1);
         client
             .write_frame(play::CLIENT_POSITION_ID, &step.into_inner())
@@ -3583,7 +3897,7 @@ mod tests {
 
         let mut place = PacketWriter::new();
         place.put_varint(0);
-        place.put_position(21, 64, -9);
+        place.put_position(bx + 1, h2, bz);
         place.put_varint(1);
         place.put_f32(0.5);
         place.put_f32(0.5);
@@ -3600,7 +3914,7 @@ mod tests {
         let block = read_game_frame(&mut client).await;
         assert_eq!(block.id, play::SERVER_BLOCK_CHANGE_ID);
         let mut reader = PacketReader::new(&block.payload);
-        assert_eq!(reader.read_position().unwrap(), (21, 65, -9));
+        assert_eq!(reader.read_position().unwrap(), (bx + 1, h2 + 1, bz));
         assert_eq!(reader.read_varint().unwrap(), 10);
         reader.finish().unwrap();
         let inventory = read_game_frame(&mut client).await;
@@ -3612,11 +3926,11 @@ mod tests {
         drop(client);
         server.await.unwrap().unwrap();
         let saved = world.load_player(offline_uuid(username)).await.unwrap();
-        assert_eq!(saved.x, 20.5);
-        assert_eq!(saved.z, -8.5);
+        assert_eq!(saved.x, tx);
+        assert_eq!(saved.z, f64::from(bz) + 0.5);
         assert_eq!(saved.food, 20);
-        assert_eq!(world.block_state(20, 64, -9).await.unwrap(), 0);
-        assert_eq!(world.block_state(21, 65, -9).await.unwrap(), 10);
+        assert_eq!(world.block_state(bx, h, bz).await.unwrap(), 0);
+        assert_eq!(world.block_state(bx + 1, h2 + 1, bz).await.unwrap(), 10);
         assert!(saved.inventory.selected_slot().is_empty());
         std::fs::remove_dir_all(world.root()).unwrap();
     }
@@ -3646,6 +3960,12 @@ mod tests {
     #[tokio::test]
     async fn falls_to_death_and_respawns_with_a_fresh_state() {
         let (address, server, world) = spawn_server().await;
+        let sp = world.spawn_state();
+        let (bx, bz) = (sp.x.floor() as i32, sp.z.floor() as i32);
+        let h = crate::terrain::column(bx, bz).height;
+        for dy in 1..40 {
+            world.set_block_sync(bx, h + dy, bz, 0).unwrap();
+        }
         let stream = TcpStream::connect(address).await.unwrap();
         let mut client = Transport::new(stream, 64 * 1024);
         send_handshake(&mut client, address, 2).await;
@@ -3672,11 +3992,11 @@ mod tests {
             .unwrap();
         complete_configuration_and_play(&mut client).await;
 
-        for (y, on_ground) in [(88.0, false), (65.0, true)] {
+        for (y, on_ground) in [(f64::from(h + 24), false), (f64::from(h + 1), true)] {
             let mut movement = PacketWriter::new();
-            movement.put_f64(0.5);
+            movement.put_f64(sp.x);
             movement.put_f64(y);
-            movement.put_f64(0.5);
+            movement.put_f64(sp.z);
             movement.put_u8(u8::from(on_ground));
             client
                 .write_frame(play::CLIENT_POSITION_ID, &movement.into_inner())
@@ -3769,7 +4089,7 @@ mod tests {
         server.await.unwrap().unwrap();
         let saved = world.load_player(offline_uuid(username)).await.unwrap();
         assert_eq!(saved.health, 20.0);
-        assert_eq!(saved.y, 65.0);
+        assert_eq!(saved.y, sp.y);
         assert!(saved.inventory.selected_slot().is_empty());
         std::fs::remove_dir_all(world.root()).unwrap();
     }
@@ -4684,6 +5004,9 @@ mod tests {
             .await
             .unwrap();
 
+        // The spawn point is wherever the generated terrain has dry land: centre on its chunk.
+        let spawn = world.spawn_state();
+        let (scx, scz) = ((spawn.x.floor() as i32).div_euclid(16), (spawn.z.floor() as i32).div_euclid(16));
         let mut new_vd = None;
         let mut unloaded = HashSet::new();
         while unloaded.len() < 24 {
@@ -4697,7 +5020,10 @@ mod tests {
                     let cz = r.read_i32().unwrap();
                     let cx = r.read_i32().unwrap();
                     r.finish().unwrap();
-                    assert!(cx.abs() == 3 || cz.abs() == 3, "only outer ring unloaded: ({cx},{cz})");
+                    assert!(
+                        (cx - scx).abs() == 3 || (cz - scz).abs() == 3,
+                        "only outer ring unloaded: ({cx},{cz})"
+                    );
                     assert!(unloaded.insert((cx, cz)));
                 }
                 _ => {}
@@ -4707,9 +5033,11 @@ mod tests {
         assert_eq!(unloaded.len(), 24);
 
         // Place a torch on the chunk (0, 0) / (1, 0) border and verify Update Light arrives for both chunks.
-        world.set_block(15, 65, 8, crate::blocks::TORCH).await.unwrap();
+        let (tx, tz) = (scx * 16 + 15, scz * 16 + 8);
+        let ty = crate::terrain::column(tx, tz).height + 2;
+        world.set_block(tx, ty, tz, crate::blocks::TORCH).await.unwrap();
         let mut lit_chunks = HashSet::new();
-        while !lit_chunks.contains(&(0, 0)) || !lit_chunks.contains(&(1, 0)) {
+        while !lit_chunks.contains(&(scx, scz)) || !lit_chunks.contains(&(scx + 1, scz)) {
             let frame = client.read_frame().await.unwrap().unwrap();
             if frame.id == play::SERVER_UPDATE_LIGHT_ID {
                 let mut r = PacketReader::new(&frame.payload);
@@ -4718,13 +5046,35 @@ mod tests {
                 lit_chunks.insert((cx, cz));
             }
         }
-        assert!(lit_chunks.contains(&(0, 0)));
-        assert!(lit_chunks.contains(&(1, 0)));
+        assert!(lit_chunks.contains(&(scx, scz)));
+        assert!(lit_chunks.contains(&(scx + 1, scz)));
 
         drop(client);
         server.await.unwrap().unwrap();
         std::fs::remove_dir_all(world.root()).unwrap();
     }
+}
+
+/// Breaking a chest drops everything it held as item entities and empties its store entry.
+fn drop_chest_contents(
+    world: &World,
+    entities: &crate::entities::EntityManager,
+    dim: Dimension,
+    pos: (i32, i32, i32),
+    state: u32,
+) {
+    if !container::is_chest(state) {
+        return;
+    }
+    let store = container::ChestStore::shared(&world.dim_root(dim));
+    let items = store.get(pos);
+    if items.iter().all(|stack| stack.is_empty()) {
+        return;
+    }
+    for stack in items.iter().filter(|stack| !stack.is_empty()) {
+        entities.drop_block_item_in(dim, pos.0, pos.1, pos.2, *stack);
+    }
+    store.set(pos, [ItemStack::EMPTY; container::CHEST_SIZE]);
 }
 
 /// Broadcasts queued chest lid open/close events as Block Action packets.

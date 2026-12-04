@@ -49,6 +49,8 @@ pub enum EffectType {
     Poison,
     Luck,
     SlowFalling,
+    Hunger,
+    Absorption,
 }
 
 impl EffectType {
@@ -70,6 +72,8 @@ impl EffectType {
         Self::Poison,
         Self::Luck,
         Self::SlowFalling,
+        Self::Hunger,
+        Self::Absorption,
     ];
 
     /// 0-based `minecraft:mob_effect` registry protocol id for 1.21.11.
@@ -92,6 +96,8 @@ impl EffectType {
             Self::Poison => 18,
             Self::Luck => 25,
             Self::SlowFalling => 27,
+            Self::Hunger => 16,
+            Self::Absorption => 21,
         }
     }
 
@@ -114,6 +120,8 @@ impl EffectType {
             Self::Poison => "poison",
             Self::Luck => "luck",
             Self::SlowFalling => "slow_falling",
+            Self::Hunger => "hunger",
+            Self::Absorption => "absorption",
         }
     }
 
@@ -136,6 +144,8 @@ impl EffectType {
             Self::Poison => "Poison",
             Self::Luck => "Luck",
             Self::SlowFalling => "Slow Falling",
+            Self::Hunger => "Hunger",
+            Self::Absorption => "Absorption",
         }
     }
 
@@ -169,6 +179,8 @@ impl EffectType {
             "poison" => Some(Self::Poison),
             "luck" => Some(Self::Luck),
             "slow_falling" => Some(Self::SlowFalling),
+            "hunger" => Some(Self::Hunger),
+            "absorption" => Some(Self::Absorption),
             _ => None,
         }
     }

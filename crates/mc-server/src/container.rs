@@ -24,6 +24,7 @@ use crate::{
     brewing::{self, BrewingStore},
     enchant, enchanting,
     furnace::{self, FurnaceStore},
+    hopper::{self, BoxKind, SlotStore},
     inventory::{self, Inventory, ItemStack, armor_slot, craft},
     recipes::CookKind,
     world::{PlayerState, World},
@@ -205,6 +206,12 @@ pub enum Kind {
     Grindstone,
     /// Brewing stand: slots 0-2 bottles, 3 ingredient, 4 fuel, 5-31 main, 32-40 hotbar.
     Brewing,
+    /// Villager trading: slots 0-1 payment, 2 result, 3-29 main, 30-38 hotbar.
+    Merchant,
+    /// Hopper: slots 0-4, 5-31 main, 32-40 hotbar.
+    Hopper,
+    /// Dispenser / dropper: slots 0-8, 9-35 main, 36-44 hotbar.
+    Dispenser,
 }
 
 /// State of the enchanting table / anvil / grindstone windows.
@@ -224,6 +231,8 @@ pub struct Special {
     pub spent_levels: i32,
     /// Experience points released by the grindstone.
     pub xp_reward: i32,
+    /// Villager trade state (merchant windows).
+    pub merchant: crate::trading::MerchantMenu,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -272,9 +281,10 @@ impl Menu {
         match self.kind {
             Kind::Player | Kind::Crafting => inventory::SLOT_COUNT,
             Kind::Chest => CHEST_SIZE + 36,
-            Kind::Furnace(_) | Kind::Anvil | Kind::Grindstone => 3 + 36,
+            Kind::Furnace(_) | Kind::Anvil | Kind::Grindstone | Kind::Merchant => 3 + 36,
             Kind::Enchanting => 2 + 36,
-            Kind::Brewing => 5 + 36,
+            Kind::Brewing | Kind::Hopper => 5 + 36,
+            Kind::Dispenser => 9 + 36,
         }
     }
 
@@ -291,7 +301,7 @@ impl Menu {
                 27..=53 => Loc::Inv(slot - 27 + 9),
                 _ => Loc::Inv(slot - 54 + 36),
             },
-            Kind::Furnace(_) | Kind::Anvil | Kind::Grindstone => match slot {
+            Kind::Furnace(_) | Kind::Anvil | Kind::Grindstone | Kind::Merchant => match slot {
                 0..=2 => Loc::Top(slot),
                 3..=29 => Loc::Inv(slot - 3 + 9),
                 _ => Loc::Inv(slot - 30 + 36),
@@ -301,10 +311,14 @@ impl Menu {
                 2..=28 => Loc::Inv(slot - 2 + 9),
                 _ => Loc::Inv(slot - 29 + 36),
             },
-            Kind::Brewing => match slot {
+            Kind::Brewing | Kind::Hopper => match slot {
                 0..=4 => Loc::Top(slot),
                 5..=31 => Loc::Inv(slot - 5 + 9),
                 _ => Loc::Inv(slot - 32 + 36),
+            },
+            Kind::Dispenser => match slot {
+                0..=8 => Loc::Top(slot),
+                _ => Loc::Inv(slot),
             },
         }
     }
@@ -334,7 +348,7 @@ impl Menu {
             (Kind::Player, Loc::Inv(0))
                 | (Kind::Crafting, Loc::Top(0))
                 | (Kind::Furnace(_), Loc::Top(2))
-                | (Kind::Anvil | Kind::Grindstone, Loc::Top(2))
+                | (Kind::Anvil | Kind::Grindstone | Kind::Merchant, Loc::Top(2))
         )
     }
 
@@ -378,7 +392,15 @@ impl Menu {
         match self.kind {
             Kind::Player => Some(((1..5).map(Loc::Inv).collect(), 2)),
             Kind::Crafting => Some(((1..10).map(Loc::Top).collect(), 3)),
-            Kind::Chest | Kind::Furnace(_) | Kind::Enchanting | Kind::Anvil | Kind::Grindstone | Kind::Brewing => None,
+            Kind::Chest
+            | Kind::Furnace(_)
+            | Kind::Enchanting
+            | Kind::Anvil
+            | Kind::Grindstone
+            | Kind::Merchant
+            | Kind::Brewing
+            | Kind::Hopper
+            | Kind::Dispenser => None,
         }
     }
 
@@ -402,6 +424,9 @@ impl Menu {
             Kind::Enchanting => {
                 self.special.offers =
                     enchanting::offers(self.special.seed, &self.top[0], self.special.bookshelves);
+            }
+            Kind::Merchant => {
+                self.top[2] = self.special.merchant.update(&self.top[0], &self.top[1]);
             }
             _ => {}
         }
@@ -428,6 +453,7 @@ impl Menu {
                 self.top[0] = ItemStack::EMPTY;
                 self.top[1] = ItemStack::EMPTY;
             }
+            Kind::Merchant => self.special.merchant.complete(&mut self.top),
             _ => {}
         }
     }
@@ -465,8 +491,53 @@ impl Menu {
         true
     }
 
+    /// Vanilla `MerchantMenu.tryMoveItems`: returns the current payment to the
+    /// inventory, then fills the payment slots with the selected offer's cost
+    /// from the inventory (up to a full stack).
+    pub fn merchant_select(&mut self, inv: &mut Inventory, index: usize) {
+        if self.kind != Kind::Merchant {
+            return;
+        }
+        let Some((cost_a, cost_b)) = self.special.merchant.costs(index) else {
+            return;
+        };
+        for slot in 0..2 {
+            let mut stack = self.top[slot];
+            if !stack.is_empty() {
+                self.move_to(inv, &mut stack, 3..39, true);
+                self.top[slot] = stack;
+                if !stack.is_empty() {
+                    return;
+                }
+            }
+        }
+        for (slot, cost) in [(0_usize, cost_a), (1, cost_b)] {
+            if cost.is_empty() {
+                continue;
+            }
+            for window_slot in 3..39 {
+                let loc = self.loc(window_slot);
+                let held = self.get(inv, loc);
+                if held.is_empty() || !held.same_item(cost) {
+                    continue;
+                }
+                let current = self.top[slot];
+                let have = if current.is_empty() { 0 } else { current.count };
+                let moved = (cost.max() - have).min(held.count);
+                let total = have + moved;
+                let mut rest = held;
+                rest.shrink(moved);
+                self.set(inv, loc, rest);
+                self.top[slot] = held.with_count(total);
+                if total >= cost.max() {
+                    break;
+                }
+            }
+        }
+    }
+
     pub fn refresh_output(&mut self, inv: &mut Inventory) {
-        if matches!(self.kind, Kind::Anvil | Kind::Grindstone | Kind::Enchanting) {
+        if matches!(self.kind, Kind::Anvil | Kind::Grindstone | Kind::Enchanting | Kind::Merchant) {
             self.refresh_special();
             return;
         }
@@ -484,7 +555,7 @@ impl Menu {
     }
 
     fn consume_grid(&mut self, inv: &mut Inventory) {
-        if matches!(self.kind, Kind::Anvil | Kind::Grindstone) {
+        if matches!(self.kind, Kind::Anvil | Kind::Grindstone | Kind::Merchant) {
             self.finish_special();
             return;
         }
@@ -632,8 +703,19 @@ impl Menu {
             (Kind::Crafting, _) => (10..37, false),
             (Kind::Chest, 0..=26) => (27..CHEST_SIZE + 36, true),
             (Kind::Chest, _) => (0..CHEST_SIZE, false),
-            (Kind::Furnace(_) | Kind::Anvil | Kind::Grindstone, 2) => (3..3 + 36, true),
-            (Kind::Furnace(_) | Kind::Anvil | Kind::Grindstone, 0 | 1) => (3..3 + 36, false),
+            (Kind::Hopper, 0..=4) => (5..5 + 36, true),
+            (Kind::Hopper, _) => (0..5, false),
+            (Kind::Dispenser, 0..=8) => (9..9 + 36, true),
+            (Kind::Dispenser, _) => (0..9, false),
+            (Kind::Furnace(_) | Kind::Anvil | Kind::Grindstone | Kind::Merchant, 2) => (3..3 + 36, true),
+            (Kind::Furnace(_) | Kind::Anvil | Kind::Grindstone | Kind::Merchant, 0 | 1) => (3..3 + 36, false),
+            (Kind::Merchant, _) => {
+                if slot < 30 {
+                    (30..39, false)
+                } else {
+                    (3..30, false)
+                }
+            }
             (Kind::Enchanting, 0 | 1) => (2..2 + 36, false),
             (Kind::Brewing, 0..=4) => (5..5 + 36, true),
             (Kind::Brewing, _) => {
@@ -939,7 +1021,7 @@ impl Menu {
                 }
                 if let Some(loc) = valid_slot {
                     if self.cursor.is_empty()
-                        && matches!(self.kind, Kind::Anvil | Kind::Grindstone)
+                        && matches!(self.kind, Kind::Anvil | Kind::Grindstone | Kind::Merchant)
                         && self.is_output(loc)
                     {
                         // the result cannot be thrown out of the slot
@@ -999,6 +1081,10 @@ pub struct Session {
     store: Arc<ChestStore>,
     furnaces: Arc<FurnaceStore>,
     brewing: Arc<BrewingStore>,
+    hoppers: Arc<SlotStore>,
+    dispensers: Arc<SlotStore>,
+    /// Last hopper/dispenser slots sent to the client (live updates).
+    box_sent: Option<Vec<ItemStack>>,
     /// Last furnace slots/properties sent to the client (live updates).
     furnace_sent: Option<([ItemStack; 3], [i16; 4])>,
     /// Last brewing stand slots/properties sent to the client.
@@ -1032,7 +1118,11 @@ impl Session {
     pub fn new(store: Arc<ChestStore>) -> Self {
         let furnaces = FurnaceStore::shared(store.path.parent().unwrap_or(Path::new(".")));
         let brewing = BrewingStore::shared(store.path.parent().unwrap_or(Path::new(".")));
+        let root = store.path.parent().unwrap_or(Path::new(".")).to_path_buf();
         Self {
+            hoppers: SlotStore::shared(&root, BoxKind::Hopper),
+            dispensers: SlotStore::shared(&root, BoxKind::Dispenser),
+            box_sent: None,
             menu: Menu::player(0),
             store,
             furnaces,
@@ -1058,6 +1148,9 @@ impl Session {
         self.store = ChestStore::shared(root);
         self.furnaces = FurnaceStore::shared(root);
         self.brewing = BrewingStore::shared(root);
+        self.hoppers = SlotStore::shared(root, BoxKind::Hopper);
+        self.dispensers = SlotStore::shared(root, BoxKind::Dispenser);
+        self.box_sent = None;
         self.furnace_sent = None;
         self.brewing_sent = None;
     }
@@ -1089,13 +1182,26 @@ impl Session {
             self.menu.top = self.brewing.edit(pos, |b| b.slots.to_vec());
             return;
         }
+        if let (Kind::Hopper | Kind::Dispenser, Some(pos)) = (self.menu.kind, self.menu.chest_pos) {
+            self.menu.top = self.box_store().get(pos);
+            return;
+        }
         if let Some(pos) = self.menu.chest_pos {
             self.menu.top = self.store.get(pos).to_vec();
         }
     }
 
+    /// Store behind the open hopper / dispenser window.
+    fn box_store(&self) -> &Arc<SlotStore> {
+        if self.menu.kind == Kind::Hopper { &self.hoppers } else { &self.dispensers }
+    }
+
     fn save_chest(&self) {
         if matches!(self.menu.kind, Kind::Furnace(_) | Kind::Brewing) {
+            return;
+        }
+        if let (Kind::Hopper | Kind::Dispenser, Some(pos)) = (self.menu.kind, self.menu.chest_pos) {
+            self.box_store().set(pos, &self.menu.top);
             return;
         }
         if let Some(pos) = self.menu.chest_pos {
@@ -1190,7 +1296,7 @@ impl Session {
 
     fn is_output_slot(&self, slot: usize) -> bool {
         (slot == 0 && matches!(self.menu.kind, Kind::Player | Kind::Crafting))
-            || (slot == 2 && matches!(self.menu.kind, Kind::Anvil | Kind::Grindstone))
+            || (slot == 2 && matches!(self.menu.kind, Kind::Anvil | Kind::Grindstone | Kind::Merchant))
     }
 
     pub fn content(&self, inv: &Inventory) -> Vec<play_slot::SlotData> {
@@ -1215,7 +1321,7 @@ impl Session {
                 }
             }
         }
-        if matches!(self.menu.kind, Kind::Enchanting | Kind::Anvil | Kind::Grindstone) {
+        if matches!(self.menu.kind, Kind::Enchanting | Kind::Anvil | Kind::Grindstone | Kind::Merchant) {
             for slot in 0..2 {
                 let stack = std::mem::take(&mut self.menu.top[slot]);
                 if !stack.is_empty() {
@@ -1236,7 +1342,7 @@ impl Session {
         self.special_sent = None;
     }
 
-    fn open(&mut self, inv: &mut Inventory, kind: Kind, chest_pos: Option<BlockPos>) {
+    pub(crate) fn open(&mut self, inv: &mut Inventory, kind: Kind, chest_pos: Option<BlockPos>) {
         if self.menu.kind != Kind::Player {
             self.close(inv);
         }
@@ -1253,7 +1359,9 @@ impl Session {
         }
         self.furnace_sent = None;
         self.brewing_sent = None;
+        self.box_sent = None;
         match kind {
+            Kind::Hopper | Kind::Dispenser => self.sync_chest_from_store(),
             Kind::Brewing => self.sync_chest_from_store(),
             Kind::Chest => self.sync_chest_from_store(),
             Kind::Crafting => self.menu.top = vec![ItemStack::EMPTY; 10],
@@ -1262,7 +1370,7 @@ impl Session {
                 self.menu.top = vec![ItemStack::EMPTY; 2];
                 self.menu.special.seed = self.enchant_seed;
             }
-            Kind::Anvil | Kind::Grindstone => self.menu.top = vec![ItemStack::EMPTY; 3],
+            Kind::Anvil | Kind::Grindstone | Kind::Merchant => self.menu.top = vec![ItemStack::EMPTY; 3],
             Kind::Player => {}
         }
         self.special_sent = None;
@@ -1270,7 +1378,7 @@ impl Session {
 
     // -- packet glue ---------------------------------------------------------
 
-    async fn send_content(&mut self, transport: &mut ServerTransport, inv: &Inventory) -> Result<(), ConnectionError> {
+    pub(crate) async fn send_content(&mut self, transport: &mut ServerTransport, inv: &Inventory) -> Result<(), ConnectionError> {
         let state_id = self.bump_state();
         let cursor = enchant::to_slot(&self.menu.cursor);
         transport
@@ -1490,6 +1598,9 @@ impl Session {
         if self.menu.kind == Kind::Brewing {
             return self.brewing_sync(transport).await;
         }
+        if matches!(self.menu.kind, Kind::Hopper | Kind::Dispenser) {
+            return self.box_sync(transport).await;
+        }
         let (Kind::Furnace(kind), Some(pos)) = (self.menu.kind, self.menu.chest_pos) else {
             return Ok(());
         };
@@ -1527,6 +1638,35 @@ impl Session {
             }
         }
         self.furnace_sent = Some((slots, props));
+        Ok(())
+    }
+
+    /// Hopper / dispenser counterpart of `furnace_sync`: slots changed by the
+    /// server (hopper transfers, dispensing) are sent to the client.
+    async fn box_sync(&mut self, transport: &mut ServerTransport) -> Result<(), ConnectionError> {
+        let Some(pos) = self.menu.chest_pos else {
+            return Ok(());
+        };
+        let slots = self.box_store().get(pos);
+        let sent = self.box_sent.clone().unwrap_or_else(|| slots.clone());
+        for index in 0..slots.len().min(self.menu.top.len()) {
+            if slots[index] != sent[index] {
+                self.menu.top[index] = slots[index];
+                let state_id = self.bump_state();
+                transport
+                    .write_frame(
+                        play::SERVER_SET_CONTAINER_SLOT_ID,
+                        &play_slot::encode_container_slot_data(
+                            self.menu.window_id,
+                            state_id,
+                            index as i16,
+                            &enchant::to_slot(&slots[index]),
+                        ),
+                    )
+                    .await?;
+            }
+        }
+        self.box_sent = Some(slots);
         Ok(())
     }
 
@@ -1581,6 +1721,9 @@ impl Session {
                 sent[index] = self.menu.top[index];
             }
         }
+        if matches!(self.menu.kind, Kind::Hopper | Kind::Dispenser) && self.box_sent.is_some() {
+            self.box_sent = Some(self.menu.top.clone());
+        }
         if let (Kind::Furnace(_), Some((sent, _))) = (self.menu.kind, self.furnace_sent.as_mut()) {
             for index in 0..3 {
                 sent[index] = self.menu.top[index];
@@ -1624,6 +1767,9 @@ impl Session {
             "grindstone" => Some((Kind::Grindstone, play::MENU_GRINDSTONE, "Repair & Disenchant")),
             "brewing_stand" => Some((Kind::Brewing, play::MENU_BREWING_STAND, "Brewing Stand")),
             "anvil" | "chipped_anvil" | "damaged_anvil" => Some((Kind::Anvil, play::MENU_ANVIL, "Repair & Name")),
+            "hopper" => Some((Kind::Hopper, play::MENU_HOPPER, "Item Hopper")),
+            "dispenser" => Some((Kind::Dispenser, play::MENU_GENERIC_3X3, "Dispenser")),
+            "dropper" => Some((Kind::Dispenser, play::MENU_GENERIC_3X3, "Dropper")),
             _ => None,
         }) {
             special
@@ -1642,7 +1788,8 @@ impl Session {
         self.open(
             &mut player.inventory,
             kind,
-            (kind == Kind::Chest || kind == Kind::Brewing || furnace_kind.is_some()).then_some(pos),
+            (matches!(kind, Kind::Chest | Kind::Brewing | Kind::Hopper | Kind::Dispenser) || furnace_kind.is_some())
+                .then_some(pos),
         );
         self.menu.special.bookshelves = bookshelves;
         self.menu.special.levels = player.xp_level;
@@ -2215,6 +2362,57 @@ mod special_menu_tests {
         assert!(broke.click(&mut inv, false, 2, 0, 0));
         assert!(broke.cursor.is_empty());
         assert_eq!(broke.special.spent_levels, 0);
+    }
+
+    #[test]
+    fn hopper_and_dispenser_windows_route_shift_clicks() {
+        let mut inv = Inventory::default();
+        let mut hopper = menu(Kind::Hopper, 5);
+        inv.slots[9] = ItemStack::new(14, 10);
+        assert_eq!(hopper.len(), 41);
+        assert!(hopper.quick_move(&mut inv, 5)); // main slot 9 -> hopper
+        assert_eq!(hopper.top[0], ItemStack::new(14, 10));
+        assert!(hopper.quick_move(&mut inv, 0)); // hopper -> inventory
+        assert!(hopper.top[0].is_empty());
+        assert_eq!(inv.slots[44], ItemStack::new(14, 10), "fills the inventory from the end");
+        let mut dispenser = menu(Kind::Dispenser, 9);
+        inv.slots[44] = ItemStack::EMPTY;
+        inv.slots[40] = ItemStack::new(15, 3);
+        assert_eq!(dispenser.len(), 45);
+        assert!(dispenser.quick_move(&mut inv, 40)); // hotbar slot 4 -> dispenser
+        assert_eq!(dispenser.top[0], ItemStack::new(15, 3));
+        assert_eq!(dispenser.slot(&inv, 9), inv.slots[9]);
+        assert_eq!(dispenser.slot(&inv, 44), inv.slots[44]);
+        dispenser.click_normal(&mut inv, Loc::Top(8), false);
+        assert!(dispenser.cursor.is_empty());
+    }
+
+    #[test]
+    fn hopper_window_persists_through_the_session() {
+        let root = std::env::temp_dir().join(format!("rustmc-hopper-session-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut session = Session::new(ChestStore::shared(&root));
+        let mut inv = Inventory::default();
+        inv.slots[9] = ItemStack::new(14, 7);
+        session.open(&mut inv, Kind::Hopper, Some((3, 70, 3)));
+        let click = ContainerClick {
+            window_id: session.menu.window_id,
+            state_id: session.menu.state_id,
+            slot: 5,
+            button: 0,
+            mode: 1,
+            changed: Vec::new(),
+            cursor: None,
+        };
+        let outcome = session.apply_click(&mut inv, false, &click);
+        assert!(!outcome.resync || session.menu.top[0] == ItemStack::new(14, 7));
+        let stored = SlotStore::shared(&root, BoxKind::Hopper).get((3, 70, 3));
+        assert_eq!(stored[0], ItemStack::new(14, 7));
+        // A server-side change is picked up by the next click.
+        SlotStore::shared(&root, BoxKind::Hopper).edit((3, 70, 3), |slots| slots[1] = ItemStack::new(15, 2));
+        session.sync_chest_from_store();
+        assert_eq!(session.menu.top[1], ItemStack::new(15, 2));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

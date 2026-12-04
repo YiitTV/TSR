@@ -21,9 +21,11 @@ use crate::{
 };
 
 const MAGIC: &[u8; 4] = b"RMCE";
-const FORMAT_VERSION: u8 = 1;
+/// Version 2 appends the trading data of villagers to their mob record.
+const FORMAT_VERSION: u8 = 2;
 const TAG_ITEM: u8 = 1;
 const TAG_MOB: u8 = 2;
+const MAX_VILLAGER_BYTES: usize = 16 * 1024;
 const MAX_ENTITIES: usize = 200_000;
 const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -40,6 +42,8 @@ pub enum PersistedKind {
         wool_color: u8,
         panic_ticks: u16,
         attack_cooldown: u16,
+        /// Serialized `trading::VillagerData` (villagers only).
+        villager: Option<Vec<u8>>,
     },
 }
 
@@ -63,8 +67,14 @@ impl PersistedEntity {
         wool_color: u8,
         panic_ticks: u16,
         attack_cooldown: u16,
+        villager: Option<&[u8]>,
     ) -> MobState {
         let mut mob = MobState::new(kind, persistent);
+        if kind == MobKind::Villager {
+            if let Some(data) = villager.and_then(crate::trading::VillagerData::decode) {
+                mob.villager = Some(Box::new(data));
+            }
+        }
         if kind == MobKind::MagmaCube {
             // Magma cubes persist their size in the (otherwise unused) wool byte.
             mob.size = crate::nether_mobs::valid_size(wool_color);
@@ -121,12 +131,19 @@ pub fn encode_entities(entities: &[PersistedEntity]) -> Vec<u8> {
                 wool_color,
                 panic_ticks,
                 attack_cooldown,
+                villager,
             } => {
                 let _ = writer.put_string(kind.name(), 64);
                 writer.put_bool(*persistent);
                 writer.put_u8(*wool_color & 0x0f);
                 writer.put_varint(i32::from(*panic_ticks));
                 writer.put_varint(i32::from(*attack_cooldown));
+                if *kind == MobKind::Villager {
+                    writer.put_bool(villager.is_some());
+                    if let Some(bytes) = villager {
+                        let _ = writer.put_byte_array(bytes);
+                    }
+                }
             }
         }
     }
@@ -161,7 +178,7 @@ pub fn decode_entities(bytes: &[u8]) -> io::Result<Vec<PersistedEntity>> {
     let mut reader = PacketReader::new(&body[MAGIC.len()..]);
     let map_err = |e| io::Error::new(io::ErrorKind::InvalidData, format!("entity store codec: {e}"));
     let version = reader.read_u8().map_err(map_err)?;
-    if version != FORMAT_VERSION {
+    if !(1..=FORMAT_VERSION).contains(&version) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unsupported entity store version {version}"),
@@ -228,6 +245,15 @@ pub fn decode_entities(bytes: &[u8]) -> io::Result<Vec<PersistedEntity>> {
                 let wool_color = reader.read_u8().map_err(map_err)?;
                 let panic_ticks = reader.read_varint().map_err(map_err)?;
                 let attack_cooldown = reader.read_varint().map_err(map_err)?;
+                let villager = if version >= 2 && name == "villager" {
+                    if reader.read_bool().map_err(map_err)? {
+                        Some(reader.read_byte_array(MAX_VILLAGER_BYTES).map_err(map_err)?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let Some(mob_kind) = MobKind::parse(&name) else {
                     continue;
                 };
@@ -237,6 +263,7 @@ pub fn decode_entities(bytes: &[u8]) -> io::Result<Vec<PersistedEntity>> {
                     wool_color: wool_color & 0x0f,
                     panic_ticks: panic_ticks.clamp(0, i32::from(u16::MAX)) as u16,
                     attack_cooldown: attack_cooldown.clamp(0, i32::from(u16::MAX)) as u16,
+                    villager,
                 }
             }
             _ => {
@@ -332,6 +359,31 @@ mod tests {
                     wool_color: 14,
                     panic_ticks: 30,
                     attack_cooldown: 5,
+                    villager: None,
+                },
+            },
+            PersistedEntity {
+                uuid: Uuid::from_u128(0x3333),
+                dimension: Dimension::Overworld,
+                pos: [1.5, 70.0, 2.5],
+                vel: [0.0; 3],
+                yaw: 0.0,
+                pitch: 0.0,
+                on_ground: true,
+                health: 20.0,
+                kind: PersistedKind::Mob {
+                    kind: MobKind::Villager,
+                    persistent: false,
+                    wool_color: 0,
+                    panic_ticks: 0,
+                    attack_cooldown: 0,
+                    villager: Some(
+                        crate::trading::VillagerData::with_profession(
+                            crate::trading::profession::FARMER,
+                            &mut rand::thread_rng(),
+                        )
+                        .encode(),
+                    ),
                 },
             },
             PersistedEntity {

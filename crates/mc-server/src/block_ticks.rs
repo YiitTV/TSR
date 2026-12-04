@@ -312,6 +312,8 @@ pub struct BlockTickManager {
     entities: Arc<EntityManager>,
     queue: Mutex<QueueState>,
     redstone: Arc<RedstoneEngine>,
+    fire: crate::fire::FireSim,
+    game: std::sync::RwLock<Option<Arc<crate::game_state::GameState>>>,
 }
 
 impl BlockTickManager {
@@ -328,6 +330,8 @@ impl BlockTickManager {
             entities,
             queue: Mutex::new(QueueState::default()),
             redstone,
+            fire: crate::fire::FireSim::new(),
+            game: std::sync::RwLock::new(None),
         });
         let weak: Weak<Self> = Arc::downgrade(&manager);
         world.set_block_change_hook(Arc::new(move |dim, x, y, z, old_state, new_state| {
@@ -336,6 +340,18 @@ impl BlockTickManager {
             }
         }));
         manager
+    }
+
+    /// Provides game rules (doFireTick), weather and difficulty to fire ticking.
+    pub fn set_game(&self, game: Arc<crate::game_state::GameState>) {
+        *self.game.write().unwrap_or_else(|e| e.into_inner()) = Some(game);
+    }
+
+    fn fire_rules(&self) -> crate::fire::FireRules {
+        match self.game.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some(game) => crate::fire::FireRules::from_level(&game.snapshot()),
+            None => crate::fire::FireRules::default(),
+        }
     }
 
     /// The redstone engine driven by this manager's tick and block-change hook.
@@ -409,6 +425,12 @@ impl BlockTickManager {
             } else {
                 self.schedule_in(dim, x, y, z, kind.tick_delay_in(dim));
             }
+        } else if crate::fire::is_any_fire(state) {
+            if let Some(delay) = self.fire.register(self.current_tick(), dim, (x, y, z)) {
+                self.schedule_in(dim, x, y, z, delay);
+            }
+            // Neighbor-driven shape update (faces, support) on the next tick.
+            self.schedule_in(dim, x, y, z, 1);
         } else if is_gravity_block(state) && y > dim.min_y() {
             if let Ok(below) = self.world.block_state_sync_in(dim, x, y - 1, z) {
                 if is_free_for_falling(below) {
@@ -422,6 +444,21 @@ impl BlockTickManager {
     /// ticks and broadcasting any resulting block changes (batched per section & dimension).
     pub fn tick(&self) {
         self.redstone.tick();
+        let fire_rules = self.fire_rules();
+        let now_tick = self.current_tick();
+        if now_tick % crate::fire::LAVA_PASS_INTERVAL == 0 {
+            for (dim, changes) in
+                crate::fire::lava_pass(
+                    &self.world,
+                    &self.players,
+                    &fire_rules,
+                    crate::fire::LAVA_PASS_SAMPLES,
+                    &mut rand::thread_rng(),
+                )
+            {
+                self.players.broadcast_block_changes_in(dim, &changes, None);
+            }
+        }
         let mut due_positions = Vec::new();
         {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -454,7 +491,7 @@ impl BlockTickManager {
                 Dimension::Nether => &mut changed_nether,
                 Dimension::End => &mut changed_end,
             };
-            self.process_position(dim, x, y, z, buf);
+            self.process_position(dim, x, y, z, buf, &fire_rules);
         }
         if !changed_overworld.is_empty() {
             self.players
@@ -507,10 +544,26 @@ impl BlockTickManager {
         y: i32,
         z: i32,
         changed: &mut Vec<(i32, i32, i32, u32)>,
+        fire_rules: &crate::fire::FireRules,
     ) {
         let Ok(state) = self.world.block_state_sync_in(dim, x, y, z) else {
             return;
         };
+        if crate::fire::is_any_fire(state) {
+            let now = self.current_tick();
+            if let Some(next) = self.fire.process(
+                &self.world,
+                dim,
+                (x, y, z),
+                now,
+                fire_rules,
+                changed,
+                &mut rand::thread_rng(),
+            ) {
+                self.schedule_in(dim, x, y, z, next);
+            }
+            return;
+        }
         if let Some((kind, level)) = fluid_of(state) {
             self.tick_fluid(dim, x, y, z, kind, level, changed);
         } else if is_gravity_block(state) {

@@ -430,6 +430,10 @@ pub struct MobState {
     pub nether: nether_mobs::NetherMobState,
     /// Enderman state (stare provocation, teleport requests).
     pub end: crate::end_mobs::EndMobState,
+    /// Villager profession, level and trades (villagers only).
+    pub villager: Option<Box<crate::trading::VillagerData>>,
+    /// Burning state (fire blocks, lava, sunlight, fire aspect).
+    pub fire: crate::fire::FireTicks,
 }
 
 impl MobState {
@@ -448,6 +452,9 @@ impl MobState {
             size: if kind == MobKind::MagmaCube { nether_mobs::DEFAULT_MAGMA_SIZE } else { 1 },
             nether: Default::default(),
             end: Default::default(),
+            villager: (kind == MobKind::Villager)
+                .then(|| Box::new(crate::trading::VillagerData::random(&mut rand::thread_rng()))),
+            fire: Default::default(),
         }
     }
 
@@ -473,6 +480,12 @@ impl MobState {
 pub fn encode_mob_spawn_metadata(id: i32, mob: &MobState, health: f32) -> Vec<u8> {
     let mut writer = PacketWriter::new();
     writer.put_varint(id);
+    if mob.fire.on_fire() {
+        // Index 0: shared flags, 0x01 = on fire.
+        writer.put_u8(0);
+        writer.put_varint(SERIALIZER_BYTE);
+        writer.put_i8(crate::fire::FLAG_ON_FIRE);
+    }
     // Index 9: LivingEntity health (float, serializer 3)
     writer.put_u8(META_LIVING_HEALTH);
     writer.put_varint(SERIALIZER_FLOAT);
@@ -490,6 +503,9 @@ pub fn encode_mob_spawn_metadata(id: i32, mob: &MobState, health: f32) -> Vec<u8
     }
     nether_mobs::put_spawn_metadata(&mut writer, mob);
     crate::end_mobs::put_spawn_metadata(&mut writer, mob);
+    if let Some(villager) = &mob.villager {
+        crate::trading::put_villager_data_metadata(&mut writer, villager);
+    }
     writer.put_u8(0xff);
     writer.into_inner()
 }
@@ -1211,9 +1227,8 @@ pub fn should_despawn_hostile(
     if persistent {
         return false;
     }
-    if kind.burns_in_daylight() && is_daytime(day_time) {
-        return true;
-    }
+    // Zombies and skeletons no longer despawn at dawn: they burn in the sun (see `fire`).
+    let _ = day_time;
     if let Some(d2) = nearest_player_dist_sq {
         if d2 > HOSTILE_DESPAWN_RANGE * HOSTILE_DESPAWN_RANGE {
             return true;
@@ -1558,9 +1573,9 @@ mod tests {
         assert!(should_despawn_hostile(MobKind::Zombie, true, Difficulty::Peaceful, 18_000, Some(100.0)));
         assert!(!should_despawn_hostile(MobKind::Cow, false, Difficulty::Peaceful, 18_000, Some(99999.0)));
 
-        // Natural zombies/skeletons despawn in daytime; spiders/creepers do not; persistent zombies do not.
-        assert!(should_despawn_hostile(MobKind::Zombie, false, Difficulty::Normal, 6_000, Some(100.0)));
-        assert!(should_despawn_hostile(MobKind::Skeleton, false, Difficulty::Normal, 6_000, Some(100.0)));
+        // Zombies/skeletons no longer despawn in daytime (they burn instead).
+        assert!(!should_despawn_hostile(MobKind::Zombie, false, Difficulty::Normal, 6_000, Some(100.0)));
+        assert!(!should_despawn_hostile(MobKind::Skeleton, false, Difficulty::Normal, 6_000, Some(100.0)));
         assert!(!should_despawn_hostile(MobKind::Spider, false, Difficulty::Normal, 6_000, Some(100.0)));
         assert!(!should_despawn_hostile(MobKind::Zombie, true, Difficulty::Normal, 6_000, Some(100.0)));
 
@@ -1635,6 +1650,7 @@ mod tests {
             ..WorldConfig::default()
         })
         .unwrap();
+        world.set_block_sync(0, 64, 0, blocks::GRASS_BLOCK).unwrap();
         let players = PlayerRegistry::new();
         let pid = players.allocate_entity_id();
         let (mut pkt_rx, mut cmd_rx) = players

@@ -72,6 +72,8 @@ pub enum PlayerCommand {
         attacker: Option<crate::combat::Attacker>,
         knockback: Vec<crate::combat::Knockback>,
     },
+    /// Set the player on fire for at least this many ticks (fire aspect, flame arrows, fireballs).
+    Ignite { ticks: i32 },
     /// Modify experience via `/xp` or `/experience`.
     Experience(crate::experience::XpAction),
     /// Apply or clear status effects via `/effect`.
@@ -191,23 +193,40 @@ fn send_player_spawn_to(sender: &mpsc::UnboundedSender<Packet>, subject: &Player
     if subject.sleeping.is_some() {
         let _ = sender.send(Packet::new(
             play::SERVER_ENTITY_METADATA_ID,
-            play::encode_entity_sleeping_metadata(
+            sleeping_payload(
                 subject.entity_id,
                 subject.sleeping,
                 subject.sneaking,
                 subject.sprinting,
             ),
         ));
-    } else if subject.sneaking || subject.sprinting {
+    } else if subject.sneaking
+        || subject.sprinting
+        || crate::vitals::player_extra_flags(subject.entity_id) != 0
+    {
         let _ = sender.send(Packet::new(
             play::SERVER_ENTITY_METADATA_ID,
-            play::encode_entity_pose_metadata(
-                subject.entity_id,
-                subject.sneaking,
-                subject.sprinting,
-            ),
+            pose_payload(subject.entity_id, subject.sneaking, subject.sprinting),
         ));
     }
+}
+
+fn sleeping_payload(
+    entity_id: i32,
+    sleeping: Option<(i32, i32, i32)>,
+    sneaking: bool,
+    sprinting: bool,
+) -> Vec<u8> {
+    let mut payload = play::encode_entity_sleeping_metadata(entity_id, sleeping, sneaking, sprinting);
+    crate::vitals::patch_flags(&mut payload, crate::vitals::player_extra_flags(entity_id));
+    payload
+}
+
+/// Pose metadata (flags + pose) including the extra flag bits (invisible).
+fn pose_payload(entity_id: i32, sneaking: bool, sprinting: bool) -> Vec<u8> {
+    let mut payload = play::encode_entity_pose_metadata(entity_id, sneaking, sprinting);
+    crate::vitals::patch_flags(&mut payload, crate::vitals::player_extra_flags(entity_id));
+    payload
 }
 
 #[derive(Default)]
@@ -707,9 +726,29 @@ impl PlayerRegistry {
         inner.broadcast_raw_to_viewers(
             entity_id,
             play::SERVER_ENTITY_METADATA_ID,
-            play::encode_entity_pose_metadata(entity_id, sneaking, sprinting),
+            pose_payload(entity_id, sneaking, sprinting),
             false,
         );
+    }
+
+    /// Makes a player (in)visible (flag `0x20`) and broadcasts the flags to
+    /// viewers and the player. Returns whether the state changed.
+    pub fn set_invisible(&self, entity_id: i32, invisible: bool) -> bool {
+        if !crate::vitals::set_player_invisible(entity_id, invisible) {
+            return false;
+        }
+        let mut inner = self.lock();
+        let Some(entry) = inner.players.get(&entity_id) else {
+            return true;
+        };
+        let snap = &entry.snapshot;
+        let payload = if snap.sleeping.is_some() {
+            sleeping_payload(entity_id, snap.sleeping, snap.sneaking, snap.sprinting)
+        } else {
+            pose_payload(entity_id, snap.sneaking, snap.sprinting)
+        };
+        inner.broadcast_raw_to_viewers(entity_id, play::SERVER_ENTITY_METADATA_ID, payload, true);
+        true
     }
 
     /// Updates a player's sleeping bed head position and broadcasts sleeping
@@ -723,7 +762,7 @@ impl PlayerRegistry {
             return;
         }
         entry.snapshot.sleeping = sleeping;
-        let payload = play::encode_entity_sleeping_metadata(
+        let payload = sleeping_payload(
             entity_id,
             sleeping,
             entry.snapshot.sneaking,
@@ -794,6 +833,24 @@ impl PlayerRegistry {
             Packet::new(
                 mc_protocol::block_entities::SERVER_BLOCK_ENTITY_DATA_ID,
                 mc_protocol::block_entities::encode_block_entity_data(x, y, z, type_id, &nbt),
+            ),
+            None,
+        );
+    }
+
+    /// Sends a sign's text (Block Entity Data with `nbt`) to everyone in view
+    /// of its chunk, including the editing player.
+    pub fn broadcast_sign_text(&self, dim: Dimension, x: i32, y: i32, z: i32, state: u32, nbt: &[u8]) {
+        let Some(type_id) = mc_protocol::block_entities::block_entity_type(state) else {
+            return;
+        };
+        self.broadcast_in_chunk(
+            dim,
+            x.div_euclid(16),
+            z.div_euclid(16),
+            Packet::new(
+                mc_protocol::block_entities::SERVER_BLOCK_ENTITY_DATA_ID,
+                mc_protocol::block_entities::encode_block_entity_data(x, y, z, type_id, nbt),
             ),
             None,
         );

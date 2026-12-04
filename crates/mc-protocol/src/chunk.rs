@@ -100,6 +100,25 @@ pub fn encode_chunk_data_with_biome_columns(sections: &[ChunkSection], columns: 
     writer.into_inner()
 }
 
+/// Like [`encode_chunk_data_with_biome_columns`] but with a full 4x4x4 biome grid for the whole
+/// column of sections: `cells[(qy * 4 + qz) * 4 + qx]` with `qy` counted from the world bottom
+/// (4 cells per section, so `cells.len() == sections.len() * 64`).
+pub fn encode_chunk_data_with_biome_cells(sections: &[ChunkSection], cells: &[u8]) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    for (index, section) in sections.iter().enumerate() {
+        section.write_blocks(&mut writer);
+        let mut section_cells = [0_u8; 64];
+        let start = index * 64;
+        if cells.len() >= start + 64 {
+            section_cells.copy_from_slice(&cells[start..start + 64]);
+        } else {
+            section_cells.fill(crate::registries::PLAINS_BIOME_ID as u8);
+        }
+        write_biome_container(&mut writer, &section_cells);
+    }
+    writer.into_inner()
+}
+
 /// Number of entries of the synced biome registry.
 fn biome_registry_len() -> usize {
     crate::registries::SYNCED_REGISTRIES

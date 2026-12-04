@@ -12,8 +12,8 @@
 //!
 //! Simplifications (documented): pistons move blocks instantly (final block
 //! states are sent, no Block Action animation, no entity pushing, no slime
-//! blocks), dispensers/droppers only track `triggered` (no item storage exists
-//! for them), hoppers/daylight detectors/tripwires are not implemented, primed
+//! blocks), dispensers/droppers fire from `crate::dispenser`, hoppers tick from
+//! `crate::hopper`; daylight detectors/tripwires are not implemented, primed
 //! TNT is an engine-managed client entity without physics.
 
 #![allow(dead_code)]
@@ -187,6 +187,7 @@ pub enum Kind {
     Tnt,
     NoteBlock,
     Dispenser,
+    Hopper,
 }
 
 fn classify(name: &str) -> Kind {
@@ -205,6 +206,7 @@ fn classify(name: &str) -> Kind {
         "tnt" => Kind::Tnt,
         "note_block" => Kind::NoteBlock,
         "dispenser" | "dropper" => Kind::Dispenser,
+        "hopper" => Kind::Hopper,
         "light_weighted_pressure_plate" | "heavy_weighted_pressure_plate" => Kind::WeightedPlate,
         n if n.ends_with("_pressure_plate") => Kind::Plate,
         n if n.ends_with("_button") => Kind::Button,
@@ -632,6 +634,9 @@ impl RedstoneEngine {
         for (dim, list) in by_dim {
             self.players.broadcast_block_changes_in(dim, &list, None);
         }
+        for (dim, pos) in crate::hopper::tick_all(&self.world, &self.entities) {
+            self.notify_neighbors(dim, pos);
+        }
     }
 
     /// Primes a TNT block (if `pos` is TNT) with the default fuse. Returns whether it was TNT.
@@ -1047,7 +1052,7 @@ impl Sim<'_> {
                 None => 0,
             });
         }
-        None
+        crate::hopper::comparator_signal(&root, s, q)
     }
 
     fn comparator_input(&mut self, dim: Dimension, p: Pos, f: Dir) -> u8 {
@@ -1250,9 +1255,41 @@ impl Sim<'_> {
     fn handle_dispenser(&mut self, dim: Dimension, p: Pos, st: u32) {
         let powered = self.has_neighbor_signal(dim, p) || self.has_neighbor_signal(dim, step(p, Dir::Up));
         let triggered = is_true(st, "triggered");
-        if powered != triggered {
-            self.set(dim, p, with(st, "triggered", b(powered)));
+        if powered && !triggered {
+            // Rising edge: fire four ticks later (vanilla).
+            self.set(dim, p, with(st, "triggered", "true"));
+            self.schedule(dim, p, 4);
+        } else if !powered && triggered {
+            self.set(dim, p, with(st, "triggered", "false"));
         }
+    }
+
+    fn tick_dispenser(&mut self, dim: Dimension, p: Pos, st: u32) {
+        let ctx = crate::dispenser::Ctx {
+            world: &self.e.world,
+            entities: &self.e.entities,
+            players: &self.e.players,
+        };
+        let fired = crate::dispenser::dispense(&ctx, dim, p, st);
+        for (q, state) in fired.changes {
+            self.cache.insert((dim, q), state);
+            self.changed.push((dim, q, state));
+        }
+        for at in fired.tnt {
+            self.spawn_tnt(dim, at, TNT_FUSE_TICKS);
+        }
+        for q in fired.touched {
+            self.e.notify_neighbors(dim, q);
+        }
+    }
+
+    /// Hoppers are locked while powered; every hopper is registered for ticking.
+    fn handle_hopper(&mut self, dim: Dimension, p: Pos, st: u32) {
+        let enabled = !self.has_neighbor_signal(dim, p);
+        if is_true(st, "enabled") != enabled {
+            self.set(dim, p, with(st, "enabled", b(enabled)));
+        }
+        crate::hopper::register(&self.e.world, dim, p);
     }
 
     // ---- observers ----
@@ -1666,6 +1703,7 @@ impl Sim<'_> {
             Kind::Tnt => self.handle_tnt(dim, p, st),
             Kind::NoteBlock => self.handle_note_block(dim, p, st),
             Kind::Dispenser => self.handle_dispenser(dim, p, st),
+            Kind::Hopper => self.handle_hopper(dim, p, st),
             Kind::Plate | Kind::WeightedPlate => {
                 self.inner.plates.insert((dim, p));
             }
@@ -1692,7 +1730,7 @@ impl Sim<'_> {
             Kind::Lamp => self.tick_lamp(dim, p, st),
             Kind::Observer => self.tick_observer(dim, p, st),
             Kind::Piston => self.tick_piston(dim, p, st),
-            Kind::Dispenser => {}
+            Kind::Dispenser => self.tick_dispenser(dim, p, st),
             _ => {}
         }
     }

@@ -139,10 +139,11 @@ pub struct PlayerState {
 
 impl PlayerState {
     fn at_spawn(config: &WorldConfig) -> Self {
+        let (spawn_x, spawn_z) = terrain::find_spawn(config.spawn_x, config.spawn_z);
         Self {
-            x: config.spawn_x,
-            y: config.spawn_y.max(terrain::spawn_height(config.spawn_x, config.spawn_z)),
-            z: config.spawn_z,
+            x: spawn_x,
+            y: terrain::spawn_height(spawn_x, spawn_z),
+            z: spawn_z,
             yaw: 0.0,
             pitch: 0.0,
             health: 20.0,
@@ -339,6 +340,8 @@ pub struct World {
     on_block_change: RwLock<Option<BlockChangeHook>>,
     lighting: crate::lighting::LightEngine,
     on_light_update: RwLock<Option<LightUpdateHook>>,
+    /// Text of every sign of the world (all dimensions).
+    pub signs: std::sync::Arc<crate::signs::SignStore>,
 }
 
 impl World {
@@ -354,6 +357,9 @@ impl World {
         let changes = load_all_changes(&config.path, Dimension::Overworld)?;
         let end_changes = load_all_changes(&end_root, Dimension::End)?;
         let nether_changes = load_all_changes(&nether_root, Dimension::Nether)?;
+        let signs = std::sync::Arc::new(crate::signs::SignStore::open(&config.path));
+        let lighting = crate::lighting::LightEngine::new();
+        lighting.set_sign_store(signs.clone());
         Ok(Self {
             root: config.path,
             spawn: RwLock::new(spawn),
@@ -362,8 +368,9 @@ impl World {
             end_changes: RwLock::new(end_changes),
             storage_lock: Mutex::new(()),
             on_block_change: RwLock::new(None),
-            lighting: crate::lighting::LightEngine::new(),
+            lighting,
             on_light_update: RwLock::new(None),
+            signs,
         })
     }
 
@@ -613,12 +620,12 @@ impl World {
         for block_y in (y + 0.0001).floor() as i32..=(y + 1.7999).floor() as i32 {
             for block_z in (z - 0.2999).floor() as i32..=(z + 0.2999).floor() as i32 {
                 for block_x in (x - 0.2999).floor() as i32..=(x + 0.2999).floor() as i32 {
-                    if (min_y..max_y).contains(&block_y)
-                        && crate::blocks::is_solid(
-                            self.block_state_sync_in(dim, block_x, block_y, block_z)?,
-                        )
-                    {
-                        return Ok(true);
+                    if (min_y..max_y).contains(&block_y) {
+                        let state = self.block_state_sync_in(dim, block_x, block_y, block_z)?;
+                        // Ladders and scaffolding are climbed through, not walls.
+                        if crate::blocks::is_solid(state) && !crate::vitals::passes_player(state) {
+                            return Ok(true);
+                        }
                     }
                 }
             }
@@ -1171,16 +1178,18 @@ mod tests {
     fn block_changes_survive_reopening_the_world() {
         let world = test_world();
         let root = world.root().to_path_buf();
-        assert_eq!(world.set_block_sync(-1, 64, -1, 0).unwrap(), terrain::GRASS);
-        assert_eq!(world.set_block_sync(-1, 65, -1, terrain::STONE).unwrap(), 0);
+        let h = terrain::column(-1, -1).height;
+        assert_eq!(world.set_block_sync(-1, h, -1, 0).unwrap(), terrain::block_at(-1, h, -1));
+        let above = terrain::block_at(-1, h + 1, -1);
+        assert_eq!(world.set_block_sync(-1, h + 1, -1, terrain::STONE).unwrap(), above);
         drop(world);
         let world = World::open(WorldConfig {
             path: root.clone(),
             ..WorldConfig::default()
         })
         .unwrap();
-        assert_eq!(world.block_state_sync(-1, 64, -1).unwrap(), 0);
-        assert_eq!(world.block_state_sync(-1, 65, -1).unwrap(), terrain::STONE);
+        assert_eq!(world.block_state_sync(-1, h, -1).unwrap(), 0);
+        assert_eq!(world.block_state_sync(-1, h + 1, -1).unwrap(), terrain::STONE);
         let packet = world.chunk_packet_sync(-1, -1).unwrap();
         assert!(packet.len() > 50_000);
         fs::remove_dir_all(root).unwrap();
@@ -1189,10 +1198,16 @@ mod tests {
     #[test]
     fn player_collision_and_support_use_world_blocks() {
         let world = test_world();
-        assert!(!world.player_collides_sync(0.5, 65.0, 0.5).unwrap());
-        assert!(world.player_collides_sync(0.5, 64.0, 0.5).unwrap());
-        assert!(world.is_supported_sync(0.5, 65.0, 0.5).unwrap());
-        assert!(!world.is_supported_sync(0.5, 70.0, 0.5).unwrap());
+        // Stand on the highest solid block of the column (trees/plants above are cleared).
+        let h = terrain::column(0, 0).height;
+        for y in h + 1..h + 4 {
+            world.set_block_sync(0, y, 0, 0).unwrap();
+        }
+        let top = f64::from(h + 1);
+        assert!(!world.player_collides_sync(0.5, top, 0.5).unwrap());
+        assert!(world.player_collides_sync(0.5, top - 1.0, 0.5).unwrap());
+        assert!(world.is_supported_sync(0.5, top, 0.5).unwrap());
+        assert!(!world.is_supported_sync(0.5, top + 5.0, 0.5).unwrap());
         fs::remove_dir_all(world.root()).unwrap();
     }
 
@@ -1226,7 +1241,7 @@ mod tests {
         );
         assert_eq!(
             world.block_state_sync_in(Dimension::Overworld, 3, 64, 3).unwrap(),
-            terrain::GRASS
+            terrain::block_at(3, 64, 3)
         );
         assert!(root.join("DIM-1").join("chunks").join("0.0.rmc").exists());
 

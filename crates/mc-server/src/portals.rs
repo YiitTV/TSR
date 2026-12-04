@@ -245,13 +245,10 @@ pub fn use_igniter(
     if let Some((_axis, changes)) = try_light_portal(world, dim, target)? {
         return Ok((true, changes));
     }
-    let current = world.block_state_sync_in(dim, target.0, target.1, target.2)?;
-    if current == blocks::AIR && target.1 > dim.min_y() {
-        let below = world.block_state_sync_in(dim, target.0, target.1 - 1, target.2)?;
-        if blocks::is_solid(below) {
-            world.set_block_sync_in(dim, target.0, target.1, target.2, blocks::FIRE)?;
-            return Ok((false, vec![(target.0, target.1, target.2, blocks::FIRE)]));
-        }
+    // Fire (or soul fire on soul sand / soil) with faces set from flammable neighbors.
+    if let Some(fire) = crate::fire::ignition_state(world, dim, target) {
+        world.set_block_sync_in(dim, target.0, target.1, target.2, fire)?;
+        return Ok((false, vec![(target.0, target.1, target.2, fire)]));
     }
     Ok((false, Vec::new()))
 }

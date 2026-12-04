@@ -274,6 +274,8 @@ pub static FOODS: &[Food] = &[
     food(1122, 2, 3.2),  // spider_eye
     food(1373, 2, 0.4),  // sweet_berries
     food(1059, 1, 0.2),  // tropical_fish
+    Food { always_edible: true, remainder: BUCKET, ..food(1018, 0, 0.0) }, // milk_bucket
+    Food { eat_ticks: 40, remainder: crate::brewing::GLASS_BOTTLE, ..food(1381, 6, 1.2) }, // honey_bottle
 ];
 
 pub fn food_for(item: u32) -> Option<&'static Food> {
@@ -321,6 +323,9 @@ pub struct Interaction {
     /// Potion id of a potion that was just finished (taken by the connection
     /// to apply its effects).
     drunk: Option<u8>,
+    /// Item id of a meal that was just finished (taken by the connection to
+    /// apply golden apple / milk / honey effects).
+    eaten: Option<u32>,
 }
 
 impl Interaction {
@@ -344,6 +349,10 @@ impl Interaction {
     }
 
     /// The potion drunk since the last call, if any.
+    pub fn take_eaten(&mut self) -> Option<u32> {
+        self.eaten.take()
+    }
+
     pub fn take_drunk(&mut self) -> Option<u8> {
         self.drunk.take()
     }
@@ -447,6 +456,7 @@ impl Interaction {
                 self.active = None;
                 let food = food_for(stack.item_id)?;
                 apply_food(state, food);
+                self.eaten = Some(food.item);
                 if state.game_mode != 1 {
                     let slot_stack = &mut state.inventory.slots[slot];
                     slot_stack.shrink(1);

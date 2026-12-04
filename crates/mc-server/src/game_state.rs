@@ -269,6 +269,7 @@ pub const RULE_SHOW_DEATH_MESSAGES: &str = "showDeathMessages";
 pub const RULE_SPAWN_RADIUS: &str = "spawnRadius";
 pub const RULE_DO_MOB_SPAWNING: &str = "doMobSpawning";
 pub const RULE_MOB_GRIEFING: &str = "mobGriefing";
+pub const RULE_DO_FIRE_TICK: &str = "doFireTick";
 pub const RULE_PLAYERS_SLEEPING_PERCENTAGE: &str = "playersSleepingPercentage";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -298,6 +299,7 @@ const RULE_DEFAULTS: &[(&str, GameRuleValue)] = &[
     (RULE_SPAWN_RADIUS, GameRuleValue::Int(10)),
     (RULE_DO_MOB_SPAWNING, GameRuleValue::Bool(true)),
     (RULE_MOB_GRIEFING, GameRuleValue::Bool(true)),
+    (RULE_DO_FIRE_TICK, GameRuleValue::Bool(true)),
     (RULE_PLAYERS_SLEEPING_PERCENTAGE, GameRuleValue::Int(100)),
 ];
 
@@ -441,6 +443,9 @@ impl GameRules {
     }
     pub fn mob_griefing(&self) -> bool {
         self.bool(RULE_MOB_GRIEFING)
+    }
+    pub fn do_fire_tick(&self) -> bool {
+        self.bool(RULE_DO_FIRE_TICK)
     }
     pub fn players_sleeping_percentage(&self) -> i64 {
         match self.get(RULE_PLAYERS_SLEEPING_PERCENTAGE) {
@@ -966,7 +971,7 @@ mod tests {
         assert!(rules.do_mob_spawning());
         assert!(rules.mob_griefing());
         assert_eq!(rules.players_sleeping_percentage(), 100);
-        assert_eq!(GameRules::names().count(), 11);
+        assert_eq!(GameRules::names().count(), RULE_DEFAULTS.len());
     }
 
     #[test]

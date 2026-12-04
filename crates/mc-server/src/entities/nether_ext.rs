@@ -193,6 +193,17 @@ impl EntityManager {
             };
             let amount = crate::mobs::scale_mob_damage(amount, difficulty);
             if let Some(target) = impact.target {
+                if !fireball.large {
+                    // Small fireballs set what they hit on fire for 5 seconds.
+                    if target.is_player {
+                        self.players.send_command(
+                            target.id,
+                            PlayerCommand::Ignite { ticks: crate::fire::SMALL_FIREBALL_TICKS },
+                        );
+                    } else {
+                        self.ignite_mob(target.id, crate::fire::SMALL_FIREBALL_TICKS);
+                    }
+                }
                 if target.is_player {
                     if self
                         .players
@@ -225,6 +236,11 @@ impl EntityManager {
                     }
                 }
             }
+            if !fireball.large && impact.target.is_none() && mob_griefing {
+                if let Some(change) = crate::fire::ignite_near(&self.world, dim, impact.pos) {
+                    self.players.broadcast_block_changes_in(dim, &[change], None);
+                }
+            }
             if fireball.large {
                 mobs::explode_in_dimension(
                     dim,
@@ -237,6 +253,18 @@ impl EntityManager {
                     DamageSource::Explosion,
                     Some(attacker),
                 );
+                if mob_griefing {
+                    let changes = crate::fire::ignite_blast(
+                        &self.world,
+                        dim,
+                        impact.pos,
+                        fireball.power,
+                        &mut rand::thread_rng(),
+                    );
+                    if !changes.is_empty() {
+                        self.players.broadcast_block_changes_in(dim, &changes, None);
+                    }
+                }
             }
         }
     }

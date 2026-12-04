@@ -1050,6 +1050,9 @@ pub const CLIENT_CONTAINER_CLOSE_ID: i32 = 0x12;
 pub const CLIENT_SET_CREATIVE_SLOT_ID: i32 = 0x37;
 /// Menu type registry ids (vanilla registration order).
 pub const MENU_GENERIC_9X3: i32 = 2;
+/// `generic_3x3` (dispenser, dropper) and `hopper`, vanilla registration order.
+pub const MENU_GENERIC_3X3: i32 = 6;
+pub const MENU_HOPPER: i32 = 16;
 pub const MENU_ANVIL: i32 = 8;
 /// `brewing_stand` (index 11 of the jar's MenuType registration order).
 pub const MENU_BREWING_STAND: i32 = 11;
