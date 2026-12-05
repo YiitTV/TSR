@@ -2,10 +2,13 @@
 //! terrain-matching projection. Terrain access is injected so the code is reusable by other
 //! dimensions (bastions, ancient cities).
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 use super::{
-    data::{self, Element},
+    data::{self, Element, Pool},
     template::{BBox, JRandom, Jigsaw, Rotation, dir_step, pos_add},
 };
 
@@ -30,6 +33,29 @@ pub struct Params<'a> {
     pub start_pos: [i32; 3],
     pub min_y: i32,
     pub max_y: i32,
+}
+
+/// Optional features of `JigsawStructure` beyond the basic assembly.
+#[derive(Default, Clone)]
+pub struct Ext<'a> {
+    /// Resolved pool aliases (`alias -> target`, names without namespace).
+    pub aliases: Option<&'a HashMap<String, String>>,
+    /// `start_jigsaw_name`: the start piece is positioned so this jigsaw sits at `start_pos`.
+    pub start_jigsaw: Option<&'a str>,
+    /// Vertical part of `max_distance_from_center` (blocks above / below the start).
+    pub vertical: Option<i32>,
+    /// `dimension_padding`: blocks kept free at the bottom / top of the world.
+    pub pad_bottom: i32,
+    pub pad_top: i32,
+    /// `start_height: uniform(min, max)`: sampled with the start random before the rotation, and
+    /// used instead of `start_pos[1]`.
+    pub uniform_height: Option<(i32, i32)>,
+}
+
+fn lookup_pool(ext: &Ext, name: &str) -> Option<&'static Pool> {
+    let name = strip(name);
+    let name = ext.aliases.and_then(|a| a.get(name)).map_or(name, String::as_str);
+    data::pool(name)
 }
 
 /// The free volume: an outer box minus carved boxes.
@@ -70,22 +96,46 @@ pub fn assemble(
     free_height: &dyn Fn(i32, i32) -> i32,
     accept: &dyn Fn(i32, i32, i32) -> bool,
 ) -> Option<Vec<Piece>> {
+    assemble_ext(p, &Ext::default(), seed, chunk_x, chunk_z, free_height, accept)
+}
+
+/// [`assemble`] with pool aliases, a named start jigsaw, a vertical distance limit, dimension
+/// padding and a sampled start height.
+pub fn assemble_ext(
+    p: &Params,
+    ext: &Ext,
+    seed: i64,
+    chunk_x: i32,
+    chunk_z: i32,
+    free_height: &dyn Fn(i32, i32) -> i32,
+    accept: &dyn Fn(i32, i32, i32) -> bool,
+) -> Option<Vec<Piece>> {
     let mut rng = JRandom::large_feature_seed(seed, chunk_x, chunk_z);
+    let mut start_pos = p.start_pos;
+    if let Some((lo, hi)) = ext.uniform_height {
+        start_pos[1] = if lo > hi { lo } else { rng.between(lo, hi) };
+    }
     let rot = Rotation::random(&mut rng);
-    let pool = data::pool(p.start_pool)?;
+    let pool = lookup_pool(ext, p.start_pool)?;
     let element = pool.random_element(&mut rng)?;
     if element.is_empty() {
         return None;
     }
-    let mut bbox = element.bbox(rot, p.start_pos);
+    // The piece origin; with a start jigsaw the named jigsaw sits at the start position.
+    let mut origin = start_pos;
+    if let Some(name) = ext.start_jigsaw {
+        let jig = element.shuffled_jigsaws(rot, [0, 0, 0], &mut rng).into_iter().find(|j| strip(&j.name) == strip(name))?;
+        origin = [start_pos[0] - jig.pos[0], start_pos[1] - jig.pos[1], start_pos[2] - jig.pos[2]];
+    }
+    let mut bbox = element.bbox(rot, origin);
     let (cx, cz) = ((bbox.min[0] + bbox.max[0]) / 2, (bbox.min[2] + bbox.max[2]) / 2);
-    let y = if p.project_start { p.start_pos[1] + free_height(cx, cz) } else { p.start_pos[1] };
+    let y = if p.project_start { start_pos[1] + free_height(cx, cz) } else { origin[1] };
     let dy = y - (bbox.min[1] + 1);
     bbox = bbox.moved([0, dy, 0]);
     let start = Piece {
         rigid: element.rigid(),
         element,
-        pos: [p.start_pos[0], p.start_pos[1] + dy, p.start_pos[2]],
+        pos: [origin[0], origin[1] + dy, origin[2]],
         rot,
         bbox,
         ground_delta: 1,
@@ -96,13 +146,18 @@ pub fn assemble(
     let mut pieces = vec![start];
     if p.max_depth > 0 {
         let md = p.max_distance;
-        let region = BBox { min: [cx - md, p.min_y, cz - md], max: [cx + md, p.max_y, cz + md] };
+        let (mut lo, mut hi) = (p.min_y + ext.pad_bottom, p.max_y - ext.pad_top);
+        if let Some(v) = ext.vertical {
+            lo = lo.max(bbox.min[1] - v);
+            hi = hi.min(bbox.min[1] + v);
+        }
+        let region = BBox { min: [cx - md, lo, cz - md], max: [cx + md, hi, cz + md] };
         let mut frees = vec![Free { region, holes: vec![bbox] }];
         // (piece index, free index, depth)
         let mut queue: VecDeque<(usize, usize, i32)> = VecDeque::new();
         queue.push_back((0, 0, 0));
         while let Some((index, free_index, depth)) = queue.pop_front() {
-            place_children(p, index, free_index, depth, &mut pieces, &mut frees, &mut queue, &mut rng, free_height);
+            place_children(p, ext, index, free_index, depth, &mut pieces, &mut frees, &mut queue, &mut rng, free_height);
         }
     }
     Some(pieces)
@@ -111,6 +166,7 @@ pub fn assemble(
 #[allow(clippy::too_many_arguments)]
 fn place_children(
     p: &Params,
+    ext: &Ext,
     index: usize,
     free_index: usize,
     depth: i32,
@@ -130,7 +186,7 @@ fn place_children(
         let target_pos = pos_add(jig.pos, step);
         let jig_rel_y = jig.pos[1] - source_min_y;
         let mut surface_y = -1;
-        let Some(pool) = data::pool(&jig.pool) else { continue };
+        let Some(pool) = lookup_pool(ext, &jig.pool) else { continue };
         let Some(fallback) = data::pool(&pool.fallback) else { continue };
         let target_free = if source_bb.contains(target_pos) {
             *inner.get_or_insert_with(|| {
@@ -159,7 +215,7 @@ fn place_children(
                             if !cand_bb0.contains(pos_add(j.pos, dir_step(j.front))) {
                                 return 0;
                             }
-                            let a = data::pool(&j.pool);
+                            let a = lookup_pool(ext, &j.pool);
                             let b = a.and_then(|a| data::pool(&a.fallback));
                             a.map_or(0, |a| a.max_size()).max(b.map_or(0, |b| b.max_size()))
                         })

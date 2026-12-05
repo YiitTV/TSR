@@ -231,6 +231,11 @@ pub fn is_solid(state: u32) -> bool {
     by_state(state).is_none_or(|block| block.solid)
 }
 
+/// Any `water` block state (source or flowing).
+pub fn is_water_state(state: u32) -> bool {
+    (WATER..WATER + 16).contains(&state)
+}
+
 /// Air, water, lava, grass and the like can be built over.
 pub fn is_replaceable(state: u32) -> bool {
     by_state(state).is_some_and(|block| block.replaceable)

@@ -19,6 +19,8 @@ fn strip_ns(s: &str) -> &str {
 
 // ---------------------------------------------------------------- processors
 
+type Ranges = Vec<(u32, u32)>;
+
 #[derive(Clone, Debug)]
 pub enum Pred {
     Always,
@@ -26,18 +28,61 @@ pub enum Pred {
     RandomBlock(u32, u32, f32),
     State(u32),
     RandomState(u32, f32),
+    /// `tag_match`: any state of the flattened tag.
+    Tag(Ranges),
     Unsupported,
+}
+
+fn in_ranges(r: &[(u32, u32)], state: u32) -> bool {
+    r.iter().any(|&(lo, hi)| (lo..=hi).contains(&state))
 }
 
 impl Pred {
     fn test(&self, state: u32, rng: &mut JRandom) -> bool {
-        match *self {
+        match self {
             Pred::Always => true,
-            Pred::Block(lo, hi) => (lo..=hi).contains(&state),
-            Pred::RandomBlock(lo, hi, p) => (lo..=hi).contains(&state) && rng.next_float() < p,
-            Pred::State(s) => s == state,
-            Pred::RandomState(s, p) => s == state && rng.next_float() < p,
+            Pred::Block(lo, hi) => (*lo..=*hi).contains(&state),
+            Pred::RandomBlock(lo, hi, p) => (*lo..=*hi).contains(&state) && rng.next_float() < *p,
+            Pred::State(s) => *s == state,
+            Pred::RandomState(s, p) => *s == state && rng.next_float() < *p,
+            Pred::Tag(r) => in_ranges(r, state),
             Pred::Unsupported => false,
+        }
+    }
+}
+
+/// Position predicates of rules (`position_predicate`).
+#[derive(Clone, Debug)]
+pub enum PosPred {
+    Always,
+    /// `axis_aligned_linear_pos`: chance interpolated by the distance along one axis to the piece origin.
+    AxisAligned { axis: usize, min_chance: f32, max_chance: f32, min_dist: i32, max_dist: i32 },
+    /// `linear_pos`: like the above but with the Manhattan distance.
+    Linear { min_chance: f32, max_chance: f32, min_dist: i32, max_dist: i32 },
+}
+
+fn clamped_map(v: f32, in_min: f32, in_max: f32, out_min: f32, out_max: f32) -> f32 {
+    if in_max == in_min {
+        return out_min;
+    }
+    let t = ((v - in_min) / (in_max - in_min)).clamp(0.0, 1.0);
+    out_min + t * (out_max - out_min)
+}
+
+impl PosPred {
+    fn test(&self, pos: [i32; 3], origin: [i32; 3], rng: &mut JRandom) -> bool {
+        match *self {
+            PosPred::Always => true,
+            PosPred::AxisAligned { axis, min_chance, max_chance, min_dist, max_dist } => {
+                let d = (pos[axis] - origin[axis]).abs() as f32;
+                let chance = clamped_map(d, min_dist as f32, max_dist as f32, min_chance, max_chance);
+                rng.next_float() <= chance
+            }
+            PosPred::Linear { min_chance, max_chance, min_dist, max_dist } => {
+                let d = ((pos[0] - origin[0]).abs() + (pos[1] - origin[1]).abs() + (pos[2] - origin[2]).abs()) as f32;
+                let chance = clamped_map(d, min_dist as f32, max_dist as f32, min_chance, max_chance);
+                rng.next_float() <= chance
+            }
         }
     }
 }
@@ -46,13 +91,31 @@ impl Pred {
 pub struct Rule {
     pub input: Pred,
     pub location: Pred,
+    pub pos: PosPred,
     pub output: u32,
+    /// `append_loot` block entity modifier (loot table of the suspicious block this rule produces).
+    /// The output state is already the plain gravel / sand block: suspicious blocks are not modelled.
+    pub append_loot: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub enum Processor {
     Rule(Vec<Rule>),
     BlockRot(f32),
+    /// `block_age` (ruined portals): cracked / mossy stone bricks, crying obsidian.
+    BlockAge(f32),
+    BlackstoneReplace,
+    LavaSubmerged,
+    /// Keeps blocks of the tag that already exist in the world (`protected_blocks`).
+    Protected(Ranges),
+    /// Skips template blocks of these states (`block_ignore`).
+    BlockIgnore(Ranges),
+    /// `gravity`: moves blocks onto the surface plus offset.
+    Gravity(i32),
+    /// `jigsaw_replacement` is always applied by the template placement.
+    JigsawReplacement,
+    /// `capped`: applies the delegate to at most `limit` blocks of a template.
+    Capped { delegate: Box<Processor>, limit: i32 },
 }
 
 fn block_range(name: &str) -> Option<(u32, u32)> {
@@ -60,13 +123,20 @@ fn block_range(name: &str) -> Option<(u32, u32)> {
     Some((def.min_state, def.max_state))
 }
 
-fn parse_pred(v: &Value) -> Pred {
+type Tags = HashMap<String, Ranges>;
+
+fn tag_ranges(tags: &Tags, name: &str) -> Ranges {
+    tags.get(strip_ns(name.trim_start_matches('#'))).cloned().unwrap_or_default()
+}
+
+fn parse_pred(v: &Value, tags: &Tags) -> Pred {
     let kind = strip_ns(v["predicate_type"].as_str().unwrap_or(""));
     let block = v["block"].as_str().and_then(block_range);
     match (kind, block) {
         ("always_true", _) => Pred::Always,
         ("block_match", Some((a, b))) => Pred::Block(a, b),
         ("random_block_match", Some((a, b))) => Pred::RandomBlock(a, b, v["probability"].as_f64().unwrap_or(1.0) as f32),
+        ("tag_match", _) => Pred::Tag(tag_ranges(tags, v["tag"].as_str().unwrap_or(""))),
         ("blockstate_match", _) => match state_from_json(&v["block_state"]) {
             Some(s) => Pred::State(s),
             None => Pred::Unsupported,
@@ -82,6 +152,31 @@ fn parse_pred(v: &Value) -> Pred {
     }
 }
 
+fn parse_pos_pred(v: Option<&Value>) -> PosPred {
+    let Some(v) = v else { return PosPred::Always };
+    let f = |k: &str| v[k].as_f64().unwrap_or(0.0) as f32;
+    let i = |k: &str| v[k].as_i64().unwrap_or(0) as i32;
+    match strip_ns(v["predicate_type"].as_str().unwrap_or("always_true")) {
+        "axis_aligned_linear_pos" => PosPred::AxisAligned {
+            axis: match v["axis"].as_str() {
+                Some("x") => 0,
+                Some("z") => 2,
+                _ => 1,
+            },
+            min_chance: f("min_chance"),
+            max_chance: f("max_chance"),
+            min_dist: i("min_dist"),
+            max_dist: i("max_dist"),
+        },
+        "linear_pos" => PosPred::Linear { min_chance: f("min_chance"), max_chance: f("max_chance"), min_dist: i("min_dist"), max_dist: i("max_dist") },
+        "always_true" => PosPred::Always,
+        other => {
+            tracing::warn!("unsupported position predicate {other}");
+            PosPred::Always
+        }
+    }
+}
+
 fn state_from_json(v: &Value) -> Option<u32> {
     let name = v["Name"].as_str()?;
     let props: Vec<(String, String)> = v["Properties"]
@@ -91,27 +186,60 @@ fn state_from_json(v: &Value) -> Option<u32> {
     state_of(strip_ns(name), &props)
 }
 
-fn parse_processor(v: &Value) -> Option<Processor> {
+fn int_provider(v: &Value) -> i32 {
+    v.as_i64().map(|n| n as i32).or_else(|| v["max_inclusive"].as_i64().map(|n| n as i32)).unwrap_or(0)
+}
+
+fn parse_rule(r: &Value, tags: &Tags) -> Option<Rule> {
+    let mut output = state_from_json(&r["output_state"])?;
+    let mut append_loot = None;
+    if let Some(m) = r.get("block_entity_modifier") {
+        if strip_ns(m["type"].as_str().unwrap_or("")) == "append_loot" {
+            append_loot = m["loot_table"].as_str().map(|t| strip_ns(t).to_owned());
+            // Suspicious gravel / sand: placed as the plain block (no block entity / brushing loot).
+            let name = r["output_state"]["Name"].as_str().map(strip_ns).unwrap_or("");
+            if let Some(plain) = name.strip_prefix("suspicious_") {
+                output = state_of(plain, &[]).unwrap_or(output);
+            }
+        }
+    }
+    Some(Rule {
+        input: parse_pred(&r["input_predicate"], tags),
+        location: r.get("location_predicate").map_or(Pred::Always, |p| parse_pred(p, tags)),
+        pos: parse_pos_pred(r.get("position_predicate")),
+        output,
+        append_loot,
+    })
+}
+
+fn blocks_ranges(v: &Value) -> Ranges {
+    let mut out = Vec::new();
+    for b in v.as_array().into_iter().flatten() {
+        let name = b.as_str().or_else(|| b["Name"].as_str()).unwrap_or("");
+        out.extend(block_range(name));
+    }
+    out
+}
+
+fn parse_processor(v: &Value, tags: &Tags) -> Option<Processor> {
     match strip_ns(v["processor_type"].as_str()?) {
         "rule" => {
-            let mut rules = Vec::new();
-            for r in v["rules"].as_array()? {
-                if let Some(p) = r.get("position_predicate") {
-                    if strip_ns(p["predicate_type"].as_str().unwrap_or("always_true")) != "always_true" {
-                        tracing::warn!("position predicate ignored");
-                    }
-                }
-                let Some(output) = state_from_json(&r["output_state"]) else { continue };
-                rules.push(Rule {
-                    input: parse_pred(&r["input_predicate"]),
-                    location: r.get("location_predicate").map_or(Pred::Always, parse_pred),
-                    output,
-                });
-            }
+            let rules = v["rules"].as_array()?.iter().filter_map(|r| parse_rule(r, tags)).collect();
             Some(Processor::Rule(rules))
         }
         "block_rot" => Some(Processor::BlockRot(v["integrity"].as_f64().unwrap_or(1.0) as f32)),
-        "nop" | "gravity" | "block_ignore" => None,
+        "block_age" => Some(Processor::BlockAge(v["mossiness"].as_f64().unwrap_or(0.0) as f32)),
+        "blackstone_replace" => Some(Processor::BlackstoneReplace),
+        "lava_submerged_block" => Some(Processor::LavaSubmerged),
+        "protected_blocks" => Some(Processor::Protected(tag_ranges(tags, v["value"].as_str().unwrap_or("")))),
+        "block_ignore" => Some(Processor::BlockIgnore(blocks_ranges(&v["blocks"]))),
+        "gravity" => Some(Processor::Gravity(v["offset"].as_i64().unwrap_or(0) as i32)),
+        "jigsaw_replacement" => Some(Processor::JigsawReplacement),
+        "capped" => Some(Processor::Capped {
+            delegate: Box::new(parse_processor(&v["delegate"], tags)?),
+            limit: int_provider(&v["limit"]),
+        }),
+        "nop" => None,
         other => {
             tracing::warn!("unsupported structure processor {other}");
             None
@@ -119,37 +247,98 @@ fn parse_processor(v: &Value) -> Option<Processor> {
     }
 }
 
-fn parse_processor_list(v: &Value) -> Vec<Processor> {
-    v["processors"].as_array().map(|a| a.iter().filter_map(parse_processor).collect()).unwrap_or_default()
+fn parse_processor_list(v: &Value, tags: &Tags) -> Vec<Processor> {
+    v["processors"].as_array().map(|a| a.iter().filter_map(|p| parse_processor(p, tags)).collect()).unwrap_or_default()
 }
 
-/// Runs a processor list over one block. `None` removes the block.
-pub fn run_processors(
-    procs: &[Processor],
-    mut state: u32,
-    pos: [i32; 3],
-    existing: &dyn Fn([i32; 3]) -> u32,
-) -> Option<u32> {
-    for p in procs {
-        match p {
-            Processor::Rule(rules) => {
-                let mut rng = JRandom::new(crate::worldgen::random::get_seed(pos[0], pos[1], pos[2]));
-                for rule in rules {
-                    if rule.input.test(state, &mut rng) && rule.location.test(existing(pos), &mut rng) {
-                        state = rule.output;
-                        break;
-                    }
-                }
+/// Where a processor runs: the block position in the world, the piece origin (reference of
+/// position predicates) and the terrain that exists before the structure is placed.
+pub struct ProcCtx<'a> {
+    pub pos: [i32; 3],
+    pub origin: [i32; 3],
+    pub existing: &'a dyn Fn([i32; 3]) -> u32,
+}
+
+fn pos_rng(pos: [i32; 3]) -> JRandom {
+    JRandom::new(crate::worldgen::random::get_seed(pos[0], pos[1], pos[2]))
+}
+
+/// One processor on one block; `Capped` is skipped here (see [`finalize_capped`]).
+fn run_one(p: &Processor, state: u32, ctx: &ProcCtx) -> Option<u32> {
+    match p {
+        Processor::Rule(rules) => Some(apply_rules(rules, state, ctx)),
+        Processor::BlockRot(integrity) => {
+            if pos_rng(ctx.pos).next_float() > *integrity {
+                None
+            } else {
+                Some(state)
             }
-            Processor::BlockRot(integrity) => {
-                let mut rng = JRandom::new(crate::worldgen::random::get_seed(pos[0], pos[1], pos[2]));
-                if rng.next_float() > *integrity {
-                    return None;
+        }
+        Processor::BlockAge(m) => Some(super::proc_special::block_age(state, *m, &mut pos_rng(ctx.pos)).unwrap_or(state)),
+        Processor::BlackstoneReplace => Some(super::proc_special::blackstone_replace(state).unwrap_or(state)),
+        Processor::LavaSubmerged => Some(super::proc_special::lava_submerged(state, (ctx.existing)(ctx.pos)).unwrap_or(state)),
+        Processor::Protected(r) => {
+            if in_ranges(r, (ctx.existing)(ctx.pos)) { None } else { Some(state) }
+        }
+        Processor::BlockIgnore(r) => {
+            if in_ranges(r, state) { None } else { Some(state) }
+        }
+        Processor::Gravity(_) | Processor::JigsawReplacement | Processor::Capped { .. } => Some(state),
+    }
+}
+
+fn apply_rules(rules: &[Rule], state: u32, ctx: &ProcCtx) -> u32 {
+    let mut rng = pos_rng(ctx.pos);
+    let existing = (ctx.existing)(ctx.pos);
+    for rule in rules {
+        if rule.input.test(state, &mut rng) && rule.location.test(existing, &mut rng) && rule.pos.test(ctx.pos, ctx.origin, &mut rng) {
+            return rule.output;
+        }
+    }
+    state
+}
+
+/// Runs a processor list over one block (everything but `capped`). `None` removes the block.
+pub fn run_processors_ctx(procs: &[Processor], mut state: u32, ctx: &ProcCtx) -> Option<u32> {
+    for p in procs {
+        state = run_one(p, state, ctx)?;
+    }
+    Some(state)
+}
+
+/// Backward compatible entry: the piece origin is the block position itself.
+pub fn run_processors(procs: &[Processor], state: u32, pos: [i32; 3], existing: &dyn Fn([i32; 3]) -> u32) -> Option<u32> {
+    run_processors_ctx(procs, state, &ProcCtx { pos, origin: pos, existing })
+}
+
+/// Y offset of a `gravity` processor in the list.
+pub fn gravity_offset(procs: &[Processor]) -> Option<i32> {
+    procs.iter().find_map(|p| if let Processor::Gravity(o) = p { Some(*o) } else { None })
+}
+
+/// Applies the `capped` processors of a list to the already processed blocks of one template:
+/// the delegate runs on every block, and only `limit` randomly chosen changes are kept.
+pub fn finalize_capped(procs: &[Processor], blocks: &mut [([i32; 3], u32)], origin: [i32; 3], existing: &dyn Fn([i32; 3]) -> u32) {
+    for p in procs {
+        let Processor::Capped { delegate, limit } = p else { continue };
+        if *limit <= 0 {
+            continue;
+        }
+        let mut changes: Vec<(usize, u32)> = Vec::new();
+        for (i, (pos, state)) in blocks.iter().enumerate() {
+            let ctx = ProcCtx { pos: *pos, origin, existing };
+            if let Some(out) = run_one(delegate, *state, &ctx) {
+                if out != *state {
+                    changes.push((i, out));
                 }
             }
         }
+        let mut rng = JRandom::new(crate::worldgen::random::get_seed(origin[0], origin[1], origin[2]) ^ 0x4341_5050);
+        rng.shuffle(&mut changes);
+        for (i, out) in changes.into_iter().take(*limit as usize) {
+            blocks[i].1 = out;
+        }
     }
-    Some(state)
 }
 
 // ---------------------------------------------------------------- pool elements
@@ -158,6 +347,9 @@ pub fn run_processors(
 pub enum Element {
     Single { template: String, processors: Vec<Processor>, rigid: bool },
     List { elements: Vec<Arc<Element>>, rigid: bool },
+    /// `feature_pool_element` (only the ancient city sculk patch is kept): a 1x1x1 piece with a
+    /// single `minecraft:bottom` jigsaw.
+    Feature { name: String, rigid: bool },
     Empty,
 }
 
@@ -168,7 +360,7 @@ impl Element {
 
     pub fn rigid(&self) -> bool {
         match self {
-            Element::Single { rigid, .. } | Element::List { rigid, .. } => *rigid,
+            Element::Single { rigid, .. } | Element::List { rigid, .. } | Element::Feature { rigid, .. } => *rigid,
             Element::Empty => true,
         }
     }
@@ -177,7 +369,7 @@ impl Element {
         match self {
             Element::Single { template, .. } => template::load(template),
             Element::List { elements, .. } => elements.first().and_then(|e| e.first_template()),
-            Element::Empty => None,
+            Element::Feature { .. } | Element::Empty => None,
         }
     }
 
@@ -188,8 +380,28 @@ impl Element {
         }
     }
 
+    /// The jigsaw block of a feature element (`minecraft:bottom`, pointing down).
+    fn feature_jigsaw(pos: [i32; 3]) -> Jigsaw {
+        Jigsaw {
+            pos,
+            front: 5,
+            top: 2,
+            name: "minecraft:bottom".into(),
+            target: "minecraft:empty".into(),
+            pool: "minecraft:empty".into(),
+            final_state: "minecraft:air".into(),
+            rollable: true,
+            selection_priority: 0,
+        }
+    }
+
     /// Jigsaw blocks (rotated, moved to `pos`), shuffled and priority sorted like vanilla.
     pub fn shuffled_jigsaws(&self, rot: Rotation, pos: [i32; 3], rng: &mut JRandom) -> Vec<Jigsaw> {
+        if let Element::Feature { .. } = self {
+            let mut list = vec![Self::feature_jigsaw(pos)];
+            rng.shuffle(&mut list);
+            return list;
+        }
         let Some(t) = self.first_template() else { return Vec::new() };
         let mut list = t.jigsaws_at(rot, pos);
         rng.shuffle(&mut list);
@@ -232,21 +444,22 @@ impl Pool {
     }
 }
 
-fn parse_element(v: &Value, procs: &HashMap<String, Arc<Vec<Processor>>>) -> Arc<Element> {
+fn parse_element(v: &Value, procs: &HashMap<String, Arc<Vec<Processor>>>, tags: &Tags) -> Arc<Element> {
     let kind = v["type"].as_str().unwrap_or("empty_pool_element");
     let rigid = v["projection"].as_str().unwrap_or("rigid") == "rigid";
     Arc::new(match kind {
         "single_pool_element" | "legacy_single_pool_element" => {
             let processors = match &v["processors"] {
                 Value::String(name) => procs.get(strip_ns(name)).map(|p| (**p).clone()).unwrap_or_default(),
-                other => parse_processor_list(other),
+                other => parse_processor_list(other, tags),
             };
             Element::Single { template: v["location"].as_str().unwrap_or("").to_owned(), processors, rigid }
         }
         "list_pool_element" => Element::List {
-            elements: v["elements"].as_array().map(|a| a.iter().map(|e| parse_element(e, procs)).collect()).unwrap_or_default(),
+            elements: v["elements"].as_array().map(|a| a.iter().map(|e| parse_element(e, procs, tags)).collect()).unwrap_or_default(),
             rigid,
         },
+        "feature_pool_element" => Element::Feature { name: strip_ns(v["feature"].as_str().unwrap_or("")).to_owned(), rigid },
         _ => Element::Empty,
     })
 }
@@ -285,6 +498,94 @@ pub struct SetDef {
     pub structures: Vec<(String, i32)>,
 }
 
+/// `terrain_adaptation` of a structure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Adapt {
+    None,
+    BeardThin,
+    BeardBox,
+    Bury,
+    Encapsulate,
+}
+
+/// `start_height` of jigsaw structures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartHeight {
+    Absolute(i32),
+    /// `uniform`: sampled with the start random (before the rotation).
+    Uniform(i32, i32),
+}
+
+/// Pool alias binding of a jigsaw structure (trial chambers).
+#[derive(Clone, Debug)]
+pub enum Alias {
+    Direct { alias: String, target: String },
+    Random { alias: String, targets: Vec<(String, i32)> },
+    Group { groups: Vec<(Vec<Alias>, i32)> },
+}
+
+impl Alias {
+    /// Resolves bindings into `alias -> target` (random bindings roll with `rng`).
+    pub fn resolve(list: &[Alias], rng: &mut JRandom, out: &mut HashMap<String, String>) {
+        for a in list {
+            match a {
+                Alias::Direct { alias, target } => {
+                    out.insert(alias.clone(), target.clone());
+                }
+                Alias::Random { alias, targets } => {
+                    if let Some(t) = pick_weighted(targets.iter().map(|(t, w)| (t, *w)), rng) {
+                        out.insert(alias.clone(), t.clone());
+                    }
+                }
+                Alias::Group { groups } => {
+                    if let Some(g) = pick_weighted(groups.iter().map(|(g, w)| (g, *w)), rng) {
+                        Alias::resolve(g, rng, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn pick_weighted<'a, T>(items: impl Iterator<Item = (&'a T, i32)>, rng: &mut JRandom) -> Option<&'a T> {
+    let items: Vec<_> = items.collect();
+    let total: i32 = items.iter().map(|i| i.1).sum();
+    if total <= 0 {
+        return None;
+    }
+    let mut roll = rng.next_int_bound(total);
+    for (t, w) in items {
+        roll -= w;
+        if roll < 0 {
+            return Some(t);
+        }
+    }
+    None
+}
+
+/// `vertical_placement` of a ruined portal setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PortalPlacement {
+    OnLandSurface,
+    PartlyBuried,
+    OnOceanFloor,
+    InMountain,
+    Underground,
+    InNether,
+}
+
+#[derive(Clone, Debug)]
+pub struct PortalSetup {
+    pub air_pocket_probability: f32,
+    pub can_be_cold: bool,
+    pub mossiness: f32,
+    pub overgrown: bool,
+    pub placement: PortalPlacement,
+    pub replace_with_blackstone: bool,
+    pub vines: bool,
+    pub weight: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct StructureDef {
     pub name: String,
@@ -297,25 +598,95 @@ pub struct StructureDef {
     pub project_to_heightmap: bool,
     pub mineshaft_mesa: bool,
     pub beached: bool,
+    pub start_height: StartHeight,
+    /// `start_jigsaw_name`: the start piece is positioned so this jigsaw sits at the start.
+    pub start_jigsaw: Option<String>,
+    /// `dimension_padding` (bottom, top).
+    pub padding: (i32, i32),
+    /// Vertical `max_distance_from_center` (blocks above / below the start), if limited.
+    pub max_distance_vertical: Option<i32>,
+    pub aliases: Vec<Alias>,
+    /// `liquid_settings: ignore_waterlogging`.
+    pub ignore_waterlogging: bool,
+    pub adaptation: Adapt,
+    pub setups: Vec<PortalSetup>,
 }
 
 pub struct Data {
     pub sets: Vec<SetDef>,
     pub structures: HashMap<String, StructureDef>,
     pub pools: HashMap<String, Pool>,
+    /// Flattened block tags used by processors, as state ranges.
+    pub tags: HashMap<String, Vec<(u32, u32)>>,
+}
+
+fn parse_start_height(v: &Value) -> StartHeight {
+    let abs = |v: &Value| v["absolute"].as_i64().unwrap_or(0) as i32;
+    if v["type"].as_str().map(strip_ns) == Some("uniform") {
+        return StartHeight::Uniform(abs(&v["min_inclusive"]), abs(&v["max_inclusive"]));
+    }
+    StartHeight::Absolute(abs(v))
+}
+
+fn parse_alias(v: &Value) -> Option<Alias> {
+    let s = |k: &str| v[k].as_str().map(|x| strip_ns(x).to_owned());
+    match strip_ns(v["type"].as_str()?) {
+        "direct" => Some(Alias::Direct { alias: s("alias")?, target: s("target")? }),
+        "random" => Some(Alias::Random {
+            alias: s("alias")?,
+            targets: v["targets"]
+                .as_array()?
+                .iter()
+                .filter_map(|t| Some((strip_ns(t["data"].as_str()?).to_owned(), t["weight"].as_i64().unwrap_or(1) as i32)))
+                .collect(),
+        }),
+        "random_group" => Some(Alias::Group {
+            groups: v["groups"]
+                .as_array()?
+                .iter()
+                .map(|g| (g["data"].as_array().map(|a| a.iter().filter_map(parse_alias).collect()).unwrap_or_default(), g["weight"].as_i64().unwrap_or(1) as i32))
+                .collect(),
+        }),
+        _ => None,
+    }
+}
+
+fn parse_setup(v: &Value) -> Option<PortalSetup> {
+    Some(PortalSetup {
+        air_pocket_probability: v["air_pocket_probability"].as_f64()? as f32,
+        can_be_cold: v["can_be_cold"].as_bool().unwrap_or(false),
+        mossiness: v["mossiness"].as_f64().unwrap_or(0.0) as f32,
+        overgrown: v["overgrown"].as_bool().unwrap_or(false),
+        placement: match v["placement"].as_str()? {
+            "on_land_surface" => PortalPlacement::OnLandSurface,
+            "partly_buried" => PortalPlacement::PartlyBuried,
+            "on_ocean_floor" => PortalPlacement::OnOceanFloor,
+            "in_mountain" => PortalPlacement::InMountain,
+            "underground" => PortalPlacement::Underground,
+            "in_nether" => PortalPlacement::InNether,
+            _ => return None,
+        },
+        replace_with_blackstone: v["replace_with_blackstone"].as_bool().unwrap_or(false),
+        vines: v["vines"].as_bool().unwrap_or(false),
+        weight: v["weight"].as_f64().unwrap_or(1.0) as f32,
+    })
 }
 
 fn parse_data() -> Data {
     let root: Value = serde_json::from_str(JSON).expect("structures.json");
+    let mut tags: Tags = HashMap::new();
+    for (name, v) in root["block_tags"].as_object().into_iter().flatten() {
+        tags.insert(name.clone(), blocks_ranges(v));
+    }
     let mut procs: HashMap<String, Arc<Vec<Processor>>> = HashMap::new();
     for (name, v) in root["processors"].as_object().unwrap() {
-        procs.insert(name.clone(), Arc::new(parse_processor_list(v)));
+        procs.insert(name.clone(), Arc::new(parse_processor_list(v, &tags)));
     }
     let mut pools = HashMap::new();
     for (name, v) in root["pools"].as_object().unwrap() {
         let mut expanded = Vec::new();
         for e in v["elements"].as_array().unwrap() {
-            let el = parse_element(&e["element"], &procs);
+            let el = parse_element(&e["element"], &procs, &tags);
             for _ in 0..e["weight"].as_i64().unwrap_or(1) {
                 expanded.push(el.clone());
             }
@@ -335,11 +706,32 @@ fn parse_data() -> Data {
                 biomes: v["biomes"].as_array().map(|a| a.iter().filter_map(|b| b.as_str().map(str::to_owned)).collect()).unwrap_or_default(),
                 start_pool: strip_ns(v["start_pool"].as_str().unwrap_or("empty")).to_owned(),
                 size: v["size"].as_i64().unwrap_or(0) as i32,
-                max_distance: v["max_distance_from_center"].as_i64().unwrap_or(80) as i32,
+                max_distance: v["max_distance_from_center"]
+                    .as_i64()
+                    .or_else(|| v["max_distance_from_center"]["horizontal"].as_i64())
+                    .unwrap_or(80) as i32,
                 expansion_hack: v["use_expansion_hack"].as_bool().unwrap_or(false),
                 project_to_heightmap: v.get("project_start_to_heightmap").is_some(),
                 mineshaft_mesa: v["mineshaft_type"].as_str() == Some("mesa"),
                 beached: v["is_beached"].as_bool().unwrap_or(false),
+                start_height: parse_start_height(&v["start_height"]),
+                start_jigsaw: v["start_jigsaw_name"].as_str().map(|s| strip_ns(s).to_owned()),
+                padding: match &v["dimension_padding"] {
+                    Value::Number(n) => (n.as_i64().unwrap_or(0) as i32, n.as_i64().unwrap_or(0) as i32),
+                    o if o.is_object() => (o["bottom"].as_i64().unwrap_or(0) as i32, o["top"].as_i64().unwrap_or(0) as i32),
+                    _ => (0, 0),
+                },
+                max_distance_vertical: v["max_distance_from_center"]["vertical"].as_i64().map(|n| n as i32),
+                aliases: v["pool_aliases"].as_array().map(|a| a.iter().filter_map(parse_alias).collect()).unwrap_or_default(),
+                ignore_waterlogging: v["liquid_settings"].as_str().map(strip_ns) == Some("ignore_waterlogging"),
+                adaptation: match v["terrain_adaptation"].as_str().map(strip_ns) {
+                    Some("beard_thin") => Adapt::BeardThin,
+                    Some("beard_box") => Adapt::BeardBox,
+                    Some("bury") => Adapt::Bury,
+                    Some("encapsulate") => Adapt::Encapsulate,
+                    _ => Adapt::None,
+                },
+                setups: v["setups"].as_array().map(|a| a.iter().filter_map(parse_setup).collect()).unwrap_or_default(),
             },
         );
     }
@@ -376,7 +768,7 @@ fn parse_data() -> Data {
         });
     }
     sets.sort_by(|a, b| a.name.cmp(&b.name));
-    Data { sets, structures, pools }
+    Data { sets, structures, pools, tags }
 }
 
 pub fn data() -> &'static Data {
@@ -386,6 +778,11 @@ pub fn data() -> &'static Data {
 
 pub fn set(name: &str) -> Option<&'static SetDef> {
     data().sets.iter().find(|s| s.name == name)
+}
+
+/// State ranges of a bundled block tag (`features_cannot_replace`, `doors`, ...).
+pub fn block_tag(name: &str) -> &'static [(u32, u32)] {
+    data().tags.get(strip_ns(name)).map_or(&[], Vec::as_slice)
 }
 
 pub fn pool(name: &str) -> Option<&'static Pool> {

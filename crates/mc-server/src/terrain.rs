@@ -276,6 +276,7 @@ fn generate_blocks(chunk_x: i32, chunk_z: i32) -> ChunkBlocks {
     crate::worldgen::features::overworld::decorator().apply(chunk_x, chunk_z, &mut data);
     crate::structures::apply_to_chunk(&mut data, chunk_x, chunk_z);
     crate::stronghold::apply_to_chunk(&mut data, chunk_x, chunk_z);
+    crate::worldgen::structure::monument::apply_to_chunk(&mut data, chunk_x, chunk_z);
     data
 }
 

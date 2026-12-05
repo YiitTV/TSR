@@ -1779,6 +1779,8 @@ impl Session {
         let pos = (place.x, place.y, place.z);
         if kind == Kind::Chest && player.dimension == crate::world::Dimension::Overworld {
             crate::loot::fill_generated_chest(&self.store, pos);
+        } else if kind == Kind::Chest && player.dimension == crate::world::Dimension::Nether {
+            crate::loot::fill_generated_chest_nether(&self.store, pos);
         }
         let bookshelves = if kind == Kind::Enchanting {
             bookshelves_around(world, player.dimension, pos).await?

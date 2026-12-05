@@ -24,6 +24,15 @@ pub enum LootKind {
     VillageLibrary,
     DesertTemple,
     Dungeon,
+    AncientCity,
+    TrialChambers,
+    TrailRuins,
+    /// Bastion remnant chests (`chests/bastion_*`): gold, rarely netherite scrap / ancient debris.
+    Bastion,
+    RuinedPortal,
+    JungleTemple,
+    UnderwaterRuin,
+    WoodlandMansion,
 }
 
 struct Entry {
@@ -117,6 +126,167 @@ const DUNGEON: &[Entry] = &[
     e("diamond", 1, 2, 1),
 ];
 
+const ANCIENT_CITY: &[Entry] = &[
+    e("enchanted_golden_apple", 1, 1, 1),
+    e("music_disc_otherside", 1, 1, 4),
+    e("sculk_catalyst", 1, 2, 2),
+    e("compass", 1, 1, 2),
+    e("diamond_hoe", 1, 1, 1),
+    e("lead", 1, 1, 2),
+    e("saddle", 1, 1, 3),
+    e("name_tag", 1, 1, 3),
+    e("bone", 1, 15, 4),
+    e("coal", 6, 15, 7),
+    e("book", 1, 1, 5),
+    e("experience_bottle", 1, 3, 5),
+    e("amethyst_shard", 1, 15, 3),
+    e("soul_torch", 1, 15, 7),
+    e("candle", 1, 4, 3),
+    e("golden_carrot", 1, 5, 7),
+    e("diamond", 1, 3, 1),
+    e("iron_leggings", 1, 1, 3),
+    e("ender_pearl", 1, 3, 2),
+    e("music_disc_13", 1, 1, 1),
+];
+
+const TRIAL_CHAMBERS: &[Entry] = &[
+    e("arrow", 2, 8, 10),
+    e("baked_potato", 1, 4, 8),
+    e("bread", 1, 3, 8),
+    e("emerald", 1, 3, 8),
+    e("iron_ingot", 1, 4, 6),
+    e("diamond", 1, 2, 2),
+    e("golden_apple", 1, 1, 2),
+    e("honey_bottle", 1, 1, 3),
+    e("moss_block", 1, 3, 3),
+    e("wind_charge", 2, 8, 4),
+    e("trial_key", 1, 1, 3),
+    e("ominous_bottle", 1, 1, 1),
+    e("experience_bottle", 1, 3, 3),
+    e("milk_bucket", 1, 1, 2),
+];
+
+const TRAIL_RUINS: &[Entry] = &[
+    e("emerald", 1, 1, 2),
+    e("wheat", 1, 1, 2),
+    e("wooden_hoe", 1, 1, 2),
+    e("clay", 1, 1, 2),
+    e("brick", 1, 1, 2),
+    e("yellow_dye", 1, 1, 2),
+    e("blue_dye", 1, 1, 2),
+    e("light_blue_dye", 1, 1, 2),
+    e("white_dye", 1, 1, 2),
+    e("orange_dye", 1, 1, 2),
+    e("red_candle", 1, 1, 2),
+    e("lead", 1, 1, 1),
+    e("diamond", 1, 1, 1),
+];
+
+const BASTION: &[Entry] = &[
+    e("gold_ingot", 2, 8, 20),
+    e("gold_nugget", 3, 12, 20),
+    e("gold_block", 1, 2, 5),
+    e("golden_sword", 1, 1, 6),
+    e("golden_axe", 1, 1, 6),
+    e("golden_pickaxe", 1, 1, 6),
+    e("golden_shovel", 1, 1, 6),
+    e("golden_helmet", 1, 1, 6),
+    e("golden_chestplate", 1, 1, 6),
+    e("golden_leggings", 1, 1, 6),
+    e("golden_boots", 1, 1, 6),
+    e("crossbow", 1, 1, 6),
+    e("arrow", 5, 17, 10),
+    e("spectral_arrow", 5, 17, 6),
+    e("iron_sword", 1, 1, 4),
+    e("obsidian", 3, 6, 8),
+    e("crying_obsidian", 3, 8, 6),
+    e("gilded_blackstone", 5, 15, 4),
+    e("magma_cream", 2, 6, 4),
+    e("string", 3, 9, 6),
+    e("leather", 1, 3, 4),
+    e("diamond", 1, 3, 3),
+    e("ancient_debris", 1, 2, 1),
+    e("netherite_scrap", 1, 1, 1),
+    e("netherite_ingot", 1, 1, 1),
+    e("music_disc_pigstep", 1, 1, 1),
+    e("piglin_banner_pattern", 1, 1, 1),
+];
+
+const RUINED_PORTAL: &[Entry] = &[
+    e("obsidian", 1, 2, 40),
+    e("iron_nugget", 9, 18, 40),
+    e("flint", 4, 12, 40),
+    e("flint_and_steel", 1, 1, 40),
+    e("fire_charge", 1, 1, 40),
+    e("golden_apple", 1, 1, 15),
+    e("gold_nugget", 4, 24, 15),
+    e("golden_sword", 1, 1, 15),
+    e("golden_axe", 1, 1, 15),
+    e("golden_hoe", 1, 1, 15),
+    e("golden_shovel", 1, 1, 15),
+    e("golden_pickaxe", 1, 1, 15),
+    e("golden_boots", 1, 1, 15),
+    e("golden_chestplate", 1, 1, 15),
+    e("golden_helmet", 1, 1, 15),
+    e("golden_leggings", 1, 1, 15),
+    e("glistering_melon_slice", 4, 12, 5),
+    e("golden_horse_armor", 1, 1, 5),
+    e("light_weighted_pressure_plate", 1, 1, 5),
+    e("golden_carrot", 4, 12, 5),
+    e("clock", 1, 1, 5),
+    e("gold_ingot", 2, 8, 5),
+    e("bell", 1, 1, 1),
+    e("enchanted_golden_apple", 1, 1, 1),
+    e("gold_block", 1, 2, 1),
+];
+
+const JUNGLE_TEMPLE: &[Entry] = &[
+    e("diamond", 1, 3, 3),
+    e("iron_ingot", 1, 5, 10),
+    e("gold_ingot", 2, 7, 15),
+    e("bamboo", 1, 3, 15),
+    e("emerald", 1, 3, 2),
+    e("bone", 4, 6, 20),
+    e("rotten_flesh", 3, 7, 16),
+    e("saddle", 1, 1, 3),
+    e("iron_horse_armor", 1, 1, 1),
+    e("golden_horse_armor", 1, 1, 1),
+    e("diamond_horse_armor", 1, 1, 1),
+];
+
+const UNDERWATER_RUIN: &[Entry] = &[
+    e("coal", 1, 4, 10),
+    e("gold_nugget", 1, 3, 10),
+    e("stone_axe", 1, 1, 2),
+    e("rotten_flesh", 1, 1, 5),
+    e("emerald", 1, 1, 1),
+    e("wheat", 2, 3, 10),
+    e("iron_axe", 1, 1, 2),
+];
+
+const WOODLAND_MANSION: &[Entry] = &[
+    e("lead", 1, 1, 20),
+    e("golden_apple", 1, 1, 15),
+    e("enchanted_golden_apple", 1, 1, 2),
+    e("music_disc_13", 1, 1, 15),
+    e("music_disc_cat", 1, 1, 15),
+    e("name_tag", 1, 1, 20),
+    e("chainmail_chestplate", 1, 1, 10),
+    e("diamond_hoe", 1, 1, 15),
+    e("diamond_chestplate", 1, 1, 5),
+    e("book", 1, 1, 10),
+    e("iron_ingot", 1, 4, 10),
+    e("bread", 1, 1, 20),
+    e("wheat", 1, 4, 20),
+    e("coal", 1, 4, 15),
+    e("redstone", 1, 4, 15),
+    e("lapis_lazuli", 1, 4, 15),
+    e("gold_ingot", 1, 4, 5),
+    e("gunpowder", 1, 4, 10),
+    e("rotten_flesh", 1, 8, 10),
+    e("bone", 1, 8, 10),
+];
+
 impl LootKind {
     fn table(self) -> &'static [Entry] {
         match self {
@@ -125,6 +295,14 @@ impl LootKind {
             Self::VillageLibrary => VILLAGE_LIBRARY,
             Self::DesertTemple => DESERT_TEMPLE,
             Self::Dungeon => DUNGEON,
+            Self::AncientCity => ANCIENT_CITY,
+            Self::TrialChambers => TRIAL_CHAMBERS,
+            Self::TrailRuins => TRAIL_RUINS,
+            Self::Bastion => BASTION,
+            Self::RuinedPortal => RUINED_PORTAL,
+            Self::JungleTemple => JUNGLE_TEMPLE,
+            Self::UnderwaterRuin => UNDERWATER_RUIN,
+            Self::WoodlandMansion => WOODLAND_MANSION,
         }
     }
 
@@ -136,6 +314,14 @@ impl LootKind {
             Self::VillageLibrary => (2, 5),
             Self::DesertTemple => (2, 6),
             Self::Dungeon => (3, 7),
+            Self::AncientCity => (4, 10),
+            Self::TrialChambers => (3, 6),
+            Self::TrailRuins => (1, 3),
+            Self::Bastion => (3, 7),
+            Self::RuinedPortal => (4, 8),
+            Self::JungleTemple => (2, 6),
+            Self::UnderwaterRuin => (1, 3),
+            Self::WoodlandMansion => (2, 6),
         }
     }
 
@@ -236,6 +422,18 @@ pub fn fill_generated_chest(store: &ChestStore, pos: (i32, i32, i32)) -> bool {
     let Some(spot) = structures::chest_spot_at(pos.0, pos.1, pos.2) else {
         return false;
     };
+    fill_spot(store, pos, spot)
+}
+
+/// Like [`fill_generated_chest`] for the chests of Nether structures (bastions, ruined portals).
+pub fn fill_generated_chest_nether(store: &ChestStore, pos: (i32, i32, i32)) -> bool {
+    let Some(kind) = crate::worldgen::structure::dimstarts::nether_chest_at(pos.0, pos.1, pos.2) else {
+        return false;
+    };
+    fill_spot(store, pos, structures::ChestSpot { pos: [pos.0, pos.1, pos.2], loot: kind })
+}
+
+fn fill_spot(store: &ChestStore, pos: (i32, i32, i32), spot: structures::ChestSpot) -> bool {
     let Some(dir) = store.directory() else {
         return false;
     };
@@ -264,6 +462,14 @@ mod tests {
             LootKind::VillageLibrary,
             LootKind::DesertTemple,
             LootKind::Dungeon,
+            LootKind::AncientCity,
+            LootKind::TrialChambers,
+            LootKind::TrailRuins,
+            LootKind::Bastion,
+            LootKind::RuinedPortal,
+            LootKind::JungleTemple,
+            LootKind::UnderwaterRuin,
+            LootKind::WoodlandMansion,
         ] {
             for name in kind.item_names() {
                 assert!(resolve_item(name).is_some(), "unknown item {name}");

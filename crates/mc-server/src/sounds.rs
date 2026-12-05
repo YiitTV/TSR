@@ -517,6 +517,12 @@ pub fn mob_ambient_sound(kind: MobKind) -> Option<&'static str> {
         MobKind::Hoglin => Some("minecraft:entity.hoglin.ambient"),
         MobKind::Villager => Some("minecraft:entity.villager.ambient"),
         MobKind::Enderman => Some("minecraft:entity.enderman.ambient"),
+        MobKind::Silverfish => Some("minecraft:entity.silverfish.ambient"),
+        MobKind::Guardian => Some("minecraft:entity.guardian.ambient"),
+        MobKind::ElderGuardian => Some("minecraft:entity.elder_guardian.ambient"),
+        MobKind::Witch => Some("minecraft:entity.witch.ambient"),
+        MobKind::Vindicator => Some("minecraft:entity.vindicator.ambient"),
+        MobKind::Evoker => Some("minecraft:entity.evoker.ambient"),
     }
 }
 
@@ -539,6 +545,12 @@ pub fn mob_hurt_sound(kind: MobKind) -> &'static str {
         MobKind::Hoglin => "minecraft:entity.hoglin.hurt",
         MobKind::Villager => "minecraft:entity.villager.hurt",
         MobKind::Enderman => "minecraft:entity.enderman.hurt",
+        MobKind::Silverfish => "minecraft:entity.silverfish.hurt",
+        MobKind::Guardian => "minecraft:entity.guardian.hurt",
+        MobKind::ElderGuardian => "minecraft:entity.elder_guardian.hurt",
+        MobKind::Witch => "minecraft:entity.witch.hurt",
+        MobKind::Vindicator => "minecraft:entity.vindicator.hurt",
+        MobKind::Evoker => "minecraft:entity.evoker.hurt",
     }
 }
 
@@ -561,6 +573,12 @@ pub fn mob_death_sound(kind: MobKind) -> &'static str {
         MobKind::Hoglin => "minecraft:entity.hoglin.death",
         MobKind::Villager => "minecraft:entity.villager.death",
         MobKind::Enderman => "minecraft:entity.enderman.death",
+        MobKind::Silverfish => "minecraft:entity.silverfish.death",
+        MobKind::Guardian => "minecraft:entity.guardian.death",
+        MobKind::ElderGuardian => "minecraft:entity.elder_guardian.death",
+        MobKind::Witch => "minecraft:entity.witch.death",
+        MobKind::Vindicator => "minecraft:entity.vindicator.death",
+        MobKind::Evoker => "minecraft:entity.evoker.death",
     }
 }
 

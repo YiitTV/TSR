@@ -13,8 +13,17 @@ use crate::{blk, blocks, nether_mobs, structures};
 /// How far from a village a player must be for its villagers to be created.
 const VILLAGE_ACTIVATION_RANGE: i32 = 80;
 
+/// Chunk radius around a player in which ocean monuments get their guardians.
+const MONUMENT_ACTIVATION_CHUNKS: i32 = 8;
+
 /// `(manager address, village id)` of villages whose villagers were created.
 fn populated() -> &'static Mutex<HashSet<(usize, (i32, i32))>> {
+    static SET: OnceLock<Mutex<HashSet<(usize, (i32, i32))>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// `(manager address, bastion start chunk)` of bastions whose mobs were created.
+fn populated_bastions() -> &'static Mutex<HashSet<(usize, (i32, i32))>> {
     static SET: OnceLock<Mutex<HashSet<(usize, (i32, i32))>>> = OnceLock::new();
     SET.get_or_init(|| Mutex::new(HashSet::new()))
 }
@@ -36,7 +45,81 @@ impl EntityManager {
         if tick % 20 == 0 {
             self.populate_villages(&active);
         }
+        if tick % 20 == 10 {
+            self.populate_monuments(&active);
+        }
+        if tick % 20 == 10 && allow_monsters {
+            self.populate_structure_mobs(&active);
+        }
         self.run_dungeon_spawners(&active, allow_monsters);
+    }
+
+    /// Creates the piglins and hoglins of bastion remnants near Nether players (once per bastion
+    /// and run; mobs saved in the world are not duplicated because a populated area is skipped
+    /// when a piglin or hoglin already stands inside it).
+    pub(super) fn populate_bastions(&self, nether_players: &[crate::players::PlayerSnapshot]) {
+        let me = self as *const EntityManager as usize;
+        for player in nether_players.iter().filter(|p| p.game_mode != 3) {
+            for (id, mobs) in crate::worldgen::structure::dimstarts::bastion_mobs_near(player.x, player.z, 64.0) {
+                if mobs.is_empty() || !populated_bastions().lock().unwrap_or_else(|e| e.into_inner()).insert((me, id)) {
+                    continue;
+                }
+                let existing = {
+                    let inner = self.lock();
+                    inner
+                        .entities
+                        .values()
+                        .filter(|e| {
+                            e.dimension == Dimension::Nether
+                                && matches!(&e.kind, EntityKind::Mob(m) if matches!(m.kind, MobKind::Piglin | MobKind::Hoglin))
+                                && mobs.iter().any(|(_, at)| (e.pos[0] - at[0]).abs() < 24.0 && (e.pos[2] - at[2]).abs() < 24.0)
+                        })
+                        .count()
+                };
+                if existing > 0 {
+                    continue;
+                }
+                for (kind, at) in mobs {
+                    self.spawn_mob_in(Dimension::Nether, kind, at, true);
+                }
+            }
+        }
+    }
+
+    /// Creates the elder guardians and guardians of ocean monuments near players (once per
+    /// monument and run; guardians already saved in the world are not duplicated).
+    fn populate_monuments(&self, players: &[&crate::players::PlayerSnapshot]) {
+        use crate::worldgen::structure::monument;
+        let me = self as *const EntityManager as usize;
+        for player in players.iter().filter(|p| p.dimension == Dimension::Overworld) {
+            let (cx, cz) = ((player.x.floor() as i32).div_euclid(16), (player.z.floor() as i32).div_euclid(16));
+            for m in monument::monuments_near(cx, cz, MONUMENT_ACTIVATION_CHUNKS) {
+                if !populated().lock().unwrap_or_else(|e| e.into_inner()).insert((me, (m.chunk.0, m.chunk.1 | 0x4000_0000))) {
+                    continue;
+                }
+                let existing = {
+                    let inner = self.lock();
+                    inner
+                        .entities
+                        .values()
+                        .filter(|e| {
+                            e.dimension == Dimension::Overworld
+                                && matches!(&e.kind, EntityKind::Mob(k) if crate::sea_mobs::is_guardian(k.kind))
+                                && m.bbox.intersects_xz(e.pos[0].floor() as i32, e.pos[2].floor() as i32, e.pos[0].floor() as i32, e.pos[2].floor() as i32)
+                        })
+                        .count()
+                };
+                if existing > 0 {
+                    continue;
+                }
+                for pos in &m.elders {
+                    self.spawn_mob_in(Dimension::Overworld, MobKind::ElderGuardian, *pos, true);
+                }
+                for pos in &m.guardians {
+                    self.spawn_mob_in(Dimension::Overworld, MobKind::Guardian, *pos, true);
+                }
+            }
+        }
     }
 
     fn populate_villages(&self, players: &[&crate::players::PlayerSnapshot]) {
@@ -64,6 +147,37 @@ impl EntityManager {
                 }
                 for pos in village.villagers.iter().take(12) {
                     self.spawn_mob_in(Dimension::Overworld, MobKind::Villager, *pos, true);
+                }
+            }
+        }
+    }
+
+    /// Creates the witches and illagers that live in swamp huts and woodland mansions near players
+    /// (once per mob and run; a mob that is already standing in the structure is not duplicated).
+    fn populate_structure_mobs(&self, players: &[&crate::players::PlayerSnapshot]) {
+        static SPAWNED: OnceLock<Mutex<HashSet<(usize, &'static str, (i32, i32), usize)>>> = OnceLock::new();
+        let spawned = SPAWNED.get_or_init(|| Mutex::new(HashSet::new()));
+        let me = self as *const EntityManager as usize;
+        for player in players {
+            for (structure, chunk, index, name, pos) in
+                structures::structure_mobs_near(player.x.floor() as i32, player.z.floor() as i32, VILLAGE_ACTIVATION_RANGE)
+            {
+                let Some(kind) = crate::illager_mobs::kind_of(name) else { continue };
+                if !spawned.lock().unwrap_or_else(|e| e.into_inner()).insert((me, structure, chunk, index)) {
+                    continue;
+                }
+                let exists = {
+                    let inner = self.lock();
+                    inner.entities.values().any(|e| {
+                        e.dimension == Dimension::Overworld
+                            && matches!(&e.kind, EntityKind::Mob(m) if m.kind == kind)
+                            && (e.pos[0] - pos[0]).abs() < 12.0
+                            && (e.pos[1] - pos[1]).abs() < 12.0
+                            && (e.pos[2] - pos[2]).abs() < 12.0
+                    })
+                };
+                if !exists {
+                    self.spawn_mob_in(Dimension::Overworld, kind, pos, true);
                 }
             }
         }

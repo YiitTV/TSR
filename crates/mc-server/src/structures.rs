@@ -98,6 +98,12 @@ pub struct Builder {
     pub chests: Vec<ChestSpot>,
     pub spawners: Vec<SpawnerSpot>,
     pub villagers: Vec<[f64; 3]>,
+    /// Mobs generated with the structure (`witch`, `vindicator`, ...).
+    pub mobs: Vec<(&'static str, [f64; 3])>,
+    /// Terrain adaptation boxes (`bury`, `encapsulate`, `beard_box`), applied before the blocks.
+    pub adapt: Vec<(structure::template::BBox, structure::data::Adapt)>,
+    /// Blocks that only replace existing non-air terrain (sculk patches).
+    soft: Vec<(i32, i32, i32, u32)>,
 }
 
 impl Builder {
@@ -146,14 +152,28 @@ impl Builder {
                 state: state as u16,
             });
         }
+        let mut soft: HashMap<(i32, i32), Vec<Put>> = HashMap::new();
+        for &(x, y, z, state) in &self.soft {
+            if (MIN_Y..MIN_Y + WORLD_HEIGHT as i32).contains(&y) {
+                soft.entry((x.div_euclid(16), z.div_euclid(16))).or_default().push(Put {
+                    lx: x.rem_euclid(16) as u8,
+                    lz: z.rem_euclid(16) as u8,
+                    y: y as i16,
+                    state: state as u16,
+                });
+            }
+        }
         Structure {
             kind,
             min,
             max,
             chunks,
+            soft,
+            adapt: self.adapt,
             chests: self.chests,
             spawners: self.spawners,
             villagers: self.villagers,
+            mobs: self.mobs,
         }
     }
 }
@@ -164,16 +184,41 @@ pub struct Structure {
     pub min: [i32; 3],
     pub max: [i32; 3],
     chunks: HashMap<(i32, i32), Vec<Put>>,
+    soft: HashMap<(i32, i32), Vec<Put>>,
+    adapt: Vec<(structure::template::BBox, structure::data::Adapt)>,
     pub chests: Vec<ChestSpot>,
     pub spawners: Vec<SpawnerSpot>,
     /// Feet positions where villagers live.
     pub villagers: Vec<[f64; 3]>,
+    /// Mobs that live in the structure (spawned once per structure by the entity manager).
+    pub mobs: Vec<(&'static str, [f64; 3])>,
 }
 
 impl Structure {
     /// Writes the placements of chunk `(chunk_x, chunk_z)` into its block data
     /// (`index = ((y - MIN_Y) << 8) | (z << 4) | x`).
     pub fn apply(&self, data: &mut [u16], chunk_x: i32, chunk_z: i32) {
+        if !self.adapt.is_empty() {
+            structure::adapt::apply(
+                &self.adapt,
+                chunk_x,
+                chunk_z,
+                MIN_Y,
+                MIN_Y + WORLD_HEIGHT as i32,
+                data,
+                &|lx, y, lz| (((y - MIN_Y) as usize) << 8) | (lz << 4) | lx,
+                &|x, z| terrain::column(x, z).height,
+                &|y| if y < 0 { blocks::DEEPSLATE as u16 } else { blocks::STONE as u16 },
+            );
+        }
+        if let Some(puts) = self.soft.get(&(chunk_x, chunk_z)) {
+            for put in puts {
+                let at = (((i32::from(put.y) - MIN_Y) as usize) << 8) | (usize::from(put.lz) << 4) | usize::from(put.lx);
+                if data[at] != blocks::AIR as u16 {
+                    data[at] = put.state;
+                }
+            }
+        }
         if let Some(puts) = self.chunks.get(&(chunk_x, chunk_z)) {
             for put in puts {
                 let at = (((i32::from(put.y) - MIN_Y) as usize) << 8) | (usize::from(put.lz) << 4) | usize::from(put.lx);
@@ -183,7 +228,7 @@ impl Structure {
     }
 
     pub fn touches_chunk(&self, chunk_x: i32, chunk_z: i32) -> bool {
-        self.chunks.contains_key(&(chunk_x, chunk_z))
+        self.chunks.contains_key(&(chunk_x, chunk_z)) || self.soft.contains_key(&(chunk_x, chunk_z)) || !self.adapt.is_empty()
     }
 
     pub fn placement_count(&self) -> usize {
@@ -244,15 +289,13 @@ fn converted(start: &Arc<Start>) -> Option<Arc<Structure>> {
                 b.chests.push(ChestSpot { pos: *pos, loot: structure_place::loot_kind(table) });
             }
             b.villagers.extend(placed.villagers.iter().copied());
+            b.mobs.extend(placed.mobs.iter().copied());
+            b.adapt.extend(placed.adapt.iter().copied());
+            for &(x, y, z, state) in &placed.soft {
+                b.soft.push((x, y, z, state));
+            }
             let kind = if start.structure.starts_with("village") { StructureKind::Village } else { StructureKind::DesertTemple };
             Some(Arc::new(b.finish(kind)))
-        }
-        Body::DesertPyramid => {
-            let (cx, cz) = (start.chunk.0 * 16 + 8, start.chunk.1 * 16 + 8);
-            let mut rng = Rng::new(STRUCTURE_SEED ^ 0x7E4D, start.chunk.0, start.chunk.1);
-            let mut b = Builder::default();
-            build_temple(&mut b, cx, cz, &mut rng);
-            Some(Arc::new(b.finish(StructureKind::DesertTemple)))
         }
         Body::Mineshaft(_) => None,
     };
@@ -313,8 +356,27 @@ pub fn chest_spot_at(x: i32, y: i32, z: i32) -> Option<ChestSpot> {
     }) {
         return Some(spot);
     }
+    if let Some(spot) = crate::stronghold::chest_spot_at(x, y, z) {
+        return Some(spot);
+    }
     // Chests of the vanilla `monster_room` feature.
     crate::worldgen::features::overworld::decorator().chests_in_chunk(cx, cz).into_iter().find(|c| c.pos == [x, y, z])
+}
+
+/// Mobs generated with structures (witch huts, mansions) within `range` blocks of `(x, z)`:
+/// `(structure, start chunk, index, mob name, feet position)`.
+pub fn structure_mobs_near(x: i32, z: i32, range: i32) -> Vec<(&'static str, (i32, i32), usize, &'static str, [f64; 3])> {
+    let (cx, cz) = (x.div_euclid(16), z.div_euclid(16));
+    let mut out = Vec::new();
+    for start in structure::starts_near(cx, cz, structure::START_RADIUS).iter() {
+        let Body::Blocks(placed) = &start.body else { continue };
+        for (i, (name, pos)) in placed.mobs.iter().enumerate() {
+            if (pos[0] - f64::from(x)).abs() <= f64::from(range) && (pos[2] - f64::from(z)).abs() <= f64::from(range) {
+                out.push((start.structure, start.chunk, i, *name, *pos));
+            }
+        }
+    }
+    out
 }
 
 /// Villages within `range` blocks (horizontally) of `(x, z)`.
@@ -352,6 +414,7 @@ pub fn spawners_near(x: f64, z: f64, range: f64) -> Vec<SpawnerSpot> {
             out.extend(crate::worldgen::features::overworld::decorator().spawners_in_chunk(cx + dx, cz + dz));
         }
     }
+    out.extend(crate::stronghold::spawners_near(x, z, range));
     for start in structure::starts_near(cx, cz, structure::START_RADIUS).iter() {
         if let Body::Mineshaft(m) = &start.body {
             for pos in &m.spawners {
@@ -397,98 +460,6 @@ pub fn flatness(x: i32, z: i32, radius: i32) -> Option<i32> {
     Some(hi - lo)
 }
 
-// ---------------------------------------------------------------- desert temple
-
-/// Pyramid centered on `(cx, cz)`; entrance on the south face.
-fn build_temple(b: &mut Builder, cx: i32, cz: i32, rng: &mut Rng) {
-    let sandstone = blocks::SANDSTONE;
-    let cut = blk!("cut_sandstone");
-    let chiseled = blk!("chiseled_sandstone");
-    let orange = blk!("orange_terracotta");
-    let blue = blk!("blue_terracotta");
-    let mut y0 = i32::MAX;
-    for dz in -10..=10 {
-        for dx in -10..=10 {
-            y0 = y0.min(ground(cx + dx, cz + dz));
-        }
-    }
-    // The pyramid sits on its lowest ground point.
-    let base = y0.max(terrain::SEA_LEVEL);
-    // Foundation down to the terrain below plus the hidden chamber.
-    for dz in -10..=10 {
-        for dx in -10..=10 {
-            let column_ground = ground(cx + dx, cz + dz);
-            if column_ground < base {
-                b.fill(cx + dx, column_ground, cz + dz, cx + dx, base, cz + dz, sandstone);
-            }
-        }
-    }
-    // Clear everything above the floor so trees and dunes disappear.
-    b.fill(cx - 10, base + 1, cz - 10, cx + 10, base + 14, cz + 10, blocks::AIR);
-    // Stepped pyramid: layer k is a square of half-width 10 - k.
-    for k in 0..=10 {
-        let half = 10 - k;
-        let y = base + k;
-        let material = if k % 4 == 3 { cut } else { sandstone };
-        b.fill(cx - half, y, cz - half, cx + half, y, cz + half, material);
-        if k >= 1 {
-            // Hollow the inside of each layer for the main room.
-        }
-    }
-    // Decorative band of chiseled blocks and corner towers.
-    for &(sx, sz) in &[(-1, -1), (1, -1), (-1, 1), (1, 1)] {
-        let tx = cx + sx * 9;
-        let tz = cz + sz * 9;
-        b.fill(tx - 1, base + 1, tz - 1, tx + 1, base + 6, tz + 1, sandstone);
-        b.set(tx, base + 7, tz, chiseled);
-        b.set(tx + 1, base + 7, tz, cut);
-        b.set(tx - 1, base + 7, tz, cut);
-        b.set(tx, base + 7, tz + 1, cut);
-        b.set(tx, base + 7, tz - 1, cut);
-    }
-    for dx in -10..=10 {
-        for &dz in &[-10, 10] {
-            if (dx + 10) % 3 == 1 {
-                b.set(cx + dx, base + 1, cz + dz, chiseled);
-            }
-        }
-    }
-    // Main room 9x9 (interior), 5 high.
-    b.fill(cx - 4, base + 1, cz - 4, cx + 4, base + 5, cz + 4, blocks::AIR);
-    // Floor pattern: orange terracotta ring around a blue center cross.
-    b.fill(cx - 4, base, cz - 4, cx + 4, base, cz + 4, cut);
-    for d in -3_i32..=3 {
-        for e in -3_i32..=3 {
-            if (d.abs() + e.abs()) % 2 == 0 {
-                b.set(cx + d, base, cz + e, orange);
-            }
-        }
-    }
-    b.set(cx, base, cz, blue);
-    // Entrance tunnel (south side).
-    b.fill(cx - 1, base + 1, cz + 5, cx + 1, base + 3, cz + 10, blocks::AIR);
-    b.fill(cx - 1, base, cz + 5, cx + 1, base, cz + 10, cut);
-    // Pillars in the room.
-    for &(px, pz) in &[(-3, -3), (3, -3), (-3, 3), (3, 3)] {
-        b.fill(cx + px, base + 1, cz + pz, cx + px, base + 4, cz + pz, chiseled);
-    }
-    // Hidden chamber: shaft below the blue block, 5x5 room with the trap.
-    let floor = base - 9;
-    b.fill(cx - 3, floor - 2, cz - 3, cx + 3, base - 1, cz + 3, sandstone);
-    b.fill(cx - 2, floor + 1, cz - 2, cx + 2, floor + 3, cz + 2, blocks::AIR);
-    b.fill(cx, floor + 4, cz, cx, base - 1, cz, blocks::AIR);
-    // TNT 3x3 below the plate, pressure plate at floor level.
-    b.fill(cx - 1, floor - 1, cz - 1, cx + 1, floor - 1, cz + 1, blk!("tnt"));
-    b.fill(cx - 2, floor, cz - 2, cx + 2, floor, cz + 2, sandstone);
-    b.set(cx, floor, cz, blk!("stone_pressure_plate"));
-    // Four loot chests at the middle of each chamber wall.
-    b.chest([cx, floor + 1, cz - 2], "south", LootKind::DesertTemple);
-    b.chest([cx, floor + 1, cz + 2], "north", LootKind::DesertTemple);
-    b.chest([cx - 2, floor + 1, cz], "east", LootKind::DesertTemple);
-    b.chest([cx + 2, floor + 1, cz], "west", LootKind::DesertTemple);
-    let _ = rng;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -514,6 +485,83 @@ mod tests {
         let mut data = vec![0_u16; WORLD_HEIGHT * 256];
         s.apply(&mut data, -1, 0);
         assert_eq!(data[((70 - MIN_Y) as usize) << 8 | 15], 5);
+    }
+
+    #[test]
+    fn legacy_structures_generate_on_real_terrain_and_clip_per_chunk() {
+        let want = ["desert_pyramid", "swamp_hut", "jungle_pyramid", "ocean_ruin_cold", "ocean_ruin_warm", "mansion"];
+        // Candidate start chunks: the potential chunk of every placement cell around the origin.
+        let seed = structure::world_seed();
+        let mut candidates: Vec<(i32, i32)> = Vec::new();
+        for name in ["desert_pyramids", "swamp_huts", "jungle_temples"] {
+            let p = &structure::data::set(name).unwrap().placement;
+            for gz in -12..12 {
+                for gx in -12..12 {
+                    candidates.push(structure::potential_chunk(seed, p, gx, gz));
+                }
+            }
+        }
+        for set in &structure::extra::SETS {
+            let n = if set.name == "ocean_ruins" { 16 } else { 10 };
+            for gz in -n..n {
+                for gx in -n..n {
+                    candidates.push(structure::extra::potential_chunk(seed, set, gx, gz));
+                }
+            }
+        }
+        let mut found: HashMap<&str, usize> = HashMap::new();
+        for (cx, cz) in candidates {
+            for start in structure::starts_near(cx, cz, 0).iter() {
+                if !want.contains(&start.structure) || start.chunk != (cx, cz) {
+                    continue;
+                }
+                let n = found.entry(start.structure).or_default();
+                if *n >= 2 {
+                    continue;
+                }
+                *n += 1;
+                let Body::Blocks(p) = &start.body else { panic!("blocks body") };
+                assert!(p.puts.len() > 10, "{} has {} blocks", start.structure, p.puts.len());
+                let s = converted(start).expect("converted");
+                // Chunk clipping: every placement lands in exactly one chunk bucket.
+                let in_world = p.puts.iter().filter(|q| (MIN_Y..MIN_Y + WORLD_HEIGHT as i32).contains(&q.1)).count();
+                assert_eq!(s.placement_count(), in_world, "{}", start.structure);
+                // Deterministic: regenerating gives the identical block list.
+                let (b, pb) = match start.structure {
+                    "desert_pyramid" | "swamp_hut" | "jungle_pyramid" => {
+                        let kind = if start.structure == "jungle_pyramid" { "jungle_temple" } else { start.structure };
+                        structure::extra::scattered(kind, cx, cz).unwrap()
+                    }
+                    _ => (start.bbox, structure_place::Placed::default()),
+                };
+                if !pb.puts.is_empty() {
+                    assert_eq!(p.puts, pb.puts);
+                    assert_eq!(start.bbox, b);
+                }
+                if start.structure == "desert_pyramid" {
+                    assert_eq!(p.chests.len(), 4);
+                    assert!(p.puts.iter().any(|b| b.3 == blk!("tnt")));
+                    assert!(p.chests.iter().all(|c| loot_kind_is(&c.1, LootKind::DesertTemple)));
+                }
+                if start.structure == "swamp_hut" {
+                    assert!(p.mobs.iter().any(|m| m.0 == "witch"));
+                }
+                if start.structure == "mansion" {
+                    assert!(p.chests.iter().all(|c| structure_place::loot_kind(&c.1) == LootKind::WoodlandMansion));
+                    assert!(start.bbox.max[1] - start.bbox.min[1] >= 28);
+                }
+                if start.structure.starts_with("ocean_ruin") {
+                    assert!(terrain::biome_at(cx * 16 + 8, cz * 16 + 8).is_ocean());
+                }
+            }
+        }
+        println!("legacy structures found: {found:?}");
+        assert!(found.get("desert_pyramid").copied().unwrap_or(0) > 0, "no desert pyramid: {found:?}");
+        assert!(found.get("ocean_ruin_cold").copied().unwrap_or(0) + found.get("ocean_ruin_warm").copied().unwrap_or(0) > 0, "no ocean ruin: {found:?}");
+    }
+
+    fn loot_kind_is(table: &str, kind: LootKind) -> bool {
+        structure_place::loot_kind(table) == kind
     }
 
     #[test]

@@ -1772,6 +1772,32 @@ impl EntityManager {
                         for launch in std::mem::take(&mut mob.nether.launches) {
                             fireball_launches.push((dim, launch));
                         }
+                        if let Some(meta) = crate::sea_mobs::take_metadata_update(entity.id, mob) {
+                            for viewer in &entity.viewers {
+                                self.players.send_to_entity(
+                                    *viewer,
+                                    Packet::new(play::SERVER_ENTITY_METADATA_ID, meta.clone()),
+                                );
+                            }
+                        }
+                        for pid in crate::sea_mobs::elder_curse_targets(mob, entity.id, entity.pos, dim_players) {
+                            self.players.send_command(
+                                pid,
+                                crate::players::PlayerCommand::Effect(crate::effects::EffectCommand::Give {
+                                    effect: crate::effects::EffectType::MiningFatigue,
+                                    duration_ticks: crate::sea_mobs::CURSE_DURATION_TICKS,
+                                    amplifier: crate::sea_mobs::CURSE_AMPLIFIER,
+                                    hide_particles: false,
+                                }),
+                            );
+                            self.players.send_to_entity(
+                                pid,
+                                Packet::new(
+                                    play::SERVER_GAME_EVENT_ID,
+                                    play::encode_game_event(crate::sea_mobs::GAME_EVENT_ELDER_GUARDIAN, 1.0),
+                                ),
+                            );
+                        }
                         if let Some(meta) = nether_mobs::take_metadata_update(entity.id, mob) {
                             for viewer in &entity.viewers {
                                 self.players.send_to_entity(
@@ -1814,6 +1840,8 @@ impl EntityManager {
                                     | MobKind::ZombifiedPiglin
                                     | MobKind::WitherSkeleton
                                     | MobKind::Piglin
+                                    | MobKind::Vindicator
+                                    | MobKind::Evoker
                             ) {
                                 let swing = play::encode_entity_animation(entity.id, 0);
                                 for viewer in &entity.viewers {
@@ -1830,7 +1858,23 @@ impl EntityManager {
                         }
                         let hw = mob.half_width();
                         let h = mob.height();
-                        entity.blocked_horizontally = if nether_ext::flies(mob.kind) {
+                        entity.blocked_horizontally = if crate::sea_mobs::swims(mob.kind) {
+                            // Swimmers fly inside water: anything that is not water blocks them.
+                            let in_water = |x: i32, y: i32, z: i32| {
+                                solid(x, y, z)
+                                    || !world.block_state_sync_in(dim, x, y, z).is_ok_and(crate::blocks::is_water_state)
+                            };
+                            nether_ext::step_flying_physics(
+                                &mut entity.pos,
+                                &mut entity.vel,
+                                &mut entity.on_ground,
+                                outcome.desired_move,
+                                mob.nether.fly_dy,
+                                mob.half_width(),
+                                mob.height(),
+                                &in_water,
+                            )
+                        } else if nether_ext::flies(mob.kind) {
                             nether_ext::step_flying_physics(
                                 &mut entity.pos,
                                 &mut entity.vel,
@@ -2244,6 +2288,14 @@ impl EntityManager {
             );
         }
         for (dim, shot) in ranged_shots {
+            if let Some(potion) = crate::illager_mobs::shot_potion(&shot) {
+                // Witch: a thrown splash potion.
+                sounds::play_at_in(&self.players, dim, "minecraft:entity.witch.throw", sounds::SoundCategory::Hostile, shot.origin, 1.0, 1.0, None);
+                let mut proj = ProjectileState::thrown(ProjectileKind::SplashPotion, shot.shooter_id, shot.shooter_name, false);
+                proj.potion = potion;
+                self.spawn_projectile_in(dim, proj, shot.origin, shot.vel);
+                continue;
+            }
             let r: f32 = rand::Rng::gen_range(&mut rand::thread_rng(), 0.0..1.0);
             let pitch = 1.0 / (r * 0.4 + 0.8);
             sounds::play_at_in(
@@ -2494,6 +2546,9 @@ impl EntityManager {
         );
         // Nether mobs: natural spawning and blaze spawners only run for Nether players.
         if !nether_players.is_empty() {
+            if now % 20 == 0 {
+                self.populate_bastions(&nether_players);
+            }
             let do_spawning = level.rules.do_mob_spawning();
             let nether_spawns = nether_mobs::plan_nether_spawns(
                 now,

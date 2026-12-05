@@ -41,6 +41,7 @@ fn generate_blocks(chunk_x: i32, chunk_z: i32) -> ChunkBlocks {
     let mut data = crate::worldgen::dim::nether().base_chunk(chunk_x, chunk_z).blocks.clone();
     crate::worldgen::dim_features::apply(&mut data, chunk_x, chunk_z);
     crate::nether_fortress::apply_to_chunk(&mut data, chunk_x, chunk_z);
+    crate::worldgen::structure::dimstarts::apply_to_chunk(&mut data, chunk_x, chunk_z);
     data
 }
 

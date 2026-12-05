@@ -49,6 +49,8 @@ mod players;
 mod chunkgen;
 mod server;
 mod sounds;
+mod sea_mobs;
+mod illager_mobs;
 mod stronghold;
 mod survival;
 mod vitals;

@@ -7,16 +7,32 @@
 //! [`starts_near`] is the entry point: all structure starts whose placement chunk lies near a
 //! chunk (cached). Chunk generation clips them (see `crate::structures`).
 //!
-//! Not implemented: ocean monuments, woodland mansions, ancient cities, trail ruins, trial chambers,
-//! ocean ruins, ruined portals, jungle temples, swamp huts, buried treasure (the stronghold keeps
+//! Legacy ports in `temples` (desert pyramid, jungle temple, swamp hut), `ocean_ruins` and `mansion`;
+//! their sets live in `extra`. Not implemented: ancient cities, trail ruins, trial chambers,
+//! ruined portals, buried treasure (the stronghold keeps
 //! its own simplified layout in `crate::stronghold`).
 
+pub mod adapt;
+pub mod canvas;
 pub mod data;
+pub mod dimstarts;
+pub mod env;
+pub mod extra;
 pub mod jigsaw;
+pub mod legacy;
+pub mod mansion;
 pub mod mineshaft;
+pub mod monument;
 pub mod nbt;
+pub mod ocean_ruins;
 pub mod place;
+pub mod portal;
+pub mod proc_special;
+pub mod stronghold_pieces;
 pub mod template;
+#[cfg(test)]
+mod wave7_tests;
+pub mod temples;
 
 use std::{
     collections::HashMap,
@@ -137,8 +153,6 @@ fn ocean_floor(x: i32, z: i32) -> i32 {
 pub enum Body {
     Blocks(Placed),
     Mineshaft(mineshaft::Mineshaft),
-    /// Desert pyramid: built by the legacy builder in `crate::structures`.
-    DesertPyramid,
 }
 
 pub struct Start {
@@ -154,48 +168,96 @@ fn biome_ok(def: &StructureDef, x: i32, z: i32) -> bool {
 }
 
 fn jigsaw_start(def: &'static StructureDef, cx: i32, cz: i32) -> Option<(BBox, Placed)> {
-    let ground = TerrainGround;
+    jigsaw_start_env(&env::OverworldEnv, def, cx, cz)
+}
+
+/// Assembles and places a jigsaw structure in the dimension described by `env`: pool aliases,
+/// `start_jigsaw_name`, start height, dimension padding, vertical distance, waterlogging and the
+/// terrain adaptation modes (`beard_thin` here, the others when the chunk is written, see [`adapt`]).
+pub fn jigsaw_start_env(env: &dyn env::Env, def: &'static StructureDef, cx: i32, cz: i32) -> Option<(BBox, Placed)> {
+    let start_y = match def.start_height {
+        data::StartHeight::Absolute(y) => y,
+        data::StartHeight::Uniform(..) => 0,
+    };
     let params = jigsaw::Params {
         start_pool: &def.start_pool,
         max_depth: def.size,
         expansion_hack: def.expansion_hack,
         project_start: def.project_to_heightmap,
         max_distance: def.max_distance,
-        start_pos: [cx * 16, 0, cz * 16],
-        min_y: terrain::MIN_Y,
-        max_y: terrain::MIN_Y + terrain::WORLD_HEIGHT as i32,
+        start_pos: [cx * 16, start_y, cz * 16],
+        min_y: env.min_y(),
+        max_y: env.max_y(),
     };
-    let pieces = jigsaw::assemble(
+    let mut aliases = HashMap::new();
+    if !def.aliases.is_empty() {
+        let mut rng = JRandom::large_feature_seed(world_seed() ^ 0x414c_4941, cx, cz);
+        data::Alias::resolve(&def.aliases, &mut rng, &mut aliases);
+    }
+    let ext = jigsaw::Ext {
+        aliases: (!aliases.is_empty()).then_some(&aliases),
+        start_jigsaw: def.start_jigsaw.as_deref(),
+        vertical: def.max_distance_vertical,
+        pad_bottom: def.padding.0,
+        pad_top: def.padding.1,
+        uniform_height: match def.start_height {
+            data::StartHeight::Uniform(a, b) => Some((a, b)),
+            data::StartHeight::Absolute(_) => None,
+        },
+    };
+    let surface_check = def.project_to_heightmap;
+    let pieces = jigsaw::assemble_ext(
         &params,
+        &ext,
         world_seed(),
         cx,
         cz,
-        &|x, z| ground.free_height(x, z),
-        &|x, _y, z| biome_ok(def, x, z),
+        &|x, z| env.free_height(x, z),
+        &|x, y, z| {
+            let biome = if surface_check { env.surface_biome(x, z) } else { env.biome_at(x, y, z) };
+            def.biomes.contains(biome)
+        },
     )?;
+    let place_ext = place::PlaceExt { waterlog: !def.ignore_waterlogging };
     let mut placed = Placed::default();
     let mut bbox = pieces[0].bbox;
     for piece in &pieces {
         bbox.encapsulate(piece.bbox.min);
         bbox.encapsulate(piece.bbox.max);
-        place::place_piece(piece, &ground, &mut placed);
+        place::place_piece_ext(piece, &place_ext, env, &mut placed);
     }
-    // `beard_thin` approximation: fill the gap between the terrain and rigid pieces.
-    let mut beard: Vec<(i32, i32, i32, u32)> = Vec::new();
-    for piece in pieces.iter().filter(|p| p.rigid) {
-        let floor = piece.bbox.min[1];
-        for x in piece.bbox.min[0]..=piece.bbox.max[0] {
-            for z in piece.bbox.min[2]..=piece.bbox.max[2] {
-                let h = terrain::column(x, z).height;
-                let top = (floor - 1).min(h + 8);
-                for y in (h + 1)..=top {
-                    beard.push((x, y, z, blocks::DIRT));
+    match def.adaptation {
+        data::Adapt::BeardThin => {
+            // `beard_thin` approximation: fill the gap between the terrain and rigid pieces.
+            let mut beard: Vec<(i32, i32, i32, u32)> = Vec::new();
+            for piece in pieces.iter().filter(|p| p.rigid) {
+                let floor = piece.bbox.min[1];
+                for x in piece.bbox.min[0]..=piece.bbox.max[0] {
+                    for z in piece.bbox.min[2]..=piece.bbox.max[2] {
+                        let h = env.ocean_floor(x, z) - 1;
+                        let top = (floor - 1).min(h + 8);
+                        for y in (h + 1)..=top {
+                            beard.push((x, y, z, blocks::DIRT));
+                        }
+                    }
                 }
             }
+            beard.append(&mut placed.puts);
+            placed.puts = beard;
+        }
+        data::Adapt::None => {}
+        mode => {
+            for piece in pieces.iter().filter(|p| p.rigid) {
+                placed.adapt.push((piece.bbox, mode));
+            }
+            // Pieces may extend the structure box by the adaptation reach.
+            bbox.min = [bbox.min[0] - 4, bbox.min[1] - 6, bbox.min[2] - 4];
+            bbox.max = [bbox.max[0] + 4, bbox.max[1] + 4, bbox.max[2] + 4];
         }
     }
-    beard.append(&mut placed.puts);
-    placed.puts = beard;
+    if def.name == "bastion_remnant" {
+        dimstarts::add_bastion_mobs(&pieces, &mut placed, cx, cz);
+    }
     Some((bbox, placed))
 }
 
@@ -339,6 +401,10 @@ fn generate(set: &'static SetDef, def: &'static StructureDef, cx: i32, cz: i32) 
             let (b, p) = jigsaw_start(def, cx, cz)?;
             (b, Body::Blocks(p))
         }
+        "ruined_portal" => {
+            let (b, p, _) = portal::start(&env::OverworldEnv, def, world_seed(), cx, cz)?;
+            (b, Body::Blocks(p))
+        }
         "mineshaft" => {
             if !biome_ok(def, cx * 16 + 8, cz * 16 + 8) {
                 return None;
@@ -368,12 +434,12 @@ fn generate(set: &'static SetDef, def: &'static StructureDef, cx: i32, cz: i32) 
             let (b, p) = shipwreck_start(def, cx, cz)?;
             (b, Body::Blocks(p))
         }
-        "desert_pyramid" => {
+        "desert_pyramid" | "jungle_temple" | "swamp_hut" => {
             if !biome_ok(def, cx * 16 + 8, cz * 16 + 8) {
                 return None;
             }
-            let (x, z) = (cx * 16 + 8, cz * 16 + 8);
-            (BBox { min: [x - 12, terrain::MIN_Y, z - 12], max: [x + 12, terrain::MIN_Y + 300, z + 12] }, Body::DesertPyramid)
+            let (b, p) = extra::scattered(def.kind.as_str(), cx, cz)?;
+            (b, Body::Blocks(p))
         }
         _ => return None,
     };
@@ -430,6 +496,10 @@ fn starts_near_uncached(cx: i32, cz: i32, radius: i32) -> Arc<Vec<Arc<Start>>> {
     let seed = world_seed();
     let mut out = Vec::new();
     for set in &data::data().sets {
+        // Bastions are placed by the Nether generator (`dimstarts`).
+        if set.name == "nether_complexes" {
+            continue;
+        }
         let p = &set.placement;
         for gz in cell_of(cz - radius, p.spacing)..=cell_of(cz + radius, p.spacing) {
             for gx in cell_of(cx - radius, p.spacing)..=cell_of(cx + radius, p.spacing) {
@@ -443,6 +513,7 @@ fn starts_near_uncached(cx: i32, cz: i32, radius: i32) -> Arc<Vec<Arc<Start>>> {
             }
         }
     }
+    out.extend(extra::starts_near(cx, cz, radius));
     Arc::new(out)
 }
 
@@ -524,7 +595,6 @@ mod survey {
                         let n = match &s.body {
                             Body::Blocks(p) => p.puts.len(),
                             Body::Mineshaft(m) => m.pieces.len(),
-                            Body::DesertPyramid => 0,
                         };
                         let e = counts.entry(s.structure).or_default();
                         e.0 += 1;

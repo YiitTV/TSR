@@ -122,6 +122,14 @@ pub enum MobKind {
     Villager,
     // End mobs (see `end_mobs`).
     Enderman,
+    // Stronghold / ocean monument mobs (see `sea_mobs`).
+    Silverfish,
+    Guardian,
+    ElderGuardian,
+    // Swamp hut / woodland mansion mobs (see `illager_mobs`).
+    Witch,
+    Vindicator,
+    Evoker,
 }
 
 impl MobKind {
@@ -143,6 +151,12 @@ impl MobKind {
         MobKind::Hoglin,
         MobKind::Villager,
         MobKind::Enderman,
+        MobKind::Silverfish,
+        MobKind::Guardian,
+        MobKind::ElderGuardian,
+        MobKind::Witch,
+        MobKind::Vindicator,
+        MobKind::Evoker,
     ];
 
     pub const PASSIVE: &'static [MobKind] = &[
@@ -181,6 +195,12 @@ impl MobKind {
             "hoglin" => Some(Self::Hoglin),
             "villager" => Some(Self::Villager),
             "enderman" => Some(Self::Enderman),
+            "silverfish" => Some(Self::Silverfish),
+            "guardian" => Some(Self::Guardian),
+            "elder_guardian" => Some(Self::ElderGuardian),
+            "witch" => Some(Self::Witch),
+            "vindicator" => Some(Self::Vindicator),
+            "evoker" => Some(Self::Evoker),
             _ => None,
         }
     }
@@ -204,6 +224,12 @@ impl MobKind {
             Self::Hoglin => "hoglin",
             Self::Villager => "villager",
             Self::Enderman => "enderman",
+            Self::Silverfish => "silverfish",
+            Self::Guardian => "guardian",
+            Self::ElderGuardian => "elder_guardian",
+            Self::Witch => "witch",
+            Self::Vindicator => "vindicator",
+            Self::Evoker => "evoker",
         }
     }
 
@@ -226,6 +252,12 @@ impl MobKind {
             Self::Hoglin => "Hoglin",
             Self::Villager => "Villager",
             Self::Enderman => "Enderman",
+            Self::Silverfish => "Silverfish",
+            Self::Guardian => "Guardian",
+            Self::ElderGuardian => "Elder Guardian",
+            Self::Witch => "Witch",
+            Self::Vindicator => "Vindicator",
+            Self::Evoker => "Evoker",
         }
     }
 
@@ -248,12 +280,19 @@ impl MobKind {
             Self::Hoglin => nether_mobs::ENTITY_TYPE_HOGLIN,
             Self::Villager => ENTITY_TYPE_VILLAGER,
             Self::Enderman => crate::end_mobs::ENTITY_TYPE_ENDERMAN,
+            Self::Silverfish => crate::sea_mobs::ENTITY_TYPE_SILVERFISH,
+            Self::Guardian => crate::sea_mobs::ENTITY_TYPE_GUARDIAN,
+            Self::ElderGuardian => crate::sea_mobs::ENTITY_TYPE_ELDER_GUARDIAN,
+            Self::Witch => crate::illager_mobs::ENTITY_TYPE_WITCH,
+            Self::Vindicator => crate::illager_mobs::ENTITY_TYPE_VINDICATOR,
+            Self::Evoker => crate::illager_mobs::ENTITY_TYPE_EVOKER,
         }
     }
 
     /// Hitbox width from 1.21.11 `entities.json`.
     pub fn width(self) -> f64 {
         match self {
+            Self::Witch | Self::Vindicator | Self::Evoker => 0.6,
             Self::Chicken => 0.4,
             Self::Cow | Self::Pig | Self::Sheep => 0.9,
             Self::Zombie | Self::Skeleton | Self::Creeper => 0.6,
@@ -267,12 +306,16 @@ impl MobKind {
             Self::Hoglin => 1.3964844,
             Self::Villager => 0.6,
             Self::Enderman => 0.6,
+            Self::Silverfish => 0.4,
+            Self::Guardian => 0.85,
+            Self::ElderGuardian => 1.9975,
         }
     }
 
     /// Hitbox height from 1.21.11 `entities.json`.
     pub fn height(self) -> f64 {
         match self {
+            Self::Witch | Self::Vindicator | Self::Evoker => 1.95,
             Self::Chicken => 0.7,
             Self::Cow => 1.4,
             Self::Pig => 0.9,
@@ -289,6 +332,9 @@ impl MobKind {
             Self::Hoglin => 1.4,
             Self::Villager => 1.95,
             Self::Enderman => 2.9,
+            Self::Silverfish => 0.3,
+            Self::Guardian => 0.85,
+            Self::ElderGuardian => 1.9975,
         }
     }
 
@@ -298,6 +344,9 @@ impl MobKind {
 
     pub fn max_health(self) -> f32 {
         match self {
+            Self::Witch => 26.0,
+            Self::Vindicator => 24.0,
+            Self::Evoker => 24.0,
             Self::Cow | Self::Pig => 10.0,
             Self::Sheep => 8.0,
             Self::Chicken => 4.0,
@@ -311,6 +360,9 @@ impl MobKind {
             Self::Hoglin => 40.0,
             Self::Villager => 20.0,
             Self::Enderman => 40.0,
+            Self::Silverfish => 8.0,
+            Self::Guardian => 30.0,
+            Self::ElderGuardian => 80.0,
         }
     }
 
@@ -329,6 +381,12 @@ impl MobKind {
                 | Self::Piglin
                 | Self::Hoglin
                 | Self::Enderman
+                | Self::Silverfish
+                | Self::Guardian
+                | Self::ElderGuardian
+                | Self::Witch
+                | Self::Vindicator
+                | Self::Evoker
         )
     }
 
@@ -343,6 +401,9 @@ impl MobKind {
     /// Walk speed in blocks per tick.
     pub fn walk_speed(self) -> f64 {
         match self {
+            Self::Witch => 0.125,
+            Self::Vindicator => 0.175,
+            Self::Evoker => 0.15,
             Self::Cow | Self::Pig | Self::Sheep => 0.09,
             Self::Chicken => 0.10,
             Self::Zombie | Self::Creeper => 0.115,
@@ -356,6 +417,9 @@ impl MobKind {
             Self::Hoglin => 0.14,
             Self::Villager => 0.08,
             Self::Enderman => 0.15,
+            Self::Silverfish => 0.125,
+            Self::Guardian => 0.1,
+            Self::ElderGuardian => 0.08,
         }
     }
 
@@ -367,12 +431,16 @@ impl MobKind {
     /// Base melee damage on Normal difficulty.
     pub fn base_melee_damage(self) -> f32 {
         match self {
+            // Vindicator (iron axe) and a weak evoker melee stand in for illager attacks.
+            Self::Vindicator => 13.0,
+            Self::Evoker => 3.0,
             Self::Zombie => 3.0,
             Self::Skeleton | Self::Spider => 2.0,
             Self::ZombifiedPiglin | Self::Piglin => 5.0,
             Self::WitherSkeleton => 8.0,
             Self::Hoglin => 6.0,
             Self::Enderman => 7.0,
+            Self::Silverfish => 1.0,
             _ => 0.0,
         }
     }
@@ -434,6 +502,8 @@ pub struct MobState {
     pub villager: Option<Box<crate::trading::VillagerData>>,
     /// Burning state (fire blocks, lava, sunlight, fire aspect).
     pub fire: crate::fire::FireTicks,
+    /// Guardian beam / elder curse state.
+    pub sea: crate::sea_mobs::SeaMobState,
 }
 
 impl MobState {
@@ -455,6 +525,7 @@ impl MobState {
             villager: (kind == MobKind::Villager)
                 .then(|| Box::new(crate::trading::VillagerData::random(&mut rand::thread_rng()))),
             fire: Default::default(),
+            sea: Default::default(),
         }
     }
 
@@ -540,6 +611,12 @@ pub fn encode_creeper_swell_metadata(id: i32, swelling: bool) -> Vec<u8> {
 pub fn roll_loot(kind: MobKind, rng: &mut impl Rng) -> Vec<ItemStack> {
     if nether_mobs::is_nether_kind(kind) {
         return nether_mobs::roll_loot(kind, nether_mobs::DEFAULT_MAGMA_SIZE, rng);
+    }
+    if crate::sea_mobs::is_sea_mob(kind) {
+        return crate::sea_mobs::roll_loot(kind, rng);
+    }
+    if crate::illager_mobs::is_illager_kind(kind) {
+        return crate::illager_mobs::roll_loot(kind, rng);
     }
     let mut out = Vec::new();
     let mut push = |item_id: u32, min: u8, max: u8| {
@@ -721,6 +798,19 @@ pub fn step_mob_ai_with_world(
     ) {
         return outcome;
     }
+    if let Some(outcome) = crate::sea_mobs::step_sea_ai(
+        mob,
+        mob_id,
+        pos,
+        current_yaw,
+        players,
+        difficulty,
+        blocked_horizontally,
+        solid,
+        rng,
+    ) {
+        return outcome;
+    }
 
     if mob.kind.is_hostile() {
         if let Some(target) = find_hostile_target(pos, players, AGGRO_RANGE) {
@@ -730,6 +820,9 @@ pub fn step_mob_ai_with_world(
             let (yaw, pitch) = look_at(eye_from, eye_to);
             let dist = dist2(pos, target_pos).sqrt();
 
+            if mob.kind == MobKind::Witch {
+                return crate::illager_mobs::step_witch_target(mob, mob_id, pos, eye_from, target_pos, dist, yaw, pitch, difficulty, rng);
+            }
             if mob.kind == MobKind::Creeper {
                 return step_creeper_target(mob, pos, target_pos, dist, yaw, pitch);
             }

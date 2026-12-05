@@ -215,6 +215,7 @@ fn effect_color(effect: EffectType) -> u32 {
         E::Speed => 0x33_EB_FF,
         E::Slowness => 0x8B_AF_E0,
         E::Haste => 0xD9_C0_43,
+        E::MiningFatigue => 0x4A_42_17,
         E::Strength => 0xFF_C7_00,
         E::InstantHealth => 0xF8_24_23,
         E::InstantDamage => 0x43_0A_09,

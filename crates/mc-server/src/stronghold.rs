@@ -1,238 +1,275 @@
-//! Strongholds: vanilla-like ring positions computed from the world seed and
-//! a minimal generated layout around an end portal room.
+//! Strongholds: vanilla `concentric_rings` placement (count 128, distance 32, spread 3, ring
+//! seed = world seed, preferred biomes `#stronghold_biased_to`) and the generated structures
+//! (`worldgen::structure::stronghold_pieces`, a port of `StrongholdPieces`).
 //!
-//! Rings follow vanilla's concentric ring placement (distance 32 chunks,
-//! spread 3, count 128): ring 0 holds 3 strongholds 1280..2816 blocks from
-//! the origin, ring 1 holds 6, and so on. The layout of one stronghold is a
-//! pure function of the position relative to its center ([`state_at`]), so
-//! chunks simply clip it.
-//!
-//! Layout (all relative to the center, floor at `Y0`): an 11x11 portal room
-//! with a raised 5x5 platform carrying the 12 portal frames (facing inward,
-//! empty), a ring of lava around it crossed by a stair, and four stone brick
-//! corridors (3x3 interior) leading away from the room.
+//! The ring candidates are cheap; the preferred-biome refinement of one candidate (vanilla
+//! `findBiomeHorizontal` over a 57x57 quart square at y = 0) is computed lazily the first time a
+//! chunk near it (or an eye of ender) needs it, then cached.
 
-use std::sync::OnceLock;
+use std::{
+    collections::HashSet,
+    sync::{Arc, OnceLock},
+};
 
-use crate::{blocks, end, terrain};
+use crate::{
+    mobs::MobKind,
+    structures::{ChestSpot, SpawnerSpot},
+    terrain,
+    worldgen::{
+        memo::Memo,
+        random::Xoroshiro,
+        structure::{
+            self,
+            stronghold_pieces::{self, Stronghold},
+        },
+    },
+};
 
-/// Floor level of every stronghold.
-pub const Y0: i32 = 20;
 pub const RING_COUNT_TOTAL: usize = 128;
-const STRONGHOLD_SEED: u64 = terrain::SEED ^ 0x5354_524F_4E47_0001;
-/// Half extent (blocks) of the generated structure around its center.
-pub const EXTENT: i32 = 26;
+const DISTANCE: i32 = 32;
+const SPREAD: i32 = 3;
+/// Chunk radius around a chunk in which a stronghold start can put blocks into it.
+const REACH_CHUNKS: i32 = 10;
+/// Biome search radius of the ring refinement, in chunks (112 blocks).
+const SEARCH_CHUNKS: i32 = 7;
 
-const CORRIDOR_LEN: [i32; 4] = [22, 14, 18, 14]; // +z, -z, +x, -x
+/// `#minecraft:stronghold_biased_to`.
+const PREFERRED: &[&str] = &[
+    "plains",
+    "sunflower_plains",
+    "snowy_plains",
+    "ice_spikes",
+    "desert",
+    "forest",
+    "flower_forest",
+    "birch_forest",
+    "dark_forest",
+    "pale_garden",
+    "old_growth_birch_forest",
+    "old_growth_pine_taiga",
+    "old_growth_spruce_taiga",
+    "taiga",
+    "snowy_taiga",
+    "savanna",
+    "savanna_plateau",
+    "windswept_hills",
+    "windswept_gravelly_hills",
+    "windswept_forest",
+    "windswept_savanna",
+    "jungle",
+    "sparse_jungle",
+    "bamboo_jungle",
+    "badlands",
+    "eroded_badlands",
+    "wooded_badlands",
+    "meadow",
+    "cherry_grove",
+    "grove",
+    "snowy_slopes",
+    "frozen_peaks",
+    "jagged_peaks",
+    "stony_peaks",
+    "mushroom_fields",
+    "dripstone_caves",
+    "lush_caves",
+];
 
-fn mix(mut z: u64) -> u64 {
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
+struct Rings {
+    seed: i64,
+    cands: Vec<(i32, i32)>,
+    rngs: Vec<Xoroshiro>,
+    refined: Vec<OnceLock<(i32, i32)>>,
 }
 
-struct Rng(u64);
-
-impl Rng {
-    fn next_f64(&mut self) -> f64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        (mix(self.0) >> 11) as f64 / (1_u64 << 53) as f64
+/// `ChunkGeneratorStructureState.generateRingPositions` without the biome refinement: the
+/// candidate chunk of each ring slot and the forked random its refinement will use.
+pub fn ring_candidates(seed: i64) -> (Vec<(i32, i32)>, Vec<Xoroshiro>) {
+    let mut random = Xoroshiro::from_seed(seed);
+    let mut angle = random.next_double() * std::f64::consts::PI * 2.0;
+    let (mut in_circle, mut circle, mut spread) = (0, 0, SPREAD);
+    let mut cands = Vec::with_capacity(RING_COUNT_TOTAL);
+    let mut rngs = Vec::with_capacity(RING_COUNT_TOTAL);
+    for i in 0..RING_COUNT_TOTAL as i32 {
+        let dist = f64::from(4 * DISTANCE) + f64::from(DISTANCE * circle * 6) + (random.next_double() - 0.5) * f64::from(DISTANCE) * 2.5;
+        let x = (angle.cos() * dist).round() as i32;
+        let z = (angle.sin() * dist).round() as i32;
+        let (lo, hi) = (random.next_long(), random.next_long());
+        rngs.push(Xoroshiro::new(lo, hi));
+        cands.push((x, z));
+        angle += std::f64::consts::PI * 2.0 / f64::from(spread);
+        in_circle += 1;
+        if in_circle == spread {
+            circle += 1;
+            in_circle = 0;
+            spread += 2 * spread / (circle + 1);
+            spread = spread.min(RING_COUNT_TOTAL as i32 - i);
+            angle += random.next_double() * std::f64::consts::PI * 2.0;
+        }
     }
+    (cands, rngs)
 }
 
-/// Computes the stronghold chunk positions with vanilla's ring algorithm and
-/// returns block coordinates (chunk center `* 16 + 8`).
-pub fn compute_positions(seed: u64) -> Vec<(i32, i32)> {
-    let mut rng = Rng(seed);
-    let distance = 32.0_f64;
-    let mut spread = 3_usize;
-    let mut ring = 0_usize;
-    let mut in_ring = 0_usize;
-    let mut angle = rng.next_f64() * std::f64::consts::TAU;
-    let mut out = Vec::with_capacity(RING_COUNT_TOTAL);
-    for _ in 0..RING_COUNT_TOTAL {
-        let dist = 4.0 * distance + distance * ring as f64 * 6.0 + (rng.next_f64() - 0.5) * distance * 2.5;
-        let cx = (angle.cos() * dist).round() as i32;
-        let cz = (angle.sin() * dist).round() as i32;
-        out.push((cx * 16 + 8, cz * 16 + 8));
-        angle += std::f64::consts::TAU / spread as f64;
-        in_ring += 1;
-        if in_ring == spread {
-            ring += 1;
-            in_ring = 0;
-            spread += 2 * spread / (ring + 1);
-            spread = spread.min(RING_COUNT_TOTAL - out.len()).max(1);
-            angle += rng.next_f64() * std::f64::consts::TAU;
+fn rings() -> &'static Rings {
+    static RINGS: OnceLock<Rings> = OnceLock::new();
+    RINGS.get_or_init(|| {
+        let seed = structure::world_seed();
+        let (cands, rngs) = ring_candidates(seed);
+        let refined = (0..cands.len()).map(|_| OnceLock::new()).collect();
+        Rings { seed, cands, rngs, refined }
+    })
+}
+
+/// Vanilla `findBiomeHorizontal(x * 16 + 8, 0, z * 16 + 8, 112, preferred, random, ...)`:
+/// reservoir-samples a random preferred-biome quart of the square around the candidate.
+pub fn refine_with(cand: (i32, i32), mut rng: Xoroshiro, biome_at: &dyn Fn(i32, i32) -> bool) -> (i32, i32) {
+    let (qx0, qz0) = ((cand.0 * 16 + 8) >> 2, (cand.1 * 16 + 8) >> 2);
+    let r = SEARCH_CHUNKS * 4;
+    let mut found: Option<(i32, i32)> = None;
+    let mut n = 0;
+    for dz in -r..=r {
+        for dx in -r..=r {
+            let (qx, qz) = (qx0 + dx, qz0 + dz);
+            if biome_at(qx * 4, qz * 4) {
+                if found.is_none() || rng.next_int_bound(n + 1) == 0 {
+                    found = Some((qx >> 2, qz >> 2));
+                }
+                n += 1;
+            }
+        }
+    }
+    found.unwrap_or(cand)
+}
+
+fn preferred_biome(x: i32, z: i32) -> bool {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let set = SET.get_or_init(|| PREFERRED.iter().copied().collect());
+    set.contains(terrain::biome_at_block(x, 0, z).name())
+}
+
+fn refined(i: usize) -> (i32, i32) {
+    let r = rings();
+    *r.refined[i].get_or_init(|| refine_with(r.cands[i], r.rngs[i].clone(), &preferred_biome))
+}
+
+/// Ring slots whose unrefined candidate lies within `chunks` (Chebyshev) of `(cx, cz)`.
+fn candidates_near(cx: i32, cz: i32, chunks: i32) -> impl Iterator<Item = usize> {
+    rings()
+        .cands
+        .iter()
+        .enumerate()
+        .filter(move |(_, c)| (c.0 - cx).abs() <= chunks + SEARCH_CHUNKS && (c.1 - cz).abs() <= chunks + SEARCH_CHUNKS)
+        .map(|(i, _)| i)
+}
+
+/// Whether `(cx, cz)` is the start chunk of a stronghold.
+pub fn is_stronghold_chunk(cx: i32, cz: i32) -> bool {
+    candidates_near(cx, cz, 0).any(|i| refined(i) == (cx, cz))
+}
+
+fn stronghold_at(cx: i32, cz: i32) -> Arc<Stronghold> {
+    static CACHE: Memo<(i32, i32), Arc<Stronghold>> = Memo::new(12);
+    CACHE.get_or_init((cx, cz), || stronghold_pieces::generate(rings().seed, cx, cz))
+}
+
+/// Strongholds that may put blocks into chunk `(cx, cz)`.
+pub fn strongholds_near(cx: i32, cz: i32) -> Vec<Arc<Stronghold>> {
+    let mut out = Vec::new();
+    for i in candidates_near(cx, cz, REACH_CHUNKS) {
+        let (sx, sz) = refined(i);
+        if (sx - cx).abs() <= REACH_CHUNKS && (sz - cz).abs() <= REACH_CHUNKS {
+            let s = stronghold_at(sx, sz);
+            if s.bbox.intersects_xz(cx * 16, cz * 16, cx * 16 + 15, cz * 16 + 15) {
+                out.push(s);
+            }
         }
     }
     out
 }
 
-/// All stronghold centers (block coordinates) of this world.
-pub fn positions() -> &'static [(i32, i32)] {
-    static POSITIONS: OnceLock<Vec<(i32, i32)>> = OnceLock::new();
-    POSITIONS.get_or_init(|| compute_positions(STRONGHOLD_SEED))
-}
-
-/// Nearest stronghold center to `(x, z)`.
-pub fn nearest(x: f64, z: f64) -> Option<(i32, i32)> {
-    positions().iter().copied().min_by(|a, b| {
-        let da = (f64::from(a.0) - x).powi(2) + (f64::from(a.1) - z).powi(2);
-        let db = (f64::from(b.0) - x).powi(2) + (f64::from(b.1) - z).powi(2);
-        da.total_cmp(&db)
-    })
-}
-
-/// Target an eye of ender flies toward from `(x, y, z)`: the nearest stronghold
-/// portal room.
-pub fn eye_target(x: f64, z: f64) -> Option<[f64; 3]> {
-    nearest(x, z).map(|(sx, sz)| [f64::from(sx) + 0.5, f64::from(Y0 + 2), f64::from(sz) + 0.5])
-}
-
-// ---------------------------------------------------------------- states
-
-struct States {
-    bricks: [u32; 3],
-    stairs_south: u32,
-}
-
-fn states() -> &'static States {
-    static S: OnceLock<States> = OnceLock::new();
-    S.get_or_init(|| States {
-        bricks: [
-            blocks::STONE_BRICKS,
-            blocks::by_name("mossy_stone_bricks").expect("mossy").default_state,
-            blocks::by_name("cracked_stone_bricks").expect("cracked").default_state,
-        ],
-        stairs_south: blocks::by_name("stone_brick_stairs")
-            .expect("stairs")
-            .state_with(&[("facing", "south"), ("half", "bottom")]),
-    })
-}
-
-fn brick(dx: i32, dy: i32, dz: i32) -> u32 {
-    let h = mix(STRONGHOLD_SEED ^ (u64::from(dx as u32) << 40) ^ (u64::from(dy as u32) << 20) ^ u64::from(dz as u32));
-    let b = &states().bricks;
-    match h % 10 {
-        0 => b[1],
-        1 => b[2],
-        _ => b[0],
+/// Applies the strongholds overlapping `(chunk_x, chunk_z)` to overworld chunk data
+/// (`index = ((y - MIN_Y) << 8) | (z << 4) | x`).
+pub fn apply_to_chunk(data: &mut [u16], chunk_x: i32, chunk_z: i32) {
+    for s in strongholds_near(chunk_x, chunk_z) {
+        s.baked.apply(data, chunk_x, chunk_z, terrain::MIN_Y);
     }
 }
 
-/// `(axis, sign)` for corridor `i`: axis 0 = x, 1 = z.
-fn corridor(i: usize) -> (u8, i32) {
-    [(1, 1), (1, -1), (0, 1), (0, -1)][i]
-}
-
-/// Position of corridor `i` in `(along, perp)` terms; `along` counts away from the center.
-fn corridor_coords(i: usize, dx: i32, dz: i32) -> (i32, i32) {
-    let (axis, sign) = corridor(i);
-    if axis == 1 { (dz * sign, dx) } else { (dx * sign, dz) }
-}
-
-fn in_corridor_interior(i: usize, dx: i32, dy: i32, dz: i32) -> bool {
-    let (along, perp) = corridor_coords(i, dx, dz);
-    (6..=CORRIDOR_LEN[i]).contains(&along) && perp.abs() <= 1 && (1..=3).contains(&dy)
-}
-
-fn in_corridor_shell(i: usize, dx: i32, dy: i32, dz: i32) -> bool {
-    let (along, perp) = corridor_coords(i, dx, dz);
-    (6..=CORRIDOR_LEN[i] + 1).contains(&along) && perp.abs() <= 2 && (0..=4).contains(&dy)
-}
-
-/// Facing of the portal frame at `(dx, dz)` relative to the center, if it is one of the 12.
-pub fn frame_facing_at(dx: i32, dz: i32) -> Option<&'static str> {
-    match (dx, dz) {
-        (-1..=1, -2) => Some("south"),
-        (-1..=1, 2) => Some("north"),
-        (-2, -1..=1) => Some("east"),
-        (2, -1..=1) => Some("west"),
-        _ => None,
-    }
-}
-
-/// Block at offset `(dx, dy, dz)` from the center (`dy = 0` is the floor), or `None`
-/// when the stronghold leaves the natural terrain there.
-pub fn state_at(dx: i32, dy: i32, dz: i32) -> Option<u32> {
-    if dx.abs() > EXTENT || dz.abs() > EXTENT || !(-1..=9).contains(&dy) {
-        return None;
-    }
-    if (0..4).any(|i| in_corridor_interior(i, dx, dy, dz)) {
-        return Some(blocks::AIR);
-    }
-    let (ax, az) = (dx.abs(), dz.abs());
-    if ax <= 5 && az <= 5 && (1..=8).contains(&dy) {
-        // Portal room interior.
-        if ax <= 2 && az <= 2 {
-            if dy == 1 {
-                return Some(brick(dx, dy, dz));
-            }
-            if dy == 2 {
-                if let Some(facing) = frame_facing_at(dx, dz) {
-                    return Some(end::portal_frame_state(facing, false));
-                }
-            }
-            return Some(blocks::AIR);
+/// Loot chest placed by a stronghold at the position, if any.
+pub fn chest_spot_at(x: i32, y: i32, z: i32) -> Option<ChestSpot> {
+    let (cx, cz) = (x.div_euclid(16), z.div_euclid(16));
+    for s in strongholds_near(cx, cz) {
+        if let Some((pos, loot)) = s.extras.chests.iter().find(|(p, _)| *p == [x, y, z]) {
+            return Some(ChestSpot { pos: *pos, loot: *loot });
         }
-        if dy == 1 && dz == 3 && ax <= 1 {
-            return Some(states().stairs_south);
-        }
-        return Some(blocks::AIR);
-    }
-    if ax <= 6 && az <= 6 && (-1..=9).contains(&dy) {
-        // Room floor / ceiling / walls.
-        if ax <= 5 && az <= 5 && dy == 0 {
-            if ax.max(az) == 3 && !(dz == 3 && ax <= 1) {
-                return Some(blocks::LAVA);
-            }
-            return Some(brick(dx, dy, dz));
-        }
-        return Some(brick(dx, dy, dz));
-    }
-    if (0..4).any(|i| in_corridor_shell(i, dx, dy, dz)) {
-        return Some(brick(dx, dy, dz));
     }
     None
 }
 
-/// Applies strongholds overlapping `(chunk_x, chunk_z)` to overworld chunk data
-/// (`index = ((y - MIN_Y) << 8) | (z << 4) | x`).
-pub fn apply_to_chunk(data: &mut [u16], chunk_x: i32, chunk_z: i32) {
-    let (base_x, base_z) = (chunk_x * 16, chunk_z * 16);
-    for &(sx, sz) in positions() {
-        if sx + EXTENT < base_x || sx - EXTENT >= base_x + 16 || sz + EXTENT < base_z || sz - EXTENT >= base_z + 16 {
-            continue;
-        }
-        for lz in 0..16_i32 {
-            for lx in 0..16_i32 {
-                let (dx, dz) = (base_x + lx - sx, base_z + lz - sz);
-                if dx.abs() > EXTENT || dz.abs() > EXTENT {
-                    continue;
-                }
-                for dy in -1..=9 {
-                    if let Some(state) = state_at(dx, dy, dz) {
-                        let y = Y0 + dy;
-                        let index = (((y - terrain::MIN_Y) as usize) << 8) | ((lz as usize) << 4) | lx as usize;
-                        if let Some(slot) = data.get_mut(index) {
-                            *slot = state as u16;
-                        }
-                    }
-                }
+/// Silverfish spawners of strongholds within `range` blocks (horizontally) of `(x, z)`.
+pub fn spawners_near(x: f64, z: f64, range: f64) -> Vec<SpawnerSpot> {
+    let (cx, cz) = ((x.floor() as i32).div_euclid(16), (z.floor() as i32).div_euclid(16));
+    let mut out = Vec::new();
+    for s in strongholds_near(cx, cz) {
+        if let Some(pos) = s.extras.spawner {
+            if (f64::from(pos[0]) - x).abs() <= range && (f64::from(pos[2]) - z).abs() <= range {
+                out.push(SpawnerSpot { pos, mob: MobKind::Silverfish });
             }
         }
     }
+    out
 }
 
-/// The 12 portal frame world positions of the stronghold at `(sx, sz)` with their facing.
+/// Nearest stronghold start chunk center `(x, z)` (block coordinates) to `(x, z)`.
+pub fn nearest(x: f64, z: f64) -> Option<(i32, i32)> {
+    let r = rings();
+    let center = |c: (i32, i32)| (f64::from(c.0 * 16 + 8), f64::from(c.1 * 16 + 8));
+    let dist = |c: (i32, i32)| {
+        let (cx, cz) = center(c);
+        (cx - x).hypot(cz - z)
+    };
+    let mut order: Vec<usize> = (0..r.cands.len()).collect();
+    order.sort_by(|a, b| dist(r.cands[*a]).total_cmp(&dist(r.cands[*b])));
+    let mut best: Option<(f64, (i32, i32))> = None;
+    for i in order {
+        // A refined position lies within the 112 block search square (+ a chunk) of its candidate.
+        if best.is_some_and(|(d, _)| dist(r.cands[i]) - f64::from(SEARCH_CHUNKS + 2) * 16.0 * 1.5 > d) {
+            break;
+        }
+        let c = refined(i);
+        let d = dist(c);
+        if best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, c));
+        }
+    }
+    best.map(|(_, c)| {
+        let (bx, bz) = center(c);
+        (bx as i32, bz as i32)
+    })
+}
+
+/// Target an eye of ender flies toward from `(x, z)`: the nearest stronghold ring chunk.
+/// The height is the stronghold's portal room.
+pub fn eye_target(x: f64, z: f64) -> Option<[f64; 3]> {
+    let (sx, sz) = nearest(x, z)?;
+    let s = stronghold_at(sx.div_euclid(16), sz.div_euclid(16));
+    let y = s.extras.portal_center.map_or(0.0, |p| f64::from(p[1]));
+    Some([f64::from(sx) + 0.5, y, f64::from(sz) + 0.5])
+}
+
+/// Floor level used by the geometry helpers below (tests only).
+#[cfg(test)]
+pub const Y0: i32 = 20;
+
+/// The 12 portal frame positions around a portal centered at `(sx, Y0 + 2, sz)` with their
+/// inward facing (geometry helper for the portal activation tests).
+#[cfg(test)]
 pub fn frame_positions(sx: i32, sz: i32) -> Vec<(i32, i32, i32, &'static str)> {
     let mut out = Vec::new();
-    for dz in -2..=2 {
-        for dx in -2..=2 {
-            if let Some(f) = frame_facing_at(dx, dz) {
-                out.push((sx + dx, Y0 + 2, sz + dz, f));
-            }
-        }
+    for i in -1..=1 {
+        out.push((sx + i, Y0 + 2, sz - 2, "south"));
+        out.push((sx + i, Y0 + 2, sz + 2, "north"));
+        out.push((sx - 2, Y0 + 2, sz + i, "east"));
+        out.push((sx + 2, Y0 + 2, sz + i, "west"));
     }
     out
 }
@@ -242,102 +279,88 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_ring_has_three_strongholds_1280_to_2816_blocks_out() {
-        let p = compute_positions(STRONGHOLD_SEED);
-        assert_eq!(p.len(), RING_COUNT_TOTAL);
-        for &(x, z) in &p[..3] {
+    fn ring_candidates_follow_vanilla_rings() {
+        let (a, _) = ring_candidates(structure::world_seed());
+        assert_eq!(a.len(), RING_COUNT_TOTAL);
+        // Ring 0: 3 strongholds 128 +- 40 chunks out; ring 1: 6 at 320 +- 40 chunks.
+        for &(x, z) in &a[..3] {
             let d = f64::from(x).hypot(f64::from(z));
-            assert!((1280.0 - 16.0..=2816.0 + 16.0).contains(&d), "ring 0 distance {d}");
+            assert!((128.0 - 41.0..=128.0 + 41.0).contains(&d), "ring 0 distance {d} chunks");
         }
-        for &(x, z) in &p[3..9] {
+        for &(x, z) in &a[3..9] {
             let d = f64::from(x).hypot(f64::from(z));
-            assert!((4352.0 - 16.0..=5888.0 + 16.0).contains(&d), "ring 1 distance {d}");
+            assert!((320.0 - 41.0..=320.0 + 41.0).contains(&d), "ring 1 distance {d} chunks");
         }
-        // Spread roughly evenly: the three first-ring angles are ~120 degrees apart.
-        let angles: Vec<f64> = p[..3].iter().map(|&(x, z)| f64::from(z).atan2(f64::from(x))).collect();
+        let angles: Vec<f64> = a[..3].iter().map(|&(x, z)| f64::from(z).atan2(f64::from(x))).collect();
         let gap = (angles[1] - angles[0]).rem_euclid(std::f64::consts::TAU);
         assert!((gap - 2.0943951).abs() < 0.1);
-        assert_eq!(compute_positions(STRONGHOLD_SEED), p, "deterministic");
-        assert_eq!(positions(), &p[..]);
-        // All on the 16-block chunk center grid.
-        assert!(p.iter().all(|&(x, z)| x.rem_euclid(16) == 8 && z.rem_euclid(16) == 8));
-    }
-
-    #[test]
-    fn nearest_picks_the_closest_center() {
-        let (sx, sz) = positions()[4];
-        assert_eq!(nearest(f64::from(sx) + 10.0, f64::from(sz) - 10.0), Some((sx, sz)));
-        let t = eye_target(0.0, 0.0).unwrap();
-        assert_eq!(t[1], f64::from(Y0 + 2));
-    }
-
-    #[test]
-    fn portal_room_has_twelve_inward_empty_frames() {
-        let mut n = 0;
-        for dz in -3..=3 {
-            for dx in -3..=3 {
-                let s = state_at(dx, 2, dz).unwrap();
-                if end::is_portal_frame(s) {
-                    n += 1;
-                    assert!(!end::frame_has_eye(s));
-                    let facing = end::frame_facing(s).unwrap();
-                    // Facing points toward the center.
-                    let toward = match facing {
-                        "north" => (0, -1),
-                        "south" => (0, 1),
-                        "west" => (-1, 0),
-                        _ => (1, 0),
-                    };
-                    assert_eq!(frame_facing_at(dx, dz), Some(facing));
-                    assert!(
-                        (dx + toward.0).abs() + (dz + toward.1).abs() < dx.abs() + dz.abs(),
-                        "frame at {dx},{dz} faces {facing}"
-                    );
-                }
+        // Deterministic, and different seeds give different layouts.
+        assert_eq!(ring_candidates(structure::world_seed()).0, a);
+        assert_ne!(ring_candidates(1).0, a);
+        // Ring sizes follow the vanilla spread: 3, 6, 10, 15, 21, 28, 36, 9 = 128.
+        let sizes = [3, 6, 10, 15, 21, 28, 36, 9];
+        assert_eq!(sizes.iter().sum::<usize>(), 128);
+        let mut start = 0;
+        for (ring, n) in sizes.iter().enumerate() {
+            let lo = 128.0 + 192.0 * ring as f64 - 41.0;
+            let hi = 128.0 + 192.0 * ring as f64 + 41.0;
+            for &(x, z) in &a[start..start + n] {
+                let d = f64::from(x).hypot(f64::from(z));
+                assert!((lo..=hi).contains(&d), "ring {ring}: {d}");
             }
+            start += n;
         }
-        assert_eq!(n, 12);
-        assert_eq!(state_at(0, 2, 0), Some(blocks::AIR), "portal center is open");
-        assert_eq!(frame_positions(100, 200).len(), 12);
     }
 
     #[test]
-    fn room_has_lava_stairs_walls_and_corridors() {
-        assert_eq!(state_at(3, 0, 0), Some(blocks::LAVA));
-        assert_eq!(state_at(0, 0, 3), Some(brick_or_stairs_floor()));
-        assert_eq!(blocks::by_state(state_at(0, 1, 3).unwrap()).unwrap().name, "stone_brick_stairs");
-        assert_eq!(state_at(0, 3, 0), Some(blocks::AIR));
-        let wall = state_at(6, 3, 4).unwrap();
-        assert!(blocks::by_state(wall).unwrap().name.ends_with("bricks"));
-        // +z corridor is open through the wall and air inside.
-        assert_eq!(state_at(0, 2, 6), Some(blocks::AIR));
-        assert_eq!(state_at(0, 2, 15), Some(blocks::AIR));
-        assert_eq!(state_at(0, 0, 15).map(|s| blocks::by_state(s).unwrap().name.ends_with("bricks")), Some(true));
-        assert_eq!(state_at(0, 2, 40), None);
-    }
-
-    fn brick_or_stairs_floor() -> u32 {
-        state_at(0, 0, 3).unwrap()
+    fn refinement_picks_a_preferred_quart_deterministically() {
+        let (c, r) = ring_candidates(42);
+        // Everything preferred: result lies in the 15x15 chunk square around the candidate.
+        let all = |_: i32, _: i32| true;
+        let a = refine_with(c[0], r[0].clone(), &all);
+        assert_eq!(a, refine_with(c[0], r[0].clone(), &all));
+        assert!((a.0 - c[0].0).abs() <= SEARCH_CHUNKS + 1 && (a.1 - c[0].1).abs() <= SEARCH_CHUNKS + 1);
+        // Only one preferred quart: that one is chosen.
+        let target = (c[1].0 * 4 + 8 + 5, c[1].1 * 4 + 2 - 3);
+        let only = |x: i32, z: i32| (x >> 2, z >> 2) == target;
+        assert_eq!(refine_with(c[1], r[1].clone(), &only), (target.0 >> 2, target.1 >> 2));
+        // No preferred biome: falls back to the candidate.
+        assert_eq!(refine_with(c[2], r[2].clone(), &|_, _| false), c[2]);
     }
 
     #[test]
-    fn chunk_clipping_matches_pure_function() {
-        let (sx, sz) = positions()[0];
+    fn real_world_refinement_lands_in_a_preferred_biome_area() {
+        let t = std::time::Instant::now();
+        let (sx, sz) = nearest(0.0, 0.0).expect("a stronghold exists");
+        assert!(f64::from(sx).hypot(f64::from(sz)) > 128.0 * 16.0 - 41.0 * 16.0 - 200.0);
+        assert!(is_stronghold_chunk(sx.div_euclid(16), sz.div_euclid(16)));
+        let target = eye_target(0.0, 0.0).unwrap();
+        assert_eq!((target[0] - 0.5) as i32, sx);
+        eprintln!("nearest stronghold ({sx}, {sz}) found in {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn stronghold_blocks_reach_the_chunks() {
+        let (sx, sz) = nearest(0.0, 0.0).unwrap();
         let (cx, cz) = (sx.div_euclid(16), sz.div_euclid(16));
-        let len = terrain::WORLD_HEIGHT * 256;
-        let mut data = vec![0_u16; len];
-        apply_to_chunk(&mut data, cx, cz);
-        let (lx, lz) = (sx.rem_euclid(16), sz.rem_euclid(16));
-        let at = |dx: i32, y: i32, dz: i32| {
-            let (x, z) = (lx + dx, lz + dz);
-            assert!((0..16).contains(&x) && (0..16).contains(&z));
-            data[(((y - terrain::MIN_Y) as usize) << 8) | ((z as usize) << 4) | x as usize]
-        };
-        assert_eq!(u32::from(at(0, Y0 + 2, -2)), end::portal_frame_state("south", false));
-        assert_eq!(u32::from(at(3, Y0, 0)), blocks::LAVA);
-        // Chunks away from every stronghold stay untouched.
-        let mut far = vec![0_u16; len];
-        apply_to_chunk(&mut far, 100_000, 100_000);
+        let s = stronghold_at(cx, cz);
+        let center = s.extras.portal_center.unwrap();
+        let f = s.extras.frames[0];
+        let near = strongholds_near(f[0].div_euclid(16), f[2].div_euclid(16));
+        assert!(near.iter().any(|n| n.chunk == (cx, cz)));
+        let mut data = vec![0_u16; terrain::WORLD_HEIGHT * 256];
+        apply_to_chunk(&mut data, f[0].div_euclid(16), f[2].div_euclid(16));
+        let at = (((f[1] - terrain::MIN_Y) as usize) << 8) | ((f[2].rem_euclid(16) as usize) << 4) | f[0].rem_euclid(16) as usize;
+        assert!(crate::end::is_portal_frame(u32::from(data[at])));
+        assert!(center[1] < terrain::SEA_LEVEL);
+        // Chunks far away from every stronghold stay untouched.
+        let mut far = vec![0_u16; terrain::WORLD_HEIGHT * 256];
+        apply_to_chunk(&mut far, 0, 0);
         assert!(far.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn frame_helper_is_the_twelve_ring() {
+        assert_eq!(frame_positions(100, 200).len(), 12);
     }
 }

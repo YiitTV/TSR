@@ -35,6 +35,7 @@ pub enum EffectType {
     Speed,
     Slowness,
     Haste,
+    MiningFatigue,
     Strength,
     InstantHealth,
     InstantDamage,
@@ -58,6 +59,7 @@ impl EffectType {
         Self::Speed,
         Self::Slowness,
         Self::Haste,
+        Self::MiningFatigue,
         Self::Strength,
         Self::InstantHealth,
         Self::InstantDamage,
@@ -82,6 +84,7 @@ impl EffectType {
             Self::Speed => 0,
             Self::Slowness => 1,
             Self::Haste => 2,
+            Self::MiningFatigue => 3,
             Self::Strength => 4,
             Self::InstantHealth => 5,
             Self::InstantDamage => 6,
@@ -106,6 +109,7 @@ impl EffectType {
             Self::Speed => "speed",
             Self::Slowness => "slowness",
             Self::Haste => "haste",
+            Self::MiningFatigue => "mining_fatigue",
             Self::Strength => "strength",
             Self::InstantHealth => "instant_health",
             Self::InstantDamage => "instant_damage",
@@ -130,6 +134,7 @@ impl EffectType {
             Self::Speed => "Speed",
             Self::Slowness => "Slowness",
             Self::Haste => "Haste",
+            Self::MiningFatigue => "Mining Fatigue",
             Self::Strength => "Strength",
             Self::InstantHealth => "Instant Health",
             Self::InstantDamage => "Instant Damage",
@@ -165,6 +170,7 @@ impl EffectType {
             "speed" => Some(Self::Speed),
             "slowness" => Some(Self::Slowness),
             "haste" => Some(Self::Haste),
+            "mining_fatigue" => Some(Self::MiningFatigue),
             "strength" => Some(Self::Strength),
             "instant_health" => Some(Self::InstantHealth),
             "instant_damage" => Some(Self::InstantDamage),
@@ -396,10 +402,16 @@ impl ActiveEffects {
 
     /// Digging speed multiplier from Haste (`1.0 + 0.2 * (amplifier + 1)`).
     pub fn dig_speed_multiplier(&self) -> f32 {
-        match self.amplifier(EffectType::Haste) {
+        let haste = match self.amplifier(EffectType::Haste) {
             Some(amp) => 1.0 + 0.2 * f32::from(u16::from(amp) + 1),
             None => 1.0,
-        }
+        };
+        // Mining fatigue: `0.3 ^ min(amplifier + 1, 4)`.
+        let fatigue = match self.amplifier(EffectType::MiningFatigue) {
+            Some(amp) => 0.3_f32.powi(i32::from(amp.min(3)) + 1),
+            None => 1.0,
+        };
+        haste * fatigue
     }
 
     /// Flat melee damage bonus from Strength (`+3.0 * (amplifier + 1)`).
