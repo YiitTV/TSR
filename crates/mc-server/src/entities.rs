@@ -36,10 +36,11 @@ use std::{
 };
 
 use mc_protocol::{codec::PacketWriter, play};
-use tokio::{task::JoinHandle, time::MissedTickBehavior};
+use tokio::{sync::watch, task::JoinHandle};
 use uuid::Uuid;
 
 use crate::{
+    animals,
     combat::DamageSource,
     experience,
     game_state::{GameState, LevelState},
@@ -52,11 +53,16 @@ use crate::{
     world::{Dimension, World},
 };
 
+mod animal_ext;
+pub use animal_ext::{AnimalInteractCtx, AnimalInteractOutcome, apply_interact_outcome};
 mod end_ext;
 mod fire_ext;
 mod nether_ext;
 mod structure_ext;
+mod vehicle_ext;
 mod vitals_ext;
+
+pub use vehicle_ext::{InteractCtx, InteractResult, OpenInventory, PlaceOutcome, PlaceRequest, VehicleMove};
 
 pub const SERVER_ENTITY_VELOCITY_ID: i32 = 0x63;
 pub const SERVER_TAKE_ITEM_ENTITY_ID: i32 = 0x7a;
@@ -81,7 +87,6 @@ const FALLING_BLOCK_HALF_WIDTH: f64 = 0.49;
 const FALLING_BLOCK_HEIGHT: f64 = 0.98;
 const FALLING_BLOCK_MAX_AGE: u32 = 600;
 const SYNC_INTERVAL: u64 = 60;
-const ENTITY_SAVE_INTERVAL_TICKS: u64 = 1200;
 const VOID_Y: f64 = -128.0;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -109,6 +114,8 @@ pub enum EntityKind {
     Fireball(nether_mobs::FireballState),
     /// Ender dragon, end crystal and eye of ender (see `end_dragon`).
     End(crate::end_dragon::EndEntity),
+    /// Boats, minecarts, item frames, paintings, armor stands, leash knots (see `vehicles`).
+    Extra(crate::vehicles::ExtraEntity),
 }
 
 impl EntityKind {
@@ -121,6 +128,7 @@ impl EntityKind {
             EntityKind::ExperienceOrb { .. } => experience::EXPERIENCE_ORB_ENTITY_TYPE,
             EntityKind::Fireball(fb) => fb.type_id(),
             EntityKind::End(e) => e.type_id(),
+            EntityKind::Extra(x) => x.type_id(),
         }
     }
 
@@ -129,6 +137,7 @@ impl EntityKind {
             EntityKind::FallingBlock { block_state, .. } => *block_state as i32,
             EntityKind::Projectile(proj) => proj.shooter_id,
             EntityKind::Fireball(fb) => fb.shooter_id,
+            EntityKind::Extra(x) => x.object_data(),
             _ => 0,
         }
     }
@@ -142,6 +151,7 @@ impl EntityKind {
             EntityKind::ExperienceOrb { .. } => experience::ORB_HALF_WIDTH,
             EntityKind::Fireball(fb) => fb.half_width(),
             EntityKind::End(e) => e.half_width(),
+            EntityKind::Extra(x) => x.half_width(),
         }
     }
 
@@ -154,6 +164,7 @@ impl EntityKind {
             EntityKind::ExperienceOrb { .. } => experience::ORB_HEIGHT,
             EntityKind::Fireball(fb) => fb.height(),
             EntityKind::End(e) => e.height(),
+            EntityKind::Extra(x) => x.height(),
         }
     }
 
@@ -162,6 +173,7 @@ impl EntityKind {
             EntityKind::Item { .. } => DEFAULT_ITEM_HEALTH,
             EntityKind::Mob(mob) => mob.max_health(),
             EntityKind::End(e) => e.max_health(),
+            EntityKind::Extra(_) => 20.0,
             EntityKind::FallingBlock { .. }
             | EntityKind::Projectile(_)
             | EntityKind::Fireball(_)
@@ -186,6 +198,7 @@ impl EntityKind {
             EntityKind::ExperienceOrb { .. } => "experience_orb",
             EntityKind::Fireball(fb) => fb.type_name(),
             EntityKind::End(e) => e.type_name(),
+            EntityKind::Extra(x) => x.type_name(),
         }
     }
 
@@ -206,6 +219,7 @@ impl EntityKind {
             EntityKind::ExperienceOrb { .. } => "Experience Orb",
             EntityKind::Fireball(fb) => fb.display_name(),
             EntityKind::End(e) => e.display_name(),
+            EntityKind::Extra(x) => x.type_name(),
         }
     }
 
@@ -279,6 +293,8 @@ struct Inner {
 }
 
 pub struct EntityManager {
+    // Autosave, manual saves and shutdown share the same temporary files.
+    save_lock: Mutex<()>,
     players: Arc<PlayerRegistry>,
     world: Arc<World>,
     game: Arc<GameState>,
@@ -291,6 +307,8 @@ pub struct EntityManager {
     end: Mutex<end_ext::EndRuntime>,
     /// Mob status effects, air supply and entity flag bytes (see `vitals_ext`).
     vitals: Mutex<vitals_ext::MobVitals>,
+    /// Animal riders, held items and shoulder parrots (see `animal_ext`).
+    animals: Mutex<animal_ext::AnimalRuntime>,
 }
 
 // ---------------------------------------------------------------------------
@@ -633,8 +651,17 @@ impl EntityManager {
         world: Arc<World>,
         game: Arc<GameState>,
     ) -> Arc<Self> {
+        Self::try_with_game(players, world, game).expect("could not restore entities")
+    }
+
+    pub fn try_with_game(
+        players: Arc<PlayerRegistry>,
+        world: Arc<World>,
+        game: Arc<GameState>,
+    ) -> std::io::Result<Arc<Self>> {
         let world_for_end = world.dim_root(Dimension::End);
         let manager = Arc::new(Self {
+            save_lock: Mutex::new(()),
             players,
             world,
             game,
@@ -643,11 +670,12 @@ impl EntityManager {
             spawner_timers: Mutex::new(std::collections::HashMap::new()),
             end: Mutex::new(end_ext::EndRuntime::load(&world_for_end)),
             vitals: Mutex::new(vitals_ext::MobVitals::default()),
+            animals: Mutex::new(animal_ext::AnimalRuntime::default()),
         });
-        if let Err(error) = manager.load_persisted() {
-            tracing::warn!(%error, "could not load persisted entities");
-        }
-        manager
+        // Never start autosave with a partially restored world.
+        manager.load_persisted()?;
+        manager.load_animals()?;
+        Ok(manager)
     }
 
     /// Reloads persisted mobs and item entities from `<world>/entities.bin`.
@@ -656,7 +684,11 @@ impl EntityManager {
         let mut inner = self.lock();
         let tick = inner.tick;
         let mut loaded = 0_usize;
+        let mut known_uuids: HashSet<Uuid> = inner.entities.values().map(|entity| entity.uuid).collect();
         for record in records {
+            if known_uuids.contains(&record.uuid) {
+                continue;
+            }
             let kind = match record.kind {
                 crate::entity_store::PersistedKind::Item {
                     stack,
@@ -682,7 +714,15 @@ impl EntityManager {
                     attack_cooldown,
                     villager.as_deref(),
                 )),
+                crate::entity_store::PersistedKind::Extra(bytes) => {
+                    let mut reader = mc_protocol::codec::PacketReader::new(&bytes);
+                    match crate::vehicles::ExtraEntity::decode(&mut reader) {
+                        Ok(Some(extra)) => EntityKind::Extra(extra),
+                        _ => continue,
+                    }
+                }
             };
+            known_uuids.insert(record.uuid);
             let id = self.players.allocate_entity_id();
             inner.entities.insert(
                 id,
@@ -715,6 +755,8 @@ impl EntityManager {
     /// Atomically persists all live mobs and item entities to `<world>/entities.bin`
     /// (projectiles, falling blocks, experience orbs, and dying mobs are dropped).
     pub fn save(&self) -> std::io::Result<()> {
+        let _guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut animal_records = Vec::new();
         let records: Vec<crate::entity_store::PersistedEntity> = {
             let inner = self.lock();
             inner
@@ -723,6 +765,11 @@ impl EntityManager {
                 .filter_map(|e| {
                     if e.dying_ticks.is_some() {
                         return None;
+                    }
+                    if let EntityKind::Mob(mob) = &e.kind {
+                        if let Some(state) = &mob.animal {
+                            animal_records.push((e.uuid, animals::encode_state(state)));
+                        }
                     }
                     let kind = match &e.kind {
                         EntityKind::Item {
@@ -742,6 +789,11 @@ impl EntityManager {
                             attack_cooldown: mob.attack_cooldown,
                             villager: mob.villager.as_ref().map(|v| v.encode()),
                         },
+                        EntityKind::Extra(extra) => {
+                            let mut writer = PacketWriter::new();
+                            extra.encode(&mut writer);
+                            crate::entity_store::PersistedKind::Extra(writer.into_inner())
+                        }
                         EntityKind::FallingBlock { .. }
                         | EntityKind::Projectile(_)
                         | EntityKind::Fireball(_)
@@ -762,7 +814,10 @@ impl EntityManager {
                 })
                 .collect()
         };
-        crate::entity_store::save_atomic(self.world.root(), &records)
+        let bytes = crate::entity_store::prepare_save(&records)?;
+        self.save_end_fight()?;
+        self.save_animals(&animal_records)?;
+        crate::entity_store::save_prepared(self.world.root(), &bytes)
     }
 
     /// Player entity ids that currently have entity `id` spawned.
@@ -829,7 +884,9 @@ impl EntityManager {
     }
 
     pub fn spawn_mob_in(&self, dim: Dimension, kind: MobKind, pos: [f64; 3], persistent: bool) -> i32 {
-        self.spawn_in(dim, EntityKind::Mob(MobState::new(kind, persistent)), pos, [0.0; 3])
+        let mut mob = MobState::new(kind, persistent);
+        self.world.with_generation_seed(|| Self::init_animal_spawn(&mut mob, dim, pos));
+        self.spawn_in(dim, EntityKind::Mob(mob), pos, [0.0; 3])
     }
 
     /// Spawns a falling block entity centered on `(x, y, z)` in the Overworld.
@@ -1094,6 +1151,52 @@ impl EntityManager {
         true
     }
 
+    pub(crate) fn push_by_piston(
+        &self,
+        dim: Dimension,
+        destinations: &[(i32, i32, i32)],
+        direction: (i32, i32, i32),
+    ) {
+        if destinations.is_empty() {
+            return;
+        }
+        let solid = |x, y, z| {
+            self.world.block_state_sync_in(dim, x, y, z)
+                .map(crate::blocks::is_solid).unwrap_or(true)
+        };
+        let mut inner = self.lock();
+        for (&id, entity) in &mut inner.entities {
+            if entity.dimension != dim || entity.dying_ticks.is_some()
+                || !matches!(entity.kind, EntityKind::Mob(_) | EntityKind::Item { .. }
+                    | EntityKind::ExperienceOrb { .. } | EntityKind::FallingBlock { .. })
+            {
+                continue;
+            }
+            let radius = entity.kind.half_width();
+            let height = entity.kind.height();
+            let Some(delta) = crate::players::piston_displacement(
+                entity.pos, radius, height, destinations, direction,
+            ) else { continue };
+            let target = std::array::from_fn(|i| entity.pos[i] + delta[i]);
+            if box_collides(target, radius, height, &solid) {
+                continue;
+            }
+            entity.pos = target;
+            entity.sent_q = quantize(target);
+            if delta[1] != 0.0 {
+                entity.on_ground = false;
+            }
+            let sync = encode_sync_position_rotated(
+                id, target, entity.vel, entity.yaw, entity.pitch, entity.on_ground,
+            );
+            for &viewer in &entity.viewers {
+                self.players.send_to_entity(
+                    viewer, Packet::new(play::SERVER_SYNC_ENTITY_POSITION_ID, sync.clone()),
+                );
+            }
+        }
+    }
+
     /// Kills a mob (triggering death animation & loot) or removes a non-mob entity.
     pub fn kill(&self, id: i32) -> bool {
         let Some(snap) = self.get(id) else {
@@ -1287,6 +1390,7 @@ impl EntityManager {
                 | EntityKind::Projectile(_)
                 | EntityKind::Fireball(_)
                 | EntityKind::End(_)
+                | EntityKind::Extra(_)
                 | EntityKind::ExperienceOrb { .. } => return false,
             }
         };
@@ -1543,7 +1647,13 @@ impl EntityManager {
     /// One 50 ms server tick: physics, mob AI, merging, despawn, visibility,
     /// movement broadcasts, and natural spawning.
     pub fn tick(&self) {
+        self.world.with_generation_seed(|| self.tick_inner());
+    }
+
+    fn tick_inner(&self) {
+        self.tick_vehicles();
         self.tick_mob_vitals();
+        self.tick_animals();
         let players = self.players.list();
         let overworld_players: Vec<_> = players
             .iter()
@@ -1604,6 +1714,7 @@ impl EntityManager {
             Vec::new();
         let mut passive_count = 0_usize;
         let mut hostile_count = 0_usize;
+        let mut cod_count = 0_usize;
         let mut nether_count = 0_usize;
         let mut end_count = 0_usize;
         let mut end_deferred = end_ext::EndDeferred::default();
@@ -1712,7 +1823,8 @@ impl EntityManager {
                             .iter()
                             .map(|p| dist2(entity.pos, [p.x, p.y, p.z]))
                             .min_by(|a, b| a.total_cmp(b));
-                        if mobs::should_despawn_hostile(
+                        if (mob.kind == MobKind::Cod && !mob.persistent && nearest_player_d2.is_some_and(|d| d > 128.0 * 128.0))
+                            || mobs::should_despawn_hostile(
                             mob.kind,
                             mob.persistent,
                             difficulty,
@@ -1722,8 +1834,14 @@ impl EntityManager {
                             removals.push(entity.id);
                             continue;
                         }
+                        // A ridden mount follows its rider's Move Vehicle packets instead of its own AI.
+                        if mob.animal.as_ref().is_some_and(|a| a.is_ridden()) {
+                            continue;
+                        }
                         if dim == Dimension::Overworld {
-                            if mob.kind.is_passive() {
+                            if mob.kind == MobKind::Cod {
+                                cod_count += 1;
+                            } else if mob.kind.is_passive() {
                                 passive_count += 1;
                             } else {
                                 hostile_count += 1;
@@ -1858,7 +1976,10 @@ impl EntityManager {
                         }
                         let hw = mob.half_width();
                         let h = mob.height();
-                        entity.blocked_horizontally = if crate::sea_mobs::swims(mob.kind) {
+                        let cod_in_water = mob.kind == MobKind::Cod
+                            && world.block_state_sync_in(dim, entity.pos[0].floor() as i32, entity.pos[1].floor() as i32, entity.pos[2].floor() as i32)
+                                .is_ok_and(crate::blocks::is_water_state);
+                        entity.blocked_horizontally = if crate::sea_mobs::swims(mob.kind) || cod_in_water {
                             // Swimmers fly inside water: anything that is not water blocks them.
                             let in_water = |x: i32, y: i32, z: i32| {
                                 solid(x, y, z)
@@ -1997,7 +2118,7 @@ impl EntityManager {
                             removals.push(entity.id);
                         }
                     }
-                    EntityKind::End(_) => {}
+                    EntityKind::End(_) | EntityKind::Extra(_) => {}
                     EntityKind::Fireball(fb) => {
                         let targets = match dim {
                             Dimension::Overworld => &overworld_targets,
@@ -2111,6 +2232,7 @@ impl EntityManager {
                 let tracks_rotation = matches!(
                     entity.kind,
                     EntityKind::Mob(_) | EntityKind::Projectile(_) | EntityKind::Fireball(_) | EntityKind::End(_)
+                        | EntityKind::Extra(_)
                 );
                 let turned = tracks_rotation && (yaw_b != entity.sent_yaw || pitch_b != entity.sent_pitch);
                 let periodic = now - entity.last_sync >= SYNC_INTERVAL;
@@ -2508,7 +2630,7 @@ impl EntityManager {
             mobs::explode_in_dimension(
                 dim,
                 pos,
-                mobs::CREEPER_EXPLOSION_RADIUS,
+                crate::lightning::creeper_radius(creeper_id, mobs::CREEPER_EXPLOSION_RADIUS),
                 &self.world,
                 &self.players,
                 difficulty,
@@ -2523,6 +2645,11 @@ impl EntityManager {
         }
         self.launch_fireballs(fireball_launches);
         self.handle_fireball_impacts(fireball_impacts, difficulty, mob_griefing, combat_now);
+        let do_spawning = level.rules.do_mob_spawning();
+        if !do_spawning {
+            return;
+        }
+        let allow_monsters = difficulty != crate::game_state::Difficulty::Peaceful;
         // Natural overworld mob spawning only runs for players in the Overworld.
         let spawns = mobs::plan_natural_spawns(
             now,
@@ -2530,7 +2657,7 @@ impl EntityManager {
             &self.world,
             difficulty,
             day_time,
-            level.rules.do_mob_spawning(),
+            do_spawning,
             passive_count,
             hostile_count,
             &mut rand::thread_rng(),
@@ -2538,18 +2665,16 @@ impl EntityManager {
         for (kind, pos) in spawns {
             self.spawn_mob_in(Dimension::Overworld, kind, pos, false);
         }
+        for pos in mobs::plan_cod_spawns(now, &overworld_players, &self.world, cod_count, &mut rand::thread_rng()) {
+            self.spawn_mob_in(Dimension::Overworld, MobKind::Cod, pos, false);
+        }
         // Villagers of generated villages and dungeon monster spawners.
-        self.run_structure_spawns(
-            &overworld_players,
-            now,
-            level.rules.do_mob_spawning() && difficulty != crate::game_state::Difficulty::Peaceful,
-        );
+        self.run_structure_spawns(&overworld_players, now, allow_monsters);
         // Nether mobs: natural spawning and blaze spawners only run for Nether players.
-        if !nether_players.is_empty() {
+        if allow_monsters && !nether_players.is_empty() {
             if now % 20 == 0 {
                 self.populate_bastions(&nether_players);
             }
-            let do_spawning = level.rules.do_mob_spawning();
             let nether_spawns = nether_mobs::plan_nether_spawns(
                 now,
                 &nether_players,
@@ -2562,10 +2687,7 @@ impl EntityManager {
             for spawn in &nether_spawns {
                 self.spawn_nether_mob(spawn);
             }
-            self.run_nether_spawners(
-                &nether_players,
-                do_spawning && difficulty != crate::game_state::Difficulty::Peaceful,
-            );
+            self.run_nether_spawners(&nether_players);
         }
     }
 
@@ -2722,28 +2844,20 @@ impl EntityManager {
         }
     }
 
-    /// Runs [`EntityManager::tick`] at 20 TPS and autosaves entities every minute.
-    pub fn spawn_tick_task(self: &Arc<Self>) -> JoinHandle<()> {
+    /// Runs [`EntityManager::tick`] at 20 TPS.
+    pub fn spawn_tick_task_until(self: &Arc<Self>, shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
         let manager = self.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(50));
-            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            let mut ticks = 0_u64;
-            loop {
-                interval.tick().await;
-                ticks += 1;
-                let save_now = ticks % ENTITY_SAVE_INTERVAL_TICKS == 0;
-                let manager = manager.clone();
+        crate::schedule::periodic(shutdown, Duration::from_millis(50), true, move || {
+            let manager = manager.clone();
+            async move {
                 // Block lookups may generate terrain, keep them off the reactor.
-                let _ = tokio::task::spawn_blocking(move || {
+                let start = std::time::Instant::now();
+                if let Err(error) = tokio::task::spawn_blocking(move || {
                     manager.tick();
-                    if save_now {
-                        if let Err(error) = manager.save() {
-                            tracing::warn!(%error, "could not autosave entities");
-                        }
-                    }
-                })
-                .await;
+                    manager.game.entity_stats.record(start);
+                }).await {
+                    tracing::error!(%error, "entity tick failed");
+                }
             }
         })
     }
@@ -2780,9 +2894,27 @@ fn spawn_packets(entity: &Entity) -> Vec<Packet> {
             if let Some(equipment) = nether_mobs::equipment_packet(entity.id, mob) {
                 packets.push(equipment);
             }
+            if let Some(animal) = mob.animal.as_deref() {
+                if let Some(gear) = animals::encode_gear(entity.id, mob.kind, animal) {
+                    packets.push(Packet::new(animals::SERVER_SET_EQUIPMENT_ID, gear));
+                }
+                if let Some(holder) = animal.leash {
+                    packets.push(Packet::new(
+                        animals::SERVER_SET_ENTITY_LINK_ID,
+                        animals::encode_set_entity_link(entity.id, holder),
+                    ));
+                }
+                if let Some(rider) = animal.rider {
+                    packets.push(Packet::new(
+                        animals::SERVER_SET_PASSENGERS_ID,
+                        animals::encode_set_passengers(entity.id, &[rider]),
+                    ));
+                }
+            }
         }
         EntityKind::FallingBlock { .. } => {}
         EntityKind::End(end) => packets.extend(end_ext::spawn_extra_packets(entity, end)),
+        EntityKind::Extra(extra) => packets.extend(vehicle_ext::spawn_extra_packets(entity, extra)),
         EntityKind::Fireball(_) => {
             packets.push(Packet::new(
                 SERVER_ENTITY_VELOCITY_ID,
@@ -2901,8 +3033,39 @@ mod tests {
         (EntityManager::new(players.clone(), world), players)
     }
 
+    #[test]
+    fn corrupt_entity_files_prevent_startup_and_remain_intact() {
+        let (original, players) = manager();
+        for name in ["animals.bin", "entities.bin"] {
+            let path = original.world.root().join(name);
+            std::fs::write(&path, b"broken").unwrap();
+            let result = EntityManager::try_with_game(
+                players.clone(), original.world.clone(), original.game.clone(),
+            );
+            assert!(matches!(result, Err(e) if e.kind() == std::io::ErrorKind::InvalidData));
+            assert_eq!(std::fs::read(&path).unwrap(), b"broken");
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
     fn stone(count: u8) -> ItemStack {
         ItemStack::new(1, count)
+    }
+
+    #[test]
+    fn piston_moves_items_only_in_its_dimension_and_respects_walls() {
+        let (entities, _) = manager();
+        let start = [0.75, 300.0, 0.5];
+        let id = entities.spawn_item(stone(1), start, [0.0; 3], 0).unwrap();
+        let push = |dim| entities.push_by_piston(dim, &[(0, 300, 0)], (1, 0, 0));
+        push(Dimension::End);
+        assert_eq!(entities.get(id).unwrap().pos, start);
+        entities.world.set_block_sync(1, 300, 0, 1).unwrap();
+        push(Dimension::Overworld);
+        assert_eq!(entities.get(id).unwrap().pos, start);
+        entities.world.set_block_sync(1, 300, 0, 0).unwrap();
+        push(Dimension::Overworld);
+        assert_eq!(entities.get(id).unwrap().pos, [1.0 + HALF_WIDTH, 300.0, 0.5]);
     }
 
     /// A spot on the generated terrain (dry land): `(x, standing y, z)`.
@@ -3702,6 +3865,58 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cod_swims_in_water_and_survives_save_reload() {
+        let dir = std::env::temp_dir().join(format!("tsr-cod-{}", rand::random::<u64>()));
+        let world = Arc::new(World::open(WorldConfig { path: dir.clone(), ..WorldConfig::default() }).unwrap());
+        for x in -1..=4 {
+            for z in -1..=1 {
+                for y in 150..=151 {
+                    world.set_block_sync(x, y, z, crate::blocks::WATER).unwrap();
+                }
+            }
+        }
+        let manager = EntityManager::new(Arc::new(PlayerRegistry::new()), world.clone());
+        let id = manager.spawn_mob(MobKind::Cod, [0.5, 150.0, 0.5], true);
+        {
+            let mut inner = manager.lock();
+            let entity = inner.entities.get_mut(&id).unwrap();
+            if let EntityKind::Mob(mob) = &mut entity.kind {
+                mob.wandering = true;
+                mob.wander_ticks = 100;
+                mob.move_yaw = -90.0;
+            }
+        }
+        manager.tick();
+        let fish = manager.get(id).unwrap();
+        assert!(fish.pos[0] > 0.5, "cod moves through water");
+        assert_eq!(fish.pos[1], 150.0, "water prevents falling");
+        assert_eq!(MobKind::Cod.type_id(), crate::aqua_mobs::AquaKind::Cod.type_id());
+        let uuid = fish.uuid;
+        manager.save().unwrap();
+        let loaded = EntityManager::new(Arc::new(PlayerRegistry::new()), world);
+        let fish = loaded.list().into_iter().find(|e| e.uuid == uuid).unwrap();
+        assert!(matches!(fish.kind, EntityKind::Mob(mob) if mob.kind == MobKind::Cod && mob.persistent));
+        assert_eq!(fish.health, 3.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn loading_persisted_entities_twice_does_not_duplicate_them() {
+        let (entities, _) = manager();
+        let mob = entities.spawn_mob(MobKind::Pig, [0.5, 65.0, 0.5], true);
+        let item = entities.spawn_item(stone(3), [1.5, 65.0, 0.5], [0.0; 3], 0).unwrap();
+        entities.save().unwrap();
+
+        assert_eq!(entities.load_persisted().unwrap(), 0);
+        assert_eq!(entities.len(), 2);
+        entities.remove(mob);
+        entities.remove(item);
+        assert_eq!(entities.load_persisted().unwrap(), 2);
+        assert_eq!(entities.load_persisted().unwrap(), 0);
+        assert_eq!(entities.len(), 2);
     }
 
     #[test]

@@ -100,6 +100,12 @@ pub(super) fn spawn_extra_packets(entity: &Entity, end: &EndEntity) -> Vec<Packe
             ),
             Packet::new(play::SERVER_ENTITY_HEAD_ROTATION_ID, play::encode_head_rotation(entity.id, entity.yaw)),
         ],
+        // Crystals placed by players (no pillar) hide the bedrock base plate.
+        EndEntity::Crystal(c) if c.pillar.is_none() => {
+            let mut meta = crate::vehicles::Meta::new(entity.id);
+            meta.bool(9, false);
+            meta.finish().map(|bytes| vec![Packet::new(play::SERVER_ENTITY_METADATA_ID, bytes)]).unwrap_or_default()
+        }
         EndEntity::Crystal(_) => Vec::new(),
         EndEntity::Eye(_) => vec![
             Packet::new(SERVER_ENTITY_VELOCITY_ID, encode_velocity(entity.id, entity.vel)),
@@ -178,10 +184,24 @@ impl EntityManager {
         }
     }
 
+    /// Save the live dragon's health along with the fight state during world saves.
+    pub(super) fn save_end_fight(&self) -> std::io::Result<()> {
+        let health = self.lock().entities.values().find_map(|e| {
+            (e.dimension == Dimension::End && e.dying_ticks.is_none()
+                && matches!(e.kind, EntityKind::End(EndEntity::Dragon(_))))
+                .then_some(e.health)
+        });
+        let mut rt = self.end_lock();
+        if let Some(health) = health {
+            rt.fight.dragon_health_bits = Some(health.to_bits());
+        }
+        rt.fight.save(&self.world.dim_root(Dimension::End))
+    }
+
     /// Spawns the pillar crystals and (unless it was already killed) the dragon
     /// the first time a player is in the End during this server run.
     pub(super) fn end_ensure_initialized(&self) {
-        let (spawn_dragon, crystals) = {
+        let (spawn_dragon, crystals, health) = {
             let mut rt = self.end_lock();
             if rt.fight.initialized {
                 return;
@@ -192,7 +212,7 @@ impl EntityManager {
                 .filter(|p| rt.fight.crystal_alive(p.index))
                 .map(|p| (p.index, p.crystal_pos()))
                 .collect();
-            (!rt.fight.killed, crystals)
+            (!rt.fight.killed, crystals, rt.fight.dragon_health_bits.map(f32::from_bits))
         };
         let existing = self.end_entity_ids();
         for (index, pos) in crystals {
@@ -201,7 +221,12 @@ impl EntityManager {
             }
         }
         if spawn_dragon && !existing.iter().any(|(_, _, is_dragon)| *is_dragon) {
-            self.spawn_ender_dragon(true);
+            let id = self.spawn_ender_dragon(true);
+            if let Some(health) = health {
+                if let Some(dragon) = self.lock().entities.get_mut(&id) {
+                    dragon.health = health;
+                }
+            }
         }
     }
 
@@ -754,6 +779,7 @@ impl EntityManager {
         let mut rt = self.end_lock();
         rt.fight.killed = true;
         rt.fight.portal_active = true;
+        rt.fight.dragon_health_bits = None;
         self.end_save(&rt);
     }
 
@@ -763,7 +789,7 @@ impl EntityManager {
             .lock()
             .entities
             .values()
-            .find(|e| matches!(e.kind, EntityKind::End(EndEntity::Dragon(_))))
+            .find(|e| e.dimension == Dimension::End && matches!(e.kind, EntityKind::End(EndEntity::Dragon(_))))
             .map(|e| e.health);
         let wanted: HashSet<i32> = if dragon_health.is_some() {
             end_players.iter().map(|p| p.entity_id).collect()
@@ -841,6 +867,41 @@ mod tests {
 
     fn drain(rx: &mut crate::players::PacketReceiver) -> Vec<Packet> {
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    #[test]
+    fn boss_bar_only_tracks_dragons_in_the_end() {
+        let (entities, players, _world, dir) = setup();
+        let (_, mut rx) = join(&players, Dimension::End, [0.5, 66.0, 20.5], 42);
+        drain(&mut rx);
+        entities.spawn_in(
+            Dimension::Overworld,
+            EntityKind::End(EndEntity::Dragon(DragonState::new(true))),
+            [0.0, 70.0, 0.0],
+            [0.0; 3],
+        );
+        entities.sync_boss_bar(&players.list());
+        assert!(drain(&mut rx).iter().all(|p| p.id != bossbar::SERVER_BOSS_BAR_ID));
+
+        entities.spawn_ender_dragon(true);
+        entities.sync_boss_bar(&players.list());
+        assert!(drain(&mut rx).iter().any(|p| p.id == bossbar::SERVER_BOSS_BAR_ID && p.payload[16] == 0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dragon_health_survives_entity_manager_restart() {
+        let (entities, _players, world, dir) = setup();
+        entities.end_ensure_initialized();
+        let dragon = entities.end_entity_ids().into_iter().find(|(_, _, dragon)| *dragon).unwrap().0;
+        assert_eq!(entities.hurt_dragon(dragon, 45.0, DamageSource::PlayerAttack, None), Some(false));
+        entities.save().unwrap();
+        let players = Arc::new(PlayerRegistry::new());
+        let reopened = EntityManager::new(players, world.clone());
+        reopened.end_ensure_initialized();
+        let restored = reopened.list().into_iter().find(|e| matches!(e.kind, EntityKind::End(EndEntity::Dragon(_)))).unwrap();
+        assert_eq!(restored.health, 155.0);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -444,7 +444,7 @@ fn fill_spot(store: &ChestStore, pos: (i32, i32, i32), spot: structures::ChestSp
         return false;
     }
     let seed = structures::mix(
-        structures::STRUCTURE_SEED ^ (pos.0 as u64) ^ ((pos.1 as u64) << 21) ^ ((pos.2 as u64) << 42),
+        structures::structure_seed() ^ (pos.0 as u64) ^ ((pos.1 as u64) << 21) ^ ((pos.2 as u64) << 42),
     );
     store.set(pos, roll(spot.loot, seed));
     true

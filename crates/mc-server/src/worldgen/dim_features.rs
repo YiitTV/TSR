@@ -12,8 +12,8 @@
 //! and the stone based `spring_lava` and `basalt_columns` are not placed.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex, OnceLock},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::{Arc, OnceLock},
 };
 
 use super::{
@@ -60,7 +60,7 @@ fn mth_sin(f: f32) -> f32 {
     t[((f * 10430.378_f32) as i32 & 65535) as usize]
 }
 
-fn dim_of(kind: DimKind) -> &'static DimNoise {
+fn dim_of(kind: DimKind) -> Arc<DimNoise> {
     match kind {
         DimKind::Nether => dim::nether(),
         DimKind::End => dim::end(),
@@ -1474,7 +1474,7 @@ type Changes = Arc<Vec<(i32, i32, i32, u16)>>;
 fn run_origin(kind: DimKind, cx: i32, cz: i32) -> Changes {
     let plan = plan(kind);
     let mut region = Region::load(kind, cx, cz);
-    let seed = crate::terrain::SEED as i64;
+    let seed = super::seed();
     let mut rng = LegacyRandom::new(0);
     let decoration = rng.set_decoration_seed(seed, cx * 16, cz * 16);
     // Biomes present in the 3x3 neighbourhood decide which features run.
@@ -1518,30 +1518,12 @@ fn run_origin(kind: DimKind, cx: i32, cz: i32) -> Changes {
     Arc::new(out)
 }
 
-type Cache = Mutex<(HashMap<(i32, i32), Changes>, VecDeque<(i32, i32)>)>;
-
-fn cache(kind: DimKind) -> &'static Cache {
-    static N: OnceLock<Cache> = OnceLock::new();
-    static E: OnceLock<Cache> = OnceLock::new();
-    let cell = if kind == DimKind::Nether { &N } else { &E };
-    cell.get_or_init(|| Mutex::new((HashMap::new(), VecDeque::new())))
-}
-
 fn origin_changes(kind: DimKind, cx: i32, cz: i32) -> Changes {
-    if let Some(found) = cache(kind).lock().unwrap_or_else(|e| e.into_inner()).0.get(&(cx, cz)) {
-        return found.clone();
-    }
-    let made = run_origin(kind, cx, cz);
-    let mut g = cache(kind).lock().unwrap_or_else(|e| e.into_inner());
-    if g.0.insert((cx, cz), made.clone()).is_none() {
-        g.1.push_back((cx, cz));
-        while g.1.len() > 256 {
-            if let Some(old) = g.1.pop_front() {
-                g.0.remove(&old);
-            }
-        }
-    }
-    made
+    use super::memo::SeededMemo;
+    static N: SeededMemo<(i32, i32), Changes> = SeededMemo::new(256);
+    static E: SeededMemo<(i32, i32), Changes> = SeededMemo::new(256);
+    let cache = if kind == DimKind::Nether { &N } else { &E };
+    cache.get_or_init((cx, cz), || run_origin(kind, cx, cz))
 }
 
 /// Applies the decoration of chunk `(chunk_x, chunk_z)` (including the parts of neighbouring

@@ -507,11 +507,13 @@ pub struct EndFight {
     pub crystal_mask: u16,
     /// The exit portal has been activated.
     pub portal_active: bool,
+    /// Saved health bits for a live dragon; absent in older saves.
+    pub dragon_health_bits: Option<u32>,
 }
 
 impl Default for EndFight {
     fn default() -> Self {
-        Self { initialized: false, killed: false, crystal_mask: (1 << end::PILLAR_COUNT) - 1, portal_active: false }
+        Self { initialized: false, killed: false, crystal_mask: (1 << end::PILLAR_COUNT) - 1, portal_active: false, dragon_health_bits: None }
     }
 }
 
@@ -528,6 +530,12 @@ impl EndFight {
             match key.trim() {
                 "killed" => fight.killed = value.trim() == "1",
                 "portal_active" => fight.portal_active = value.trim() == "1",
+                "dragon_health_bits" => {
+                    fight.dragon_health_bits = value.trim().parse::<u32>().ok().filter(|bits| {
+                        let health = f32::from_bits(*bits);
+                        health.is_finite() && health > 0.0 && health <= DRAGON_MAX_HEALTH
+                    });
+                }
                 "crystals" => {
                     if let Ok(mask) = value.trim().parse::<u16>() {
                         fight.crystal_mask = mask & ((1 << end::PILLAR_COUNT) - 1);
@@ -541,12 +549,15 @@ impl EndFight {
 
     pub fn save(&self, dim_root: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dim_root)?;
-        let text = format!(
+        let mut text = format!(
             "killed={}\nportal_active={}\ncrystals={}\n",
             u8::from(self.killed),
             u8::from(self.portal_active),
             self.crystal_mask
         );
+        if let Some(bits) = self.dragon_health_bits {
+            text.push_str(&format!("dragon_health_bits={bits}\n"));
+        }
         let tmp = dim_root.join(format!("{FIGHT_FILE}.tmp"));
         std::fs::write(&tmp, text)?;
         std::fs::rename(tmp, dim_root.join(FIGHT_FILE))
@@ -760,7 +771,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tsr-end-fight-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(EndFight::load(&dir), EndFight::default());
-        let fight = EndFight { initialized: true, killed: true, crystal_mask: 0b10_0000_0101, portal_active: true };
+        let fight = EndFight { initialized: true, killed: true, crystal_mask: 0b10_0000_0101, portal_active: true, dragon_health_bits: None };
         fight.save(&dir).unwrap();
         let loaded = EndFight::load(&dir);
         assert!(loaded.killed && loaded.portal_active && !loaded.initialized);

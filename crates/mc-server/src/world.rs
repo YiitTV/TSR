@@ -12,13 +12,16 @@ use mc_protocol::{
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{config::WorldConfig, inventory::Inventory, nether, terrain};
+use crate::{config::WorldConfig, inventory::Inventory, nether, terrain, worldgen};
 
-const PLAYER_VERSION: u8 = 7;
+const PLAYER_VERSION: u8 = 9;
 const CHUNK_VERSION: u8 = 1;
 const COMMIT_MARKER: u32 = 0x524d_4331;
 const MAX_RECORD_SIZE: usize = 2 * 1024 * 1024;
 const MAX_LOG_SIZE: u64 = 64 * 1024 * 1024;
+const COMPACT_AT: u64 = 256 * 1024;
+const GENERATION_DIR: &str = "worldgen";
+const SEED_FILE: &str = "seed";
 
 type ChunkPos = (i32, i32);
 type BlockPos = (i32, i32, i32);
@@ -135,16 +138,59 @@ pub struct PlayerState {
     pub respawn_forced: bool,
     pub respawn_angle: f32,
     pub dimension: Dimension,
+    /// Per-book open/filter settings, bit 0 = open and bit 1 = filtering.
+    pub recipe_book_settings: [u8; 4],
+    pub statistics: PlayerStatistics,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PlayerStatistics {
+    pub deaths: u64,
+    pub jumps: u64,
+}
+
+impl PlayerStatistics {
+    pub fn record_death(&mut self) {
+        self.deaths = self.deaths.saturating_add(1).min(i64::MAX as u64);
+    }
+
+    pub fn record_jump(&mut self) {
+        self.jumps = self.jumps.saturating_add(1).min(i64::MAX as u64);
+    }
 }
 
 impl PlayerState {
     fn at_spawn(config: &WorldConfig) -> Self {
         let (spawn_x, spawn_z) = terrain::find_spawn(config.spawn_x, config.spawn_z);
+        Self::with_spawn_position(
+            spawn_x,
+            terrain::spawn_height(spawn_x, spawn_z),
+            spawn_z,
+            0.0,
+        )
+    }
+
+    fn at_world_spawn(x: i32, y: i32, z: i32, yaw: f32) -> Result<Self, WorldError> {
+        let spawn_x = f64::from(x) + 0.5;
+        let spawn_z = f64::from(z) + 0.5;
+        let overworld = Dimension::Overworld;
+        if !(overworld.min_y()..overworld.max_y()).contains(&y)
+            || !valid_position(spawn_x, f64::from(y), spawn_z)
+        {
+            return Err(WorldError::InvalidData("spawn position is outside the Overworld bounds"));
+        }
+        if !yaw.is_finite() {
+            return Err(WorldError::InvalidData("spawn yaw must be finite"));
+        }
+        Ok(Self::with_spawn_position(spawn_x, f64::from(y), spawn_z, yaw))
+    }
+
+    fn with_spawn_position(x: f64, y: f64, z: f64, yaw: f32) -> Self {
         Self {
-            x: spawn_x,
-            y: terrain::spawn_height(spawn_x, spawn_z),
-            z: spawn_z,
-            yaw: 0.0,
+            x,
+            y,
+            z,
+            yaw,
             pitch: 0.0,
             health: 20.0,
             food: 20,
@@ -161,6 +207,8 @@ impl PlayerState {
             respawn_forced: false,
             respawn_angle: 0.0,
             dimension: Dimension::Overworld,
+            recipe_book_settings: [0; 4],
+            statistics: PlayerStatistics::default(),
         }
     }
 
@@ -200,6 +248,11 @@ impl PlayerState {
         writer.put_bool(self.respawn_forced);
         writer.put_f32(self.respawn_angle);
         writer.put_u8(self.dimension.id());
+        for setting in self.recipe_book_settings {
+            writer.put_u8(setting);
+        }
+        writer.put_i64(self.statistics.deaths as i64);
+        writer.put_i64(self.statistics.jumps as i64);
         writer.into_inner()
     }
 
@@ -230,6 +283,8 @@ impl PlayerState {
             respawn_forced: false,
             respawn_angle: 0.0,
             dimension: Dimension::Overworld,
+            recipe_book_settings: [0; 4],
+            statistics: PlayerStatistics::default(),
         };
         if version >= 3 {
             state.exhaustion = reader.read_f32()?;
@@ -282,6 +337,21 @@ impl PlayerState {
             state.dimension = Dimension::from_id(dim_id)
                 .ok_or(WorldError::InvalidData("invalid player dimension"))?;
         }
+        if version >= 8 {
+            for setting in &mut state.recipe_book_settings {
+                *setting = reader.read_u8()?;
+            }
+        }
+        if version >= 9 {
+            state.statistics.deaths = reader
+                .read_i64()?
+                .try_into()
+                .map_err(|_| WorldError::InvalidData("invalid player death statistic"))?;
+            state.statistics.jumps = reader
+                .read_i64()?
+                .try_into()
+                .map_err(|_| WorldError::InvalidData("invalid player jump statistic"))?;
+        }
         reader.finish()?;
         state.validate()?;
         Ok(state)
@@ -305,6 +375,7 @@ impl PlayerState {
             || !self.xp_progress.is_finite()
             || !(0.0..=1.0).contains(&self.xp_progress)
             || self.xp_total < 0
+            || self.recipe_book_settings.iter().any(|setting| setting & !0b11 != 0)
         {
             return Err(WorldError::InvalidData("invalid player state"));
         }
@@ -332,11 +403,12 @@ pub fn valid_position(x: f64, y: f64, z: f64) -> bool {
 
 pub struct World {
     root: PathBuf,
+    seed: i64,
     spawn: RwLock<PlayerState>,
     changes: RwLock<WorldChanges>,
     nether_changes: RwLock<WorldChanges>,
     end_changes: RwLock<WorldChanges>,
-    storage_lock: Mutex<()>,
+    player_storage: Mutex<()>,
     on_block_change: RwLock<Option<BlockChangeHook>>,
     lighting: crate::lighting::LightEngine,
     on_light_update: RwLock<Option<LightUpdateHook>>,
@@ -345,8 +417,39 @@ pub struct World {
 }
 
 impl World {
+    const SPAWN_FILE: &str = "spawn";
+    const SPAWN_VERSION: u8 = 1;
+
+    #[cfg(test)]
     pub fn open(config: WorldConfig) -> Result<Self, WorldError> {
-        let spawn = PlayerState::at_spawn(&config);
+        Self::open_seeded(config, 0)
+    }
+
+    pub fn open_seeded(config: WorldConfig, configured_seed: i64) -> Result<Self, WorldError> {
+        fs::create_dir_all(&config.path)?;
+        let seed = resolve_seed(&config.path, configured_seed)?;
+        let spawn_path = config.path.join(GENERATION_DIR).join(Self::SPAWN_FILE);
+        let spawn = match fs::File::open(spawn_path) {
+            Ok(file) => {
+                // One version byte, three block coordinates, and the yaw in degrees.
+                let mut bytes = Vec::new();
+                file.take(18).read_to_end(&mut bytes)?;
+                let mut reader = PacketReader::new(&bytes);
+                if reader.read_u8()? != Self::SPAWN_VERSION {
+                    return Err(WorldError::InvalidData("unsupported world spawn version"));
+                }
+                let x = reader.read_i32()?;
+                let y = reader.read_i32()?;
+                let z = reader.read_i32()?;
+                let yaw = reader.read_f32()?;
+                reader.finish()?;
+                PlayerState::at_world_spawn(x, y, z, yaw)?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                worldgen::with_seed(seed, || PlayerState::at_spawn(&config))
+            }
+            Err(error) => return Err(error.into()),
+        };
         spawn.validate()?;
         fs::create_dir_all(config.path.join("players"))?;
         fs::create_dir_all(config.path.join("chunks"))?;
@@ -362,16 +465,25 @@ impl World {
         lighting.set_sign_store(signs.clone());
         Ok(Self {
             root: config.path,
+            seed,
             spawn: RwLock::new(spawn),
             changes: RwLock::new(changes),
             nether_changes: RwLock::new(nether_changes),
             end_changes: RwLock::new(end_changes),
-            storage_lock: Mutex::new(()),
+            player_storage: Mutex::new(()),
             on_block_change: RwLock::new(None),
             lighting,
             on_light_update: RwLock::new(None),
             signs,
         })
+    }
+
+    pub(crate) fn seed(&self) -> i64 {
+        self.seed
+    }
+
+    pub(crate) fn with_generation_seed<T>(&self, f: impl FnOnce() -> T) -> T {
+        worldgen::with_seed(self.seed, f)
     }
 
     /// Root storage folder for a dimension (`<root>` for Overworld, `<root>/DIM-1` for Nether).
@@ -429,6 +541,15 @@ impl World {
             .cloned()
     }
 
+    pub(crate) fn with_cached_chunk<R>(
+        &self,
+        dim: Dimension,
+        chunk: ChunkPos,
+        sample: impl FnOnce(crate::lighting::CachedChunkRead<'_>) -> R,
+    ) -> Option<R> {
+        self.lighting.with_cached_chunk(dim, chunk, sample)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn sky_light_sync(&self, x: i32, y: i32, z: i32) -> u8 {
         self.sky_light_sync_in(Dimension::Overworld, x, y, z)
@@ -436,8 +557,9 @@ impl World {
 
     #[allow(dead_code)]
     pub(crate) fn sky_light_sync_in(&self, dim: Dimension, x: i32, y: i32, z: i32) -> u8 {
-        self.lighting
-            .sky_light(dim, x, y, z, |cx, cz| self.chunk_changes_clone(dim, cx, cz))
+        self.with_generation_seed(|| {
+            self.lighting.sky_light(dim, x, y, z, |cx, cz| self.chunk_changes_clone(dim, cx, cz))
+        })
     }
 
     #[allow(dead_code)]
@@ -447,8 +569,9 @@ impl World {
 
     #[allow(dead_code)]
     pub(crate) fn block_light_sync_in(&self, dim: Dimension, x: i32, y: i32, z: i32) -> u8 {
-        self.lighting
-            .block_light(dim, x, y, z, |cx, cz| self.chunk_changes_clone(dim, cx, cz))
+        self.with_generation_seed(|| {
+            self.lighting.block_light(dim, x, y, z, |cx, cz| self.chunk_changes_clone(dim, cx, cz))
+        })
     }
 
     #[allow(dead_code)]
@@ -482,21 +605,46 @@ impl World {
             .clone()
     }
 
-    /// Updates the world spawn position and yaw (used by `/setworldspawn`).
-    pub fn set_world_spawn(&self, x: i32, y: i32, z: i32, yaw: f32) {
+    /// Persists the world spawn before publishing it to readers.
+    pub fn set_world_spawn(&self, x: i32, y: i32, z: i32, yaw: f32) -> Result<(), WorldError> {
+        let updated = PlayerState::at_world_spawn(x, y, z, yaw)?;
         let mut spawn = self
             .spawn
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        spawn.x = f64::from(x) + 0.5;
-        spawn.y = f64::from(y);
-        spawn.z = f64::from(z) + 0.5;
-        spawn.yaw = yaw;
+        let path = self.root.join(GENERATION_DIR).join(Self::SPAWN_FILE);
+        let temporary = path.with_extension(format!("{:016x}.tmp", rand::random::<u64>()));
+        let mut writer = PacketWriter::new();
+        writer.put_u8(Self::SPAWN_VERSION);
+        writer.put_i32(x);
+        writer.put_i32(y);
+        writer.put_i32(z);
+        writer.put_f32(yaw);
+
+        let mut file = OpenOptions::new().create_new(true).write(true).open(&temporary)?;
+        let written = file.write_all(&writer.into_inner()).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = written.and_then(|()| fs::rename(&temporary, path)) {
+            let _ = fs::remove_file(temporary);
+            return Err(error.into());
+        }
+        *spawn = updated;
+        Ok(())
     }
 
     pub async fn load_player(self: &Arc<Self>, uuid: Uuid) -> Result<PlayerState, WorldError> {
+        Ok(self.load_player_with_status(uuid).await?.0)
+    }
+
+    /// Loads a player's state and reports whether a saved player record exists.
+    /// A saved state can be identical to the world spawn, so callers must not
+    /// infer first login by comparing the state values.
+    pub async fn load_player_with_status(
+        self: &Arc<Self>,
+        uuid: Uuid,
+    ) -> Result<(PlayerState, bool), WorldError> {
         let world = self.clone();
-        tokio::task::spawn_blocking(move || world.load_player_sync(uuid)).await?
+        tokio::task::spawn_blocking(move || world.load_player_with_status_sync(uuid)).await?
     }
 
     pub async fn save_player(
@@ -673,11 +821,11 @@ impl World {
         chunk_x: i32,
         chunk_z: i32,
     ) -> Result<Vec<u8>, WorldError> {
-        let (packet, neighbor_updates) = self
-            .lighting
-            .encode_chunk_packet(dim, chunk_x, chunk_z, |cx, cz| {
+        let (packet, neighbor_updates) = self.with_generation_seed(|| {
+            self.lighting.encode_chunk_packet(dim, chunk_x, chunk_z, |cx, cz| {
                 self.chunk_changes_clone(dim, cx, cz)
-            });
+            })
+        });
         self.emit_light_updates(dim, neighbor_updates);
         Ok(packet)
     }
@@ -704,7 +852,7 @@ impl World {
             .get(&chunk)
             .and_then(|blocks| blocks.get(&local))
             .copied()
-            .unwrap_or_else(|| generated_block_at(dim, x, y, z)))
+            .unwrap_or_else(|| self.with_generation_seed(|| generated_block_at(dim, x, y, z))))
     }
 
     pub(crate) fn set_block_sync(&self, x: i32, y: i32, z: i32, state: u32) -> Result<u32, WorldError> {
@@ -723,11 +871,9 @@ impl World {
         let previous = {
             let chunk_key = (x.div_euclid(16), z.div_euclid(16));
             let local = (x.rem_euclid(16), y, z.rem_euclid(16));
-            let base = generated_block_at(dim, x, y, z);
-            let _storage = self
-                .storage_lock
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let base = self.with_generation_seed(|| generated_block_at(dim, x, y, z));
+            // The dimension's write guard serializes its chunk files. Player
+            // records and other dimensions can progress independently.
             let mut changes = self
                 .changes_for(dim)
                 .write()
@@ -754,18 +900,70 @@ impl World {
             }
             previous
         };
-        let light_updates = self.lighting.on_block_change(
-            dim,
-            x,
-            y,
-            z,
-            previous,
-            state,
-            |cx, cz| self.chunk_changes_clone(dim, cx, cz),
-        );
+        let light_updates = self.with_generation_seed(|| {
+            self.lighting.on_block_change(dim, x, y, z, previous, state, |cx, cz| {
+                self.chunk_changes_clone(dim, cx, cz)
+            })
+        });
         self.emit_light_updates(dim, light_updates);
         self.notify_block_change_in(dim, x, y, z, previous, state);
         Ok(previous)
+    }
+
+    /// Apply one chunk's portion of a bulk edit. Resolve filters against the
+    /// current snapshot under the write guard, after generating base terrain.
+    pub(crate) fn edit_chunk(
+        &self,
+        dim: Dimension,
+        chunk: ChunkPos,
+        positions: &[BlockPos],
+        target: impl Fn(BlockPos, u32) -> Option<u32>,
+    ) -> Result<Vec<(i32, i32, i32, u32, u32)>, WorldError> {
+        let bases = self.with_generation_seed(|| {
+            positions.iter().map(|&(x, y, z)| {
+                validate_block_position_in(dim, x, y, z)?;
+                if (x.div_euclid(16), z.div_euclid(16)) != chunk {
+                    return Err(WorldError::InvalidData("bulk edit crosses chunk boundary"));
+                }
+                Ok(generated_block_at(dim, x, y, z))
+            }).collect::<Result<Vec<_>, WorldError>>()
+        })?;
+        let mut edits = Vec::new();
+        {
+            let mut changes = self.changes_for(dim).write().unwrap_or_else(|e| e.into_inner());
+            let mut updated = changes.get(&chunk).cloned().unwrap_or_default();
+            for (&(x, y, z), base) in positions.iter().zip(bases) {
+                let local = (x.rem_euclid(16), y, z.rem_euclid(16));
+                let old = updated.get(&local).copied().unwrap_or(base);
+                let Some(new) = target((x, y, z), old) else { continue };
+                if old == new {
+                    continue;
+                }
+                if new == base {
+                    updated.remove(&local);
+                } else {
+                    updated.insert(local, new);
+                }
+                edits.push((x, y, z, old, new));
+            }
+            if edits.is_empty() {
+                return Ok(edits);
+            }
+            append_record(&self.chunk_path_in(dim, chunk), &encode_chunk_changes(&updated))?;
+            if updated.is_empty() {
+                changes.remove(&chunk);
+            } else {
+                changes.insert(chunk, updated);
+            }
+        }
+        let updates = self.with_generation_seed(|| {
+            self.lighting.on_block_changes(dim, &edits, |cx, cz| self.chunk_changes_clone(dim, cx, cz))
+        });
+        self.emit_light_updates(dim, updates);
+        for &(x, y, z, old, new) in &edits {
+            self.notify_block_change_in(dim, x, y, z, old, new);
+        }
+        Ok(edits)
     }
 
     /// Scans modified blocks in `dim` within horizontal Chebyshev `radius` of
@@ -818,20 +1016,24 @@ impl World {
     }
 
     fn load_player_sync(&self, uuid: Uuid) -> Result<PlayerState, WorldError> {
+        Ok(self.load_player_with_status_sync(uuid)?.0)
+    }
+
+    fn load_player_with_status_sync(&self, uuid: Uuid) -> Result<(PlayerState, bool), WorldError> {
         let _guard = self
-            .storage_lock
+            .player_storage
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let Some((record, _)) = read_last_record(&self.player_path(uuid))? else {
-            return Ok(self.spawn_state());
+            return Ok((self.spawn_state(), false));
         };
-        PlayerState::decode(&record)
+        Ok((PlayerState::decode(&record)?, true))
     }
 
     fn save_player_sync(&self, uuid: Uuid, state: &PlayerState) -> Result<(), WorldError> {
         state.validate()?;
         let _guard = self
-            .storage_lock
+            .player_storage
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         append_record(&self.player_path(uuid), &state.encode())
@@ -840,6 +1042,57 @@ impl World {
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
+}
+
+fn resolve_seed(root: &Path, configured: i64) -> Result<i64, WorldError> {
+    fn read_seed(directory: &Path) -> Result<Option<i64>, WorldError> {
+        if !directory.try_exists()? {
+            return Ok(None);
+        }
+        fs::read_to_string(directory.join(SEED_FILE))?
+            .trim()
+            .parse()
+            .map(Some)
+            .map_err(|_| WorldError::InvalidData("invalid worldgen/seed"))
+    }
+
+    let directory = root.join(GENERATION_DIR);
+    let saved = if let Some(seed) = read_seed(&directory)? {
+        seed
+    } else {
+        let mut seed = configured;
+        for name in ["players", "chunks", "DIM-1", "DIM1", "level.json"] {
+            if root.join(name).try_exists()? {
+                seed = 0;
+                break;
+            }
+        }
+
+        // Renaming the populated directory publishes the seed in one step and cannot
+        // replace the already populated directory of another opener.
+        let temp = root.join(format!(".worldgen-{:016x}.tmp", rand::random::<u64>()));
+        fs::create_dir(&temp)?;
+        let temp_seed = temp.join(SEED_FILE);
+        let written = (|| {
+            let mut file = fs::File::create(&temp_seed)?;
+            writeln!(file, "{seed}")?;
+            file.sync_all()
+        })();
+        let published = written.and_then(|()| fs::rename(&temp, &directory));
+        match published {
+            Ok(()) => seed,
+            Err(error) => {
+                let _ = fs::remove_file(&temp_seed);
+                let _ = fs::remove_dir(&temp);
+                read_seed(&directory)?.ok_or(error)?
+            }
+        }
+    };
+
+    if saved != configured {
+        return Err(WorldError::SeedMismatch { saved, configured });
+    }
+    Ok(saved)
 }
 
 fn generated_block_at(dim: Dimension, x: i32, y: i32, z: i32) -> u32 {
@@ -851,7 +1104,7 @@ fn generated_block_at(dim: Dimension, x: i32, y: i32, z: i32) -> u32 {
 }
 
 fn validate_block_position_in(dim: Dimension, x: i32, y: i32, z: i32) -> Result<(), WorldError> {
-    if x.abs() > 30_000_000 || z.abs() > 30_000_000 || !(dim.min_y()..dim.max_y()).contains(&y) {
+    if x.unsigned_abs() > 30_000_000 || z.unsigned_abs() > 30_000_000 || !(dim.min_y()..dim.max_y()).contains(&y) {
         return Err(WorldError::InvalidData(
             "block position is outside world bounds",
         ));
@@ -966,19 +1219,49 @@ fn read_last_record(path: &Path) -> Result<Option<(Vec<u8>, u64)>, WorldError> {
         if marker != COMMIT_MARKER || crc32fast::hash(payload) != checksum {
             break;
         }
-        last = Some(payload.to_vec());
+        // The cursor can advance into an incomplete or corrupt next record.
+        // Only a verified commit is a safe append boundary.
+        last = Some((payload, position as u64));
         if position != record_start + length + 12 {
             return Err(WorldError::InvalidData("invalid record boundary"));
         }
     }
-    Ok(last.map(|record| (record, position as u64)))
+    Ok(last.map(|(record, end)| (record.to_vec(), end)))
+}
+
+fn write_record(file: &mut fs::File, payload: &[u8]) -> std::io::Result<()> {
+    let mut record = Vec::with_capacity(payload.len() + 12);
+    record.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    record.extend_from_slice(payload);
+    record.extend_from_slice(&crc32fast::hash(payload).to_be_bytes());
+    record.extend_from_slice(&COMMIT_MARKER.to_be_bytes());
+    file.write_all(&record)
 }
 
 fn append_record(path: &Path, payload: &[u8]) -> Result<(), WorldError> {
     if payload.is_empty() || payload.len() > MAX_RECORD_SIZE {
         return Err(WorldError::InvalidData("invalid record length"));
     }
-    let valid_length = read_last_record(path)?.map_or(0, |(_, length)| length);
+    let last = read_last_record(path)?;
+    let valid_length = last.as_ref().map_or(0, |(_, length)| *length);
+    if let Some((previous, _)) = last {
+        if valid_length + payload.len() as u64 + 12 > COMPACT_AT {
+            // Keep one fallback snapshot. Never truncate the only valid copy.
+            let tmp = path.with_extension(format!("{:016x}.tmp", rand::random::<u64>()));
+            let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+            let result = (|| -> std::io::Result<()> {
+                write_record(&mut file, &previous)?;
+                write_record(&mut file, payload)?;
+                file.sync_all()?;
+                drop(file);
+                fs::rename(&tmp, path)
+            })();
+            if result.is_err() {
+                let _ = fs::remove_file(tmp);
+            }
+            return result.map_err(Into::into);
+        }
+    }
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -987,12 +1270,7 @@ fn append_record(path: &Path, payload: &[u8]) -> Result<(), WorldError> {
         .open(path)?;
     file.set_len(valid_length)?;
     file.seek(SeekFrom::Start(valid_length))?;
-    let mut record = Vec::with_capacity(payload.len() + 12);
-    record.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    record.extend_from_slice(payload);
-    record.extend_from_slice(&crc32fast::hash(payload).to_be_bytes());
-    record.extend_from_slice(&COMMIT_MARKER.to_be_bytes());
-    file.write_all(&record)?;
+    write_record(&mut file, payload)?;
     file.sync_data()?;
     Ok(())
 }
@@ -1012,6 +1290,8 @@ pub enum WorldError {
     Codec(#[from] CodecError),
     #[error("invalid world data: {0}")]
     InvalidData(&'static str),
+    #[error("game.seed is {configured}, but this world uses {saved}. Set game.seed to {saved} or select a new world.path")]
+    SeedMismatch { saved: i64, configured: i64 },
     #[error("world storage task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
 }
@@ -1020,12 +1300,88 @@ pub enum WorldError {
 mod tests {
     use super::*;
 
-    fn test_world() -> World {
-        let config = WorldConfig {
+    fn test_config() -> WorldConfig {
+        WorldConfig {
             path: std::env::temp_dir().join(format!("rustmc-world-{}", rand::random::<u64>())),
             ..WorldConfig::default()
+        }
+    }
+
+    fn test_world() -> World {
+        World::open(test_config()).unwrap()
+    }
+
+    #[test]
+    fn opened_world_uses_and_persists_its_generation_seed() {
+        let config = test_config();
+        let seeded = World::open_seeded(config.clone(), -42).unwrap();
+        let spawn = seeded.spawn_state();
+        let (sx, sy, sz) = (spawn.x.floor() as i32, spawn.y as i32, spawn.z.floor() as i32);
+        let floor = seeded.with_generation_seed(|| worldgen::height_at(sx, sz));
+        assert!((terrain::SEA_LEVEL..=110).contains(&floor));
+        assert!(crate::blocks::is_replaceable(seeded.block_state_sync(sx, sy, sz).unwrap()));
+        let position = (8, 8);
+        let column = |world: &World| -> Vec<u32> {
+            (terrain::MIN_Y..320)
+                .map(|y| world.block_state_sync(position.0, y, position.1).unwrap())
+                .collect()
         };
-        World::open(config).unwrap()
+        let blocks = column(&seeded);
+        let legacy: Vec<_> = (terrain::MIN_Y..320)
+            .map(|y| terrain::block_at(position.0, y, position.1))
+            .collect();
+        assert_ne!(blocks, legacy);
+
+        let modified_y = 100;
+        let modified = crate::blocks::BEDROCK;
+        seeded.set_block_sync(position.0, modified_y, position.1, modified).unwrap();
+        drop(seeded);
+        assert!(matches!(World::open_seeded(config.clone(), 0), Err(WorldError::SeedMismatch { saved: -42, configured: 0 })));
+
+        let reopened = World::open_seeded(config.clone(), -42).unwrap();
+        assert_eq!(reopened.seed(), -42);
+        let again = reopened.spawn_state();
+        assert_eq!((again.x, again.y, again.z), (spawn.x, spawn.y, spawn.z));
+        let mut expected = blocks;
+        expected[(modified_y - terrain::MIN_Y) as usize] = modified;
+        assert_eq!(column(&reopened), expected);
+        fs::remove_dir_all(config.path).unwrap();
+    }
+
+    #[test]
+    fn legacy_world_with_missing_seed_metadata_keeps_its_original_terrain() {
+        let config = test_config();
+        fs::create_dir_all(config.path.join("DIM-1/chunks")).unwrap();
+        assert!(matches!(World::open_seeded(config.clone(), 42), Err(WorldError::SeedMismatch { saved: 0, configured: 42 })));
+
+        let world = World::open(config.clone()).unwrap();
+        assert_eq!(world.seed(), 0);
+        let (x, y, z) = (8, 72, 8);
+        assert_eq!(world.block_state_sync(x, y, z).unwrap(), terrain::block_at(x, y, z));
+        fs::remove_dir_all(config.path).unwrap();
+    }
+
+    #[test]
+    fn concurrent_openers_cannot_assign_different_seeds_to_one_save() {
+        let config = test_config();
+        fs::create_dir(&config.path).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                barrier.wait();
+                resolve_seed(&config.path, 1)
+            });
+            let second = scope.spawn(|| {
+                barrier.wait();
+                resolve_seed(&config.path, -2)
+            });
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert!(matches!((first, second),
+            (Ok(1), Err(WorldError::SeedMismatch { saved: 1, configured: -2 }))
+                | (Err(WorldError::SeedMismatch { saved: -2, configured: 1 }), Ok(-2))
+        ));
+        fs::remove_dir_all(config.path).unwrap();
     }
 
     #[test]
@@ -1038,9 +1394,44 @@ mod tests {
         state.food = 17;
         state.exhaustion = 2.5;
         state.food_tick_timer = 79;
+        state.recipe_book_settings = [0b01, 0b10, 0b11, 0];
+        state.statistics.deaths = 12;
+        state.statistics.jumps = 4_321;
         state.inventory.add(28, 3);
         world.save_player_sync(uuid, &state).unwrap();
         assert_eq!(world.load_player_sync(uuid).unwrap(), state);
+        let mut version_8 = state.encode();
+        version_8[0] = 8;
+        version_8.truncate(version_8.len() - 16);
+        let legacy = PlayerState::decode(&version_8).unwrap();
+        assert_eq!(legacy.recipe_book_settings, state.recipe_book_settings);
+        assert_eq!(legacy.statistics, PlayerStatistics::default());
+        fs::remove_dir_all(world.root()).unwrap();
+    }
+
+    #[test]
+    fn player_statistics_increment_without_overflow() {
+        let mut stats = PlayerStatistics::default();
+        stats.record_death();
+        stats.record_jump();
+        assert_eq!(stats, PlayerStatistics { deaths: 1, jumps: 1 });
+        stats.deaths = i64::MAX as u64;
+        stats.record_death();
+        assert_eq!(stats.deaths, i64::MAX as u64);
+    }
+
+    #[test]
+    fn saved_player_equal_to_spawn_is_still_recognized_as_saved() {
+        let world = test_world();
+        let uuid = Uuid::from_bytes([19; 16]);
+        let spawn = world.spawn_state();
+
+        assert_eq!(world.load_player_with_status_sync(uuid).unwrap(), (spawn.clone(), false));
+        world.save_player_sync(uuid, &spawn).unwrap();
+
+        let (loaded, has_saved_state) = world.load_player_with_status_sync(uuid).unwrap();
+        assert_eq!(loaded, spawn);
+        assert!(has_saved_state);
         fs::remove_dir_all(world.root()).unwrap();
     }
 
@@ -1099,6 +1490,7 @@ mod tests {
         assert_eq!(loaded_v4.xp_progress, 0.0);
         assert_eq!(loaded_v4.xp_total, 0);
         assert_eq!(loaded_v4.respawn_pos, None);
+        assert_eq!(loaded_v4.statistics, PlayerStatistics::default());
 
         // Hand-built version 2 and 3 records with a hotbar-only inventory.
         for version in [2_u8, 3] {
@@ -1151,6 +1543,72 @@ mod tests {
         writer.put_bool(true);
         let loaded = PlayerState::decode(&writer.into_inner()).unwrap();
         assert!(loaded.inventory.slots.iter().all(|slot| slot.is_empty()));
+    }
+
+    #[test]
+    fn world_spawn_survives_restart_and_rejects_invalid_updates() {
+        let config = test_config();
+        let world = World::open(config.clone()).unwrap();
+        world.set_world_spawn(-14, 85, 21, 145.5).unwrap();
+        assert!(world.set_world_spawn(0, 900, 0, 0.0).is_err());
+        assert!(world.set_world_spawn(0, 85, 0, f32::NAN).is_err());
+        let saved = world.spawn_state();
+        assert_eq!((saved.x, saved.y, saved.z, saved.yaw), (-13.5, 85.0, 21.5, 145.5));
+        drop(world);
+        let reopened = World::open(config.clone()).unwrap();
+        assert_eq!(reopened.spawn_state(), saved);
+        assert_eq!(reopened.load_player_sync(Uuid::from_u128(77)).unwrap(), saved);
+        drop(reopened);
+        fs::write(config.path.join(GENERATION_DIR).join(World::SPAWN_FILE), [1, 2]).unwrap();
+        assert!(World::open(config.clone()).is_err());
+        fs::remove_dir_all(config.path).unwrap();
+    }
+
+    #[test]
+    fn bulk_edit_rejects_mixed_chunks_and_only_publishes_committed_changes() {
+        let world = test_world();
+        let dim = Dimension::Overworld;
+        let pos = (0, 250, 0);
+        let old = world.block_state_sync(0, 250, 0).unwrap();
+        let new = if old == crate::blocks::AIR { crate::blocks::STONE } else { crate::blocks::AIR };
+        let apply = |positions: &[BlockPos]| world.edit_chunk(dim, (0, 0), positions, |_, _| Some(new));
+        assert!(apply(&[pos, (16, 250, 0)]).is_err());
+        let path = world.chunk_path_in(dim, (0, 0));
+        assert!(!path.exists());
+        fs::create_dir(&path).unwrap();
+        assert!(apply(&[pos]).is_err());
+        assert_eq!(world.block_state_sync(0, 250, 0).unwrap(), old);
+        fs::remove_dir(&path).unwrap();
+        let edits = apply(&[pos, (1, 250, 0)]).unwrap();
+        assert!(!edits.is_empty());
+        let (payload, _) = read_last_record(&path).unwrap().unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), payload.len() as u64 + 12);
+        fs::remove_dir_all(world.root()).unwrap();
+    }
+
+    #[test]
+    fn compaction_preserves_fallback_and_repairs_corrupt_commit() {
+        let dir = test_config().path;
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.rmc");
+        let size = COMPACT_AT as usize / 3;
+        for value in 1..=6 {
+            append_record(&path, &vec![value; size]).unwrap();
+        }
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), 2 * (size + 12));
+        assert_eq!(read_last_record(&path).unwrap().unwrap().0, vec![6; size]);
+        for cut in [4, 13, size + 11, size + 12] {
+            let mut damaged = bytes[..size + 12 + cut].to_vec();
+            *damaged.last_mut().unwrap() ^= 1;
+            fs::write(&path, damaged).unwrap();
+            let (fallback, offset) = read_last_record(&path).unwrap().unwrap();
+            assert_eq!(fallback, vec![5; size]);
+            assert_eq!(offset, (size + 12) as u64);
+            append_record(&path, b"repaired").unwrap();
+            assert_eq!(read_last_record(&path).unwrap().unwrap().0, b"repaired");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

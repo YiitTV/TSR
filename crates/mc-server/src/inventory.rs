@@ -251,16 +251,21 @@ impl Inventory {
         &mut self.slots[index]
     }
 
-    /// Moves crafting-grid items back into the inventory (anything that does
-    /// not fit is deleted) and clears the craft output.
-    pub fn return_crafting_items(&mut self) {
+    /// Moves crafting-grid items back into the inventory and returns stacks
+    /// that did not fit. The caller must drop those stacks into the world.
+    pub fn return_crafting_items(&mut self) -> Vec<ItemStack> {
+        let mut overflow = Vec::new();
         for index in CRAFT_GRID {
             let stack = std::mem::take(&mut self.slots[index]);
             if !stack.is_empty() {
-                self.insert(stack);
+                let (rest, _) = self.insert(stack);
+                if !rest.is_empty() {
+                    overflow.push(rest);
+                }
             }
         }
         self.slots[CRAFT_OUTPUT] = ItemStack::EMPTY;
+        overflow
     }
 
     /// Maps a player-window slot to the "player inventory" index used by the
@@ -326,6 +331,22 @@ mod tests {
         assert_eq!(Inventory::player_inventory_index(8), Some(36));
         assert_eq!(Inventory::player_inventory_index(45), Some(40));
         assert_eq!(Inventory::player_inventory_index(2), None);
+    }
+
+    #[test]
+    fn returning_crafting_items_preserves_overflow_for_world_drop() {
+        let mut inventory = Inventory::default();
+        for slot in HOTBAR.chain(MAIN) {
+            inventory.slots[slot] = ItemStack::new(items::COBBLESTONE, 64);
+        }
+        inventory.slots[1] = ItemStack::new(items::DIRT, 3);
+        inventory.slots[CRAFT_OUTPUT] = ItemStack::new(items::OAK_PLANKS, 4);
+
+        let overflow = inventory.return_crafting_items();
+
+        assert_eq!(overflow, vec![ItemStack::new(items::DIRT, 3)]);
+        assert!(inventory.slots[1].is_empty());
+        assert!(inventory.slots[CRAFT_OUTPUT].is_empty());
     }
 
     #[test]

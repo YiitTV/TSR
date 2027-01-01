@@ -1,11 +1,8 @@
 //! Deterministic seeded terrain: value-noise heightmap, stone/deepslate
 //! underground with ore veins and tunnel caves, beaches and seas, trees and
-//! plants. Every chunk is a pure function of `(SEED, chunk x, chunk z)`.
+//! plants. Every chunk is a pure function of `(seed, chunk x, chunk z)`.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
-};
+use std::sync::Arc;
 
 use mc_protocol::chunk::{
     ChunkSection, Heightmaps, LIGHT_ARRAY_BYTES, LIGHT_SECTIONS, OVERWORLD_SECTIONS,
@@ -24,8 +21,6 @@ pub const GRASS: u32 = blocks::GRASS_BLOCK;
 #[allow(dead_code)]
 pub const DIRT: u32 = blocks::DIRT;
 
-/// World seed. Changing it changes every generated chunk.
-pub const SEED: u64 = 0x2C6F_1D3A_9B57_E481;
 pub const SEA_LEVEL: i32 = 63;
 pub const MIN_Y: i32 = -64;
 pub const WORLD_HEIGHT: usize = OVERWORLD_SECTIONS * 16;
@@ -161,7 +156,7 @@ type Columns = Arc<Vec<Column>>;
 /// Terrain columns of a chunk (`[z * 16 + x]`): the height from the vanilla noise terrain, the
 /// material the surface rule puts on top and the multi-noise biome at the surface.
 fn chunk_columns(chunk_x: i32, chunk_z: i32) -> Columns {
-    static CACHE: crate::worldgen::memo::Memo<(i32, i32), Columns> = crate::worldgen::memo::Memo::new(4096);
+    static CACHE: crate::worldgen::memo::SeededMemo<(i32, i32), Columns> = crate::worldgen::memo::SeededMemo::new(4096);
     CACHE.get_or_init((chunk_x, chunk_z), || compute_columns(chunk_x, chunk_z))
 }
 
@@ -252,7 +247,7 @@ fn index(x: usize, y: i32, z: usize) -> usize {
 /// Blocks after noise, surface rules and carvers (before features), cached.
 /// This is what the feature decorator (`worldgen::features`) works on.
 pub(crate) fn base_chunk(chunk_x: i32, chunk_z: i32) -> Arc<crate::worldgen::features::region::BaseChunk> {
-    static CACHE: crate::worldgen::memo::Memo<(i32, i32), Arc<BaseChunk>> = crate::worldgen::memo::Memo::new(BASE_CACHE);
+    static CACHE: crate::worldgen::memo::SeededMemo<(i32, i32), Arc<BaseChunk>> = crate::worldgen::memo::SeededMemo::new(BASE_CACHE);
     CACHE.get_or_init((chunk_x, chunk_z), || {
         let fill = crate::worldgen::fill_cached(chunk_x, chunk_z);
         let mut data: Vec<u16> = fill.blocks.clone();
@@ -261,7 +256,7 @@ pub(crate) fn base_chunk(chunk_x: i32, chunk_z: i32) -> Arc<crate::worldgen::fea
             let biomes = biomes.lock().unwrap_or_else(|e| e.into_inner());
             surface::system().build_surface(&mut data, &fill.surface, &biomes, chunk_x, chunk_z);
         }
-        crate::worldgen::features::carver::carve_chunk(&mut data, chunk_x, chunk_z, SEED as i64);
+        crate::worldgen::features::carver::carve_chunk(&mut data, chunk_x, chunk_z, crate::worldgen::seed());
         Arc::new(BaseChunk::from_full(data))
     })
 }
@@ -285,7 +280,7 @@ fn generate_blocks(chunk_x: i32, chunk_z: i32) -> ChunkBlocks {
 const CACHE_CAPACITY: usize = 192;
 
 fn chunk_blocks(chunk_x: i32, chunk_z: i32) -> Arc<ChunkBlocks> {
-    static CACHE: crate::worldgen::memo::Memo<(i32, i32), Arc<ChunkBlocks>> = crate::worldgen::memo::Memo::new(CACHE_CAPACITY);
+    static CACHE: crate::worldgen::memo::SeededMemo<(i32, i32), Arc<ChunkBlocks>> = crate::worldgen::memo::SeededMemo::new(CACHE_CAPACITY);
     CACHE.get_or_init((chunk_x, chunk_z), || Arc::new(generate_blocks(chunk_x, chunk_z)))
 }
 
@@ -320,6 +315,28 @@ pub fn find_spawn(x: f64, z: f64) -> (f64, f64) {
     };
     if dry(bx, bz) {
         return (x, z);
+    }
+    // Fully generating every 8-block probe can build thousands of chunks
+    // before a server with an ocean spawn even starts listening. For new seeds,
+    // shortlist likely land using density, then verify the actual floor.
+    // Keep the original search order for existing pre-seed saves.
+    if crate::worldgen::seed() != crate::worldgen::LEGACY_SEED {
+        let router = crate::worldgen::router();
+        for ring in 1..=64 {
+            let r = ring * 32;
+            for i in -ring..ring {
+                let o = i * 32;
+                for (dx, dz) in [(o, -r), (r, o), (-o, r), (-r, -o)] {
+                    let (px, pz) = (bx + dx, bz + dz);
+                    if router.sample("final_density", px, SEA_LEVEL, pz) > 0.0
+                        && router.sample("final_density", px, 111, pz) <= 0.0
+                        && dry(px, pz)
+                    {
+                        return (f64::from(px) + 0.5, f64::from(pz) + 0.5);
+                    }
+                }
+            }
+        }
     }
     for ring in 1..=256 {
         let r = ring * 8;
@@ -509,6 +526,36 @@ mod tests {
             assert_eq!(first, second);
             assert_eq!(generate_sections(x, z), generate_sections(x, z));
         }
+    }
+
+    #[test]
+    fn terrain_and_biomes_are_repeatable_across_reopened_and_parallel_seed_contexts() {
+        // Model reopening a world by leaving its seed context and entering it again. Run the
+        // same comparison concurrently as well: all terrain and biome caches must be seed-keyed.
+        fn snapshot(seed: i64) -> (Vec<u16>, Vec<u8>, Vec<(i32, Surface, Biome)>) {
+            crate::worldgen::with_seed(seed, || {
+                let (cx, cz) = (-3, 5);
+                let blocks = generate_blocks(cx, cz);
+                let biomes = chunk_biome_cells(cx, cz);
+                let columns = (0..16).map(|i| {
+                    let c = column(cx * 16 + i, cz * 16 + (15 - i));
+                    (c.height, c.surface, c.biome)
+                }).collect();
+                (blocks, biomes, columns)
+            })
+        }
+
+        let a = snapshot(123_456_789);
+        let b = snapshot(-9_876_543_210);
+        assert_ne!(a, b, "different seeds must change terrain or biomes");
+
+        let reopened = snapshot(123_456_789);
+        assert_eq!(a, reopened, "reopening the same seed changed generated data");
+
+        let same_seed = std::thread::spawn(|| snapshot(123_456_789));
+        let other_seed = std::thread::spawn(|| snapshot(-9_876_543_210));
+        assert_eq!(a, same_seed.join().expect("same-seed generation thread"));
+        assert_eq!(b, other_seed.join().expect("other-seed generation thread"));
     }
 
     #[test]

@@ -201,7 +201,7 @@ impl MobState {
         if self.kind == MobKind::MagmaCube {
             self.kind.half_width() * f64::from(self.effective_size())
         } else {
-            self.kind.half_width()
+            self.kind.half_width() * crate::animals::size_scale(self)
         }
     }
 
@@ -209,7 +209,7 @@ impl MobState {
         if self.kind == MobKind::MagmaCube {
             self.kind.height() * f64::from(self.effective_size())
         } else {
-            self.kind.height()
+            self.kind.height() * crate::animals::size_scale(self)
         }
     }
 

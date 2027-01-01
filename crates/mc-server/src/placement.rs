@@ -122,6 +122,10 @@ pub fn place(block: &BlockDef, ctx: &PlaceCtx) -> Option<Placed> {
     let look_h = horizontal_facing(ctx.yaw);
     let mut b = block;
     let mut vals: Vec<(&str, &str)> = Vec::new();
+    if block.name.ends_with("_leaves") {
+        // Player-placed leaves never decay.
+        vals.push(("persistent", "true"));
+    }
 
     if block.placement == Placement::Torch || block.prop_index("rotation").is_some() {
         // Wall-mounted variants (torches, signs, banners, heads).

@@ -207,6 +207,17 @@ impl AdminStore {
             .map_or(0, |entry| entry.level.min(4))
     }
 
+    /// Spawn protection is inactive until an operator exists.
+    pub fn spawn_protection_applies(&self, uuid: Uuid) -> bool {
+        let uuid = uuid.to_string();
+        let data = self.lock();
+        !data.ops.is_empty()
+            && !data
+                .ops
+                .iter()
+                .any(|entry| entry.uuid.eq_ignore_ascii_case(&uuid))
+    }
+
     pub fn ops(&self) -> Vec<OpEntry> {
         self.lock().ops.clone()
     }

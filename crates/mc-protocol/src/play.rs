@@ -20,6 +20,7 @@ pub const CLIENT_CHUNK_BATCH_RECEIVED_ID: i32 = 0x0a;
 pub const CLIENT_SETTINGS_ID: i32 = 0x0d;
 pub const CLIENT_TELEPORT_CONFIRM_ID: i32 = 0x00;
 pub const CLIENT_CLIENT_COMMAND_ID: i32 = 0x0b;
+pub const SERVER_STATISTICS_ID: i32 = 0x03;
 pub const CLIENT_KEEP_ALIVE_ID: i32 = 0x1b;
 pub const CLIENT_POSITION_ID: i32 = 0x1d;
 pub const CLIENT_POSITION_LOOK_ID: i32 = 0x1e;
@@ -258,6 +259,26 @@ pub fn encode_abilities() -> Vec<u8> {
     writer.put_f32(0.05);
     writer.put_f32(0.1);
     writer.into_inner()
+}
+
+/// Java 1.21.11 custom stat registry order. Wire counters are non-negative VarInts.
+pub fn encode_statistics(jumps: u64, deaths: u64) -> Vec<u8> {
+    const CUSTOM: i32 = 8;
+    const JUMP: i32 = 23;
+    const DEATHS: i32 = 32;
+    let mut writer = PacketWriter::new();
+    writer.put_varint(2);
+    for (id, value) in [(JUMP, jumps), (DEATHS, deaths)] {
+        writer.put_varint(CUSTOM);
+        writer.put_varint(id);
+        writer.put_varint(value.min(i32::MAX as u64) as i32);
+    }
+    writer.into_inner()
+}
+
+#[test]
+fn statistics_clamp_large_counters_on_the_wire() {
+    assert_eq!(encode_statistics(u64::MAX, 1), [2, 8, 23, 255, 255, 255, 255, 7, 8, 32, 1]);
 }
 
 pub fn encode_health(health: f32, food: i32, saturation: f32) -> Vec<u8> {

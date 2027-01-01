@@ -500,6 +500,7 @@ pub fn player_death_packet_and_broadcast(
 
 pub fn mob_ambient_sound(kind: MobKind) -> Option<&'static str> {
     match kind {
+        MobKind::Cod => Some("minecraft:entity.cod.ambient"),
         MobKind::Cow => Some("minecraft:entity.cow.ambient"),
         MobKind::Pig => Some("minecraft:entity.pig.ambient"),
         MobKind::Sheep => Some("minecraft:entity.sheep.ambient"),
@@ -523,11 +524,13 @@ pub fn mob_ambient_sound(kind: MobKind) -> Option<&'static str> {
         MobKind::Witch => Some("minecraft:entity.witch.ambient"),
         MobKind::Vindicator => Some("minecraft:entity.vindicator.ambient"),
         MobKind::Evoker => Some("minecraft:entity.evoker.ambient"),
+        k @ crate::mobs::animal_kinds!() => crate::animals::sounds_of(k).0,
     }
 }
 
 pub fn mob_hurt_sound(kind: MobKind) -> &'static str {
     match kind {
+        MobKind::Cod => "minecraft:entity.cod.hurt",
         MobKind::Cow => "minecraft:entity.cow.hurt",
         MobKind::Pig => "minecraft:entity.pig.hurt",
         MobKind::Sheep => "minecraft:entity.sheep.hurt",
@@ -551,11 +554,13 @@ pub fn mob_hurt_sound(kind: MobKind) -> &'static str {
         MobKind::Witch => "minecraft:entity.witch.hurt",
         MobKind::Vindicator => "minecraft:entity.vindicator.hurt",
         MobKind::Evoker => "minecraft:entity.evoker.hurt",
+        k @ crate::mobs::animal_kinds!() => crate::animals::sounds_of(k).1,
     }
 }
 
 pub fn mob_death_sound(kind: MobKind) -> &'static str {
     match kind {
+        MobKind::Cod => "minecraft:entity.cod.death",
         MobKind::Cow => "minecraft:entity.cow.death",
         MobKind::Pig => "minecraft:entity.pig.death",
         MobKind::Sheep => "minecraft:entity.sheep.death",
@@ -579,6 +584,7 @@ pub fn mob_death_sound(kind: MobKind) -> &'static str {
         MobKind::Witch => "minecraft:entity.witch.death",
         MobKind::Vindicator => "minecraft:entity.vindicator.death",
         MobKind::Evoker => "minecraft:entity.evoker.death",
+        k @ crate::mobs::animal_kinds!() => crate::animals::sounds_of(k).2,
     }
 }
 

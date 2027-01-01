@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::{task::JoinHandle, time::MissedTickBehavior};
+use tokio::{sync::watch, task::JoinHandle};
 
 use crate::{
     blocks,
@@ -310,6 +310,7 @@ pub struct BlockTickManager {
     world: Arc<World>,
     players: Arc<PlayerRegistry>,
     entities: Arc<EntityManager>,
+    simulation_distance: u8,
     queue: Mutex<QueueState>,
     redstone: Arc<RedstoneEngine>,
     fire: crate::fire::FireSim,
@@ -323,11 +324,26 @@ impl BlockTickManager {
         players: Arc<PlayerRegistry>,
         entities: Arc<EntityManager>,
     ) -> Arc<Self> {
+        Self::with_simulation_distance(
+            world,
+            players,
+            entities,
+            crate::config::PlayConfig::default().simulation_distance,
+        )
+    }
+
+    pub fn with_simulation_distance(
+        world: Arc<World>,
+        players: Arc<PlayerRegistry>,
+        entities: Arc<EntityManager>,
+        simulation_distance: u8,
+    ) -> Arc<Self> {
         let redstone = RedstoneEngine::new(world.clone(), players.clone(), entities.clone());
         let manager = Arc::new(Self {
             world: world.clone(),
             players,
             entities,
+            simulation_distance,
             queue: Mutex::new(QueueState::default()),
             redstone,
             fire: crate::fire::FireSim::new(),
@@ -431,6 +447,9 @@ impl BlockTickManager {
             }
             // Neighbor-driven shape update (faces, support) on the next tick.
             self.schedule_in(dim, x, y, z, 1);
+        } else if crate::bonemeal::composter_ready(state).is_some() {
+            // A full composter (level 7) becomes ready after 20 ticks.
+            self.schedule_in(dim, x, y, z, 20);
         } else if is_gravity_block(state) && y > dim.min_y() {
             if let Ok(below) = self.world.block_state_sync_in(dim, x, y - 1, z) {
                 if is_free_for_falling(below) {
@@ -444,6 +463,7 @@ impl BlockTickManager {
     /// ticks and broadcasting any resulting block changes (batched per section & dimension).
     pub fn tick(&self) {
         self.redstone.tick();
+        self.random_tick_pass();
         let fire_rules = self.fire_rules();
         let now_tick = self.current_tick();
         if now_tick % crate::fire::LAVA_PASS_INTERVAL == 0 {
@@ -508,15 +528,20 @@ impl BlockTickManager {
     }
 
     /// Runs [`BlockTickManager::tick`] at 20 TPS on a blocking worker thread.
-    pub fn spawn_tick_task(self: &Arc<Self>) -> JoinHandle<()> {
+    pub fn spawn_tick_task_until(self: &Arc<Self>, shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
         let manager = self.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(50));
-            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            loop {
-                interval.tick().await;
-                let manager = manager.clone();
-                let _ = tokio::task::spawn_blocking(move || manager.tick()).await;
+        crate::schedule::periodic(shutdown, Duration::from_millis(50), true, move || {
+            let manager = manager.clone();
+            async move {
+                let start = std::time::Instant::now();
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    manager.tick();
+                    if let Some(game) = manager.game.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        game.block_stats.record(start);
+                    }
+                }).await {
+                    tracing::error!(%error, "block tick failed");
+                }
             }
         })
     }
@@ -535,6 +560,47 @@ impl BlockTickManager {
                 changed.push((x, y, z, new_state));
             }
         }
+    }
+
+    /// Vanilla random ticks (crops, spreading, decay, weather) and lightning near players.
+    fn random_tick_pass(&self) {
+        let Some(game) = self.game.read().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return;
+        };
+        let now = self.current_tick();
+        let level = game.snapshot();
+        let rules = crate::random_ticks::PassRules::from_level(&level);
+        let mut rng = rand::thread_rng();
+        let mut overworld_chunks = HashSet::new();
+        for dim in [Dimension::Overworld, Dimension::Nether, Dimension::End] {
+            let positions = self
+                .players
+                .list_in(dim)
+                .into_iter()
+                .filter(|p| p.game_mode != 3)
+                .map(|p| (p.chunk_pos(), p.view_distance));
+            let mut chunks = crate::random_ticks::tick_chunks(positions, self.simulation_distance);
+            if chunks.is_empty() {
+                continue;
+            }
+            let result = crate::random_ticks::run_cached_pass(
+                &self.world,
+                dim,
+                &mut chunks,
+                &rules,
+                &mut rng,
+            );
+            if !result.changes.is_empty() {
+                self.players.broadcast_block_changes_in(dim, &result.changes, None);
+            }
+            for ((x, y, z), item, n) in result.drops {
+                self.entities.drop_block_item_in(dim, x, y, z, ItemStack::new(item, n));
+            }
+            if dim == Dimension::Overworld {
+                overworld_chunks = chunks;
+            }
+        }
+        crate::lightning::tick(&self.world, &self.players, &self.entities, &game, now, &overworld_chunks, &mut rng);
     }
 
     fn process_position(
@@ -562,6 +628,10 @@ impl BlockTickManager {
             ) {
                 self.schedule_in(dim, x, y, z, next);
             }
+            return;
+        }
+        if let Some(ready) = crate::bonemeal::composter_ready(state) {
+            self.set_and_record(dim, x, y, z, ready, changed);
             return;
         }
         if let Some((kind, level)) = fluid_of(state) {

@@ -295,7 +295,7 @@ impl EntityManager {
     }
 
     /// Ticks blaze spawner blocks near Nether players and spawns blazes.
-    pub(super) fn run_nether_spawners(&self, nether_players: &[crate::players::PlayerSnapshot], allow_spawning: bool) {
+    pub(super) fn run_nether_spawners(&self, nether_players: &[crate::players::PlayerSnapshot]) {
         let mut candidates: HashSet<[i32; 3]> = HashSet::new();
         for player in nether_players.iter().filter(|p| p.game_mode != 3) {
             for fortress in nether_fortress::fortresses_near(player.x, player.z, nether_mobs::SPAWNER_ACTIVATION_RANGE) {
@@ -327,9 +327,6 @@ impl EntityManager {
             let Some(attempts) = timer.tick(true, &mut rng) else {
                 continue;
             };
-            if !allow_spawning {
-                continue;
-            }
             let world = &self.world;
             let free = |x: i32, y: i32, z: i32| {
                 world
@@ -580,6 +577,20 @@ mod tests {
         let (manager, players) = setup();
         let fortress = nether_fortress::fortress_for_region(0, 0);
         let spawner = fortress.spawners[0];
+        // Avoid random failed attempts against fortress walls influencing this timing test.
+        let mut chunks = std::collections::HashMap::<(i32, i32), Vec<(i32, i32, i32)>>::new();
+        for x in spawner[0] - 4..=spawner[0] + 4 {
+            for z in spawner[2] - 4..=spawner[2] + 4 {
+                for y in spawner[1] - 1..=spawner[1] + 3 {
+                    if [x, y, z] != spawner {
+                        chunks.entry((x.div_euclid(16), z.div_euclid(16))).or_default().push((x, y, z));
+                    }
+                }
+            }
+        }
+        for (chunk, positions) in chunks {
+            manager.world.edit_chunk(Dimension::Nether, chunk, &positions, |_, _| Some(blocks::AIR)).unwrap();
+        }
         // Far player: timer never advances, no blazes.
         let near_spawner = |manager: &EntityManager| {
             manager
@@ -617,6 +628,41 @@ mod tests {
         }
         let tick = first_spawn_tick.expect("blaze spawned within 40 s");
         assert!(tick >= 150, "not before ~10 s: {tick}");
+    }
+
+    #[test]
+    fn mob_spawning_rule_pauses_blaze_spawner_timers() {
+        use crate::game_state::RULE_DO_MOB_SPAWNING;
+
+        let (manager, players) = setup();
+        let spawner = nether_fortress::fortress_for_region(0, 0).spawners[0];
+        let (_id, _rx) = join(
+            &players,
+            5,
+            spawner.map(|coord| f64::from(coord) + 0.5),
+            Dimension::Nether,
+        );
+        let timer = || {
+            manager
+                .spawner_timers
+                .lock()
+                .unwrap()
+                .get(&spawner)
+                .copied()
+        };
+
+        manager.game.set_gamerule(RULE_DO_MOB_SPAWNING, "false").unwrap();
+        manager.tick();
+        assert!(timer().is_none());
+
+        manager.game.set_gamerule(RULE_DO_MOB_SPAWNING, "true").unwrap();
+        manager.tick();
+        let active = timer().expect("nearby spawner starts its timer");
+
+        manager.game.set_gamerule(RULE_DO_MOB_SPAWNING, "false").unwrap();
+        manager.tick();
+        assert_eq!(timer(), Some(active));
+        std::fs::remove_dir_all(manager.world.root()).unwrap();
     }
 
     #[test]

@@ -598,7 +598,12 @@ pub fn tick_hopper(
         let (dx, dy, dz) = placement::dir_offset(facing);
         let dest_pos = (pos.0 + dx, pos.1 + dy, pos.2 + dz);
         if let Ok(dest_state) = world.block_state_sync_in(dim, dest_pos.0, dest_pos.1, dest_pos.2) {
-            if let Some(dest) = target_of_state(dest_state, dest_pos) {
+            if facing == "down" && crate::farming::nm(dest_state) == "composter" {
+                if crate::bonemeal::hopper_push_into_composter(world, stores, dim, pos, dest_pos, dest_state) {
+                    moved = true;
+                    touched.push((dim, dest_pos));
+                }
+            } else if let Some(dest) = target_of_state(dest_state, dest_pos) {
                 let face = match facing {
                     "down" => Face::Top,
                     "up" => Face::Bottom,
@@ -614,7 +619,12 @@ pub fn tick_hopper(
     if !stores.is_full(me) {
         let above = (pos.0, pos.1 + 1, pos.2);
         let above_state = world.block_state_sync_in(dim, above.0, above.1, above.2).unwrap_or(blocks::AIR);
-        if let Some(source) = target_of_state(above_state, above) {
+        if crate::farming::nm(above_state) == "composter" {
+            if crate::bonemeal::hopper_pull_from_composter(world, stores, dim, pos, above, above_state) {
+                moved = true;
+                touched.push((dim, above));
+            }
+        } else if let Some(source) = target_of_state(above_state, above) {
             if stores.pull_one_into_hopper(source, Face::Bottom, pos) {
                 moved = true;
                 touched.push((dim, above));

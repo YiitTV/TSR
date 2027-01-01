@@ -4,6 +4,7 @@
 
 use std::{net::IpAddr, time::Duration};
 
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use crate::{
@@ -323,23 +324,30 @@ pub fn cmd_deop(ctx: &CommandContext, args: &[parser::Token]) -> CommandOutput {
 }
 
 pub async fn cmd_save_all(ctx: &CommandContext) -> CommandOutput {
+    let deadline = Instant::now() + Duration::from_secs(3);
     let waiters = ctx.players.request_save_all();
-    let game = ctx.game.clone();
-    let entities = ctx.entities.clone();
-    let save_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        game.save()?;
-        entities.save()?;
-        Ok(())
-    })
-    .await
-    .map_err(|e| format!("Save task failed: {e}"))?;
-    save_res.map_err(|e| format!("Could not save world state: {e}"))?;
-    let _ = tokio::time::timeout(Duration::from_secs(3), async {
-        for waiter in waiters {
-            let _ = waiter.await;
+    let world_save = crate::server::save_state(ctx.game.clone(), ctx.entities.clone());
+    let player_saves = async {
+        let mut failures = Vec::new();
+        for (name, waiter) in waiters {
+            let reason = match timeout_at(deadline, waiter).await {
+                Ok(Ok(Ok(()))) => continue,
+                Ok(Ok(Err(error))) => error.to_string(),
+                Ok(Err(_)) => "connection closed before confirming the save".to_owned(),
+                Err(_) => "save timed out".to_owned(),
+            };
+            failures.push(format!("{name} ({reason})"));
         }
-    })
-    .await;
+        failures
+    };
+    let (world_result, player_failures) = tokio::join!(world_save, player_saves);
+    world_result.map_err(|e| format!("Could not save world state: {e}"))?;
+    if !player_failures.is_empty() {
+        return Err(format!(
+            "Could not save players: {}",
+            player_failures.join(", ")
+        ));
+    }
     Ok(vec![Feedback::ok("Saved the game")])
 }
 

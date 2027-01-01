@@ -36,7 +36,7 @@ pub mod temples;
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::Arc,
 };
 
 use self::{
@@ -50,7 +50,7 @@ use crate::{blocks, terrain};
 pub const START_RADIUS: i32 = 8;
 
 pub fn world_seed() -> i64 {
-    terrain::SEED as i64
+    super::seed()
 }
 
 // ---------------------------------------------------------------- placement math
@@ -448,7 +448,7 @@ fn generate(set: &'static SetDef, def: &'static StructureDef, cx: i32, cz: i32) 
 
 /// Picks and generates the structure of `set` that starts in chunk `(cx, cz)`.
 fn start_for(set: &'static SetDef, cx: i32, cz: i32) -> Option<Arc<Start>> {
-    static CACHE: crate::worldgen::memo::Memo<(usize, i32, i32), Option<Arc<Start>>> = crate::worldgen::memo::Memo::new(4096);
+    static CACHE: super::memo::SeededMemo<(usize, i32, i32), Option<Arc<Start>>> = super::memo::SeededMemo::new(4096);
     let key = (set as *const SetDef as usize, cx, cz);
     CACHE.get_or_init(key, || start_for_uncached(set, cx, cz))
 }
@@ -488,33 +488,47 @@ fn start_for_uncached(set: &'static SetDef, cx: i32, cz: i32) -> Option<Arc<Star
 /// Every structure start whose start chunk lies within `radius` chunks of `(cx, cz)`.
 pub fn starts_near(cx: i32, cz: i32, radius: i32) -> Arc<Vec<Arc<Start>>> {
     type Window = Arc<Vec<Arc<Start>>>;
-    static CACHE: crate::worldgen::memo::Memo<(i32, i32, i32), Window> = crate::worldgen::memo::Memo::new(1024);
+    static CACHE: super::memo::SeededMemo<(i32, i32, i32), Window> = super::memo::SeededMemo::new(1024);
     CACHE.get_or_init((cx, cz, radius), || starts_near_uncached(cx, cz, radius))
 }
 
 fn starts_near_uncached(cx: i32, cz: i32, radius: i32) -> Arc<Vec<Arc<Start>>> {
-    let seed = world_seed();
     let mut out = Vec::new();
     for set in &data::data().sets {
         // Bastions are placed by the Nether generator (`dimstarts`).
         if set.name == "nether_complexes" {
             continue;
         }
-        let p = &set.placement;
-        for gz in cell_of(cz - radius, p.spacing)..=cell_of(cz + radius, p.spacing) {
-            for gx in cell_of(cx - radius, p.spacing)..=cell_of(cx + radius, p.spacing) {
-                let (px, pz) = potential_chunk(seed, p, gx, gz);
-                if (px - cx).abs() > radius || (pz - cz).abs() > radius || !is_start_chunk(seed, p, px, pz) {
-                    continue;
-                }
-                if let Some(start) = start_for(set, px, pz) {
-                    out.push(start);
-                }
-            }
-        }
+        collect_set_starts(set, cx, cz, radius, &mut out);
     }
     out.extend(extra::starts_near(cx, cz, radius));
     Arc::new(out)
+}
+
+// The village activation radius extends past the terrain generation window.
+// Avoid generating every unrelated structure in those extra chunks on a tick.
+pub(crate) fn village_starts_near(cx: i32, cz: i32, radius: i32) -> Vec<Arc<Start>> {
+    let mut out = Vec::new();
+    if let Some(set) = data::set("villages") {
+        collect_set_starts(set, cx, cz, radius, &mut out);
+    }
+    out
+}
+
+fn collect_set_starts(set: &'static SetDef, cx: i32, cz: i32, radius: i32, out: &mut Vec<Arc<Start>>) {
+    let seed = world_seed();
+    let p = &set.placement;
+    for gz in cell_of(cz - radius, p.spacing)..=cell_of(cz + radius, p.spacing) {
+        for gx in cell_of(cx - radius, p.spacing)..=cell_of(cx + radius, p.spacing) {
+            let (px, pz) = potential_chunk(seed, p, gx, gz);
+            if (px - cx).abs() > radius || (pz - cz).abs() > radius || !is_start_chunk(seed, p, px, pz) {
+                continue;
+            }
+            if let Some(start) = start_for(set, px, pz) {
+                out.push(start);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

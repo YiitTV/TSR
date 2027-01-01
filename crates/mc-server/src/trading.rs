@@ -1,7 +1,6 @@
 //! Villager professions and trading.
 //!
-//! * Trade tables for levels 1 and 2 of nine professions (later levels only
-//!   raise the level/xp bar, no further trades are generated).
+//! * Trade tables for all five levels of nine professions.
 //! * Packets (protocol 774): Open Screen with menu type `merchant` (19),
 //!   clientbound Merchant Offers (`0x32`, `trade_list`), serverbound Select
 //!   Trade (`0x32`), and the `villager_data` entity metadata (index 18,
@@ -254,7 +253,39 @@ const FLETCHER_1: &[Listing] = &[
 ];
 const FLETCHER_2: &[Listing] = &[buy(ti::FLINT, 26, 12, 10), sell(2, ti::BOW, 1, 12, 5, 0.05)];
 const CARTOGRAPHER_1: &[Listing] = &[buy(ti::PAPER, 24, 16, 2), sell(7, ti::MAP, 1, 12, 1, 0.05)];
-const CARTOGRAPHER_2: &[Listing] = &[buy(ti::GLASS_PANE, 11, 16, 10)];
+const CARTOGRAPHER_2: &[Listing] = &[
+    buy(ti::GLASS_PANE, 11, 16, 10),
+    sell(4, ti::COMPASS, 1, 12, 5, 0.05),
+];
+
+// Journeyman, expert and master offer pools. Each level grants two offers.
+const FARMER_3: &[Listing] = &[buy(ti::MELON, 4, 12, 20), sell(3, ti::PUMPKIN_PIE, 3, 12, 10, 0.05)];
+const FARMER_4: &[Listing] = &[buy(ti::PUMPKIN, 6, 12, 30), sell(1, ti::CAKE, 1, 12, 15, 0.05)];
+const FARMER_5: &[Listing] = &[sell(3, ti::GOLDEN_CARROT, 3, 12, 30, 0.05), sell(1, ti::PUMPKIN_PIE, 4, 12, 30, 0.05)];
+const LIBRARIAN_3: &[Listing] = &[buy(ti::INK_SAC, 5, 12, 20), sell(1, ti::CLOCK, 1, 12, 10, 0.05)];
+const LIBRARIAN_4: &[Listing] = &[buy(ti::INK_SAC, 4, 12, 30), book(15)];
+const LIBRARIAN_5: &[Listing] = &[sell(5, ti::NAME_TAG, 1, 12, 30, 0.05), book(30)];
+const ARMORER_3: &[Listing] = &[buy(ti::LAVA_BUCKET, 1, 12, 20), sell(8, ti::IRON_CHESTPLATE, 1, 12, 10, 0.2)];
+const ARMORER_4: &[Listing] = &[buy(ti::DIAMOND, 1, 12, 30), sell(16, ti::DIAMOND_CHESTPLATE, 1, 12, 15, 0.2)];
+const ARMORER_5: &[Listing] = &[sell(5, ti::DIAMOND_HELMET, 1, 12, 30, 0.2), sell(8, ti::DIAMOND_BOOTS, 1, 12, 30, 0.2)];
+const WEAPONSMITH_3: &[Listing] = &[buy(ti::FLINT, 24, 12, 20), sell(8, ti::IRON_SWORD, 1, 12, 10, 0.2)];
+const WEAPONSMITH_4: &[Listing] = &[buy(ti::DIAMOND, 1, 12, 30), sell(13, ti::DIAMOND_SWORD, 1, 12, 15, 0.2)];
+const WEAPONSMITH_5: &[Listing] = &[sell(9, ti::DIAMOND_AXE, 1, 12, 30, 0.2), sell(13, ti::DIAMOND_SWORD, 1, 12, 30, 0.2)];
+const TOOLSMITH_3: &[Listing] = &[buy(ti::FLINT, 30, 12, 20), sell(8, ti::STONE_PICKAXE, 1, 12, 10, 0.2)];
+const TOOLSMITH_4: &[Listing] = &[buy(ti::DIAMOND, 1, 12, 30), sell(3, ti::DIAMOND_PICKAXE, 1, 12, 15, 0.2)];
+const TOOLSMITH_5: &[Listing] = &[sell(4, ti::DIAMOND_HOE, 1, 12, 30, 0.2), sell(3, ti::DIAMOND_PICKAXE, 1, 12, 30, 0.2)];
+const BUTCHER_3: &[Listing] = &[buy(ti::MUTTON, 7, 16, 20), sell(1, ti::COOKED_RABBIT, 5, 12, 10, 0.05)];
+const BUTCHER_4: &[Listing] = &[buy(ti::DRIED_KELP_BLOCK, 10, 12, 30), sell(1, ti::COOKED_MUTTON, 5, 12, 15, 0.05)];
+const BUTCHER_5: &[Listing] = &[buy(ti::GOLDEN_CARROT, 10, 12, 30), sell(1, ti::COOKED_MUTTON, 5, 12, 30, 0.05)];
+const CLERIC_3: &[Listing] = &[buy(ti::RABBIT_FOOT, 2, 12, 20), sell(1, ti::GLOWSTONE, 3, 12, 10, 0.05)];
+const CLERIC_4: &[Listing] = &[buy(ti::LAVA_BUCKET, 4, 12, 30), sell(1, ti::ENDER_PEARL, 1, 12, 15, 0.05)];
+const CLERIC_5: &[Listing] = &[sell(5, ti::CLOCK, 3, 12, 30, 0.05), sell(4, ti::ENDER_PEARL, 1, 12, 30, 0.05)];
+const FLETCHER_3: &[Listing] = &[buy(ti::STRING, 14, 16, 20), sell(1, ti::CROSSBOW, 1, 12, 10, 0.05)];
+const FLETCHER_4: &[Listing] = &[buy(ti::FEATHER, 24, 12, 30), sell(2, ti::CROSSBOW, 1, 12, 15, 0.05)];
+const FLETCHER_5: &[Listing] = &[sell(2, ti::TIPPED_ARROW, 5, 12, 30, 0.05), sell(3, ti::BOW, 1, 12, 30, 0.05)];
+const CARTOGRAPHER_3: &[Listing] = &[buy(ti::NAME_TAG, 1, 12, 20), sell(7, ti::ITEM_FRAME, 1, 12, 10, 0.05)];
+const CARTOGRAPHER_4: &[Listing] = &[buy(ti::INK_SAC, 4, 12, 30), sell(1, ti::NAME_TAG, 1, 12, 15, 0.05)];
+const CARTOGRAPHER_5: &[Listing] = &[sell(7, ti::GLOBE_BANNER_PATTERN, 1, 12, 30, 0.05), sell(3, ti::MAP, 1, 12, 30, 0.05)];
 
 fn pool(profession: u8, level: u8) -> &'static [Listing] {
     match (profession, level) {
@@ -276,6 +307,33 @@ fn pool(profession: u8, level: u8) -> &'static [Listing] {
         (profession::FLETCHER, 2) => FLETCHER_2,
         (profession::CARTOGRAPHER, 1) => CARTOGRAPHER_1,
         (profession::CARTOGRAPHER, 2) => CARTOGRAPHER_2,
+        (profession::FARMER, 3) => FARMER_3,
+        (profession::FARMER, 4) => FARMER_4,
+        (profession::FARMER, 5) => FARMER_5,
+        (profession::LIBRARIAN, 3) => LIBRARIAN_3,
+        (profession::LIBRARIAN, 4) => LIBRARIAN_4,
+        (profession::LIBRARIAN, 5) => LIBRARIAN_5,
+        (profession::ARMORER, 3) => ARMORER_3,
+        (profession::ARMORER, 4) => ARMORER_4,
+        (profession::ARMORER, 5) => ARMORER_5,
+        (profession::WEAPONSMITH, 3) => WEAPONSMITH_3,
+        (profession::WEAPONSMITH, 4) => WEAPONSMITH_4,
+        (profession::WEAPONSMITH, 5) => WEAPONSMITH_5,
+        (profession::TOOLSMITH, 3) => TOOLSMITH_3,
+        (profession::TOOLSMITH, 4) => TOOLSMITH_4,
+        (profession::TOOLSMITH, 5) => TOOLSMITH_5,
+        (profession::BUTCHER, 3) => BUTCHER_3,
+        (profession::BUTCHER, 4) => BUTCHER_4,
+        (profession::BUTCHER, 5) => BUTCHER_5,
+        (profession::CLERIC, 3) => CLERIC_3,
+        (profession::CLERIC, 4) => CLERIC_4,
+        (profession::CLERIC, 5) => CLERIC_5,
+        (profession::FLETCHER, 3) => FLETCHER_3,
+        (profession::FLETCHER, 4) => FLETCHER_4,
+        (profession::FLETCHER, 5) => FLETCHER_5,
+        (profession::CARTOGRAPHER, 3) => CARTOGRAPHER_3,
+        (profession::CARTOGRAPHER, 4) => CARTOGRAPHER_4,
+        (profession::CARTOGRAPHER, 5) => CARTOGRAPHER_5,
         _ => &[],
     }
 }
@@ -301,7 +359,7 @@ fn enchanted_book_offer(listing: &Listing, rng: &mut impl Rng) -> Offer {
     result.set_enchant(id, level as u8);
     Offer::new(
         ItemStack::new(ti::EMERALD, cost.min(64) as u8),
-        ItemStack::new(ti::BOOK, 1),
+        ItemStack::new(ti::INK_SAC, 1),
         result,
         listing.max,
         listing.xp,
@@ -785,7 +843,7 @@ mod tests {
     fn book_offer() -> Offer {
         let mut result = ItemStack::new(enchant::ITEM_ENCHANTED_BOOK, 1);
         result.set_enchant(enchant::ids::SHARPNESS, 2);
-        Offer::new(stack(ti::EMERALD, 10), stack(ti::BOOK, 1), result, 12, 1, 0.2)
+        Offer::new(stack(ti::EMERALD, 10), stack(ti::INK_SAC, 1), result, 12, 1, 0.2)
     }
 
     #[test]
@@ -830,7 +888,7 @@ mod tests {
         w.put_varint(0);
         play_slot::put_slot_data(&mut w, &enchant::to_slot(&offer.result));
         w.put_bool(true);
-        w.put_varint(ti::BOOK as i32);
+        w.put_varint(ti::INK_SAC as i32);
         w.put_varint(1);
         w.put_varint(0);
         w.put_bool(true); // out of stock
@@ -903,9 +961,9 @@ mod tests {
     #[test]
     fn menu_matches_swapped_inputs_and_two_input_offers() {
         let mut menu = MerchantMenu::new(1, vec![book_offer()]);
-        let result = menu.update(&stack(ti::BOOK, 1), &stack(ti::EMERALD, 12));
+        let result = menu.update(&stack(ti::INK_SAC, 1), &stack(ti::EMERALD, 12));
         assert_eq!(result.item_id, enchant::ITEM_ENCHANTED_BOOK);
-        let mut top = [stack(ti::BOOK, 1), stack(ti::EMERALD, 12), result];
+        let mut top = [stack(ti::INK_SAC, 1), stack(ti::EMERALD, 12), result];
         menu.complete(&mut top);
         assert!(top[0].is_empty());
         assert_eq!(top[1].count, 2);
@@ -947,10 +1005,10 @@ mod tests {
         assert_eq!(data.level, 2);
         assert_eq!(data.offers.len(), 4);
         assert!(data.complete_trade(9, &mut rng).is_none());
-        // level 3 needs 70 xp; no further trades exist but the level rises
-        assert!(data.add_xp(100, &mut rng));
-        assert_eq!(data.level, 3);
-        assert_eq!(data.offers.len(), 4);
+        // Advancing through the remaining levels must unlock their offers.
+        assert!(data.add_xp(300, &mut rng));
+        assert_eq!(data.level, 5);
+        assert_eq!(data.offers.len(), 10);
 
         data.offers[0].uses = data.offers[0].max_uses;
         assert!(data.maybe_restock(5));
@@ -974,6 +1032,25 @@ mod tests {
     }
 
     #[test]
+    fn every_profession_unlocks_offers_through_master() {
+        let mut rng = StdRng::seed_from_u64(31);
+        for &p in &profession::TRADING {
+            let mut data = VillagerData::with_profession(p, &mut rng);
+            data.add_xp(1000, &mut rng);
+            assert_eq!(data.level, MAX_LEVEL, "profession {p}");
+            assert_eq!(data.offers.len(), 10, "profession {p} should have two offers per level");
+            assert!(data.offers.iter().all(|offer| {
+                !offer.cost_a.is_empty()
+                    && !offer.result.is_empty()
+                    && crate::commands::items::ITEM_NAMES.get(offer.cost_a.item_id as usize).is_some()
+                    && (offer.cost_b.is_empty()
+                        || crate::commands::items::ITEM_NAMES.get(offer.cost_b.item_id as usize).is_some())
+                    && crate::commands::items::ITEM_NAMES.get(offer.result.item_id as usize).is_some()
+            }), "profession {p} contains an invalid item id");
+        }
+    }
+
+    #[test]
     fn librarian_book_offers_are_valid() {
         let mut rng = StdRng::seed_from_u64(11);
         for _ in 0..200 {
@@ -985,7 +1062,7 @@ mod tests {
             assert!(!def.curse);
             assert!((1..=def.max_level).contains(&list[0].1));
             assert!((5..=64).contains(&offer.cost_a.count) || def.treasure, "{}", offer.cost_a.count);
-            assert_eq!(offer.cost_b, stack(ti::BOOK, 1));
+            assert_eq!(offer.cost_b, stack(ti::INK_SAC, 1));
         }
     }
 

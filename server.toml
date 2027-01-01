@@ -31,8 +31,8 @@ spawn_z = 0.5
 default_game_mode = "survival"   # survival, creative, adventure, spectator (new players only)
 difficulty = "normal"            # peaceful, easy, normal, hard
 hardcore = false
-seed = 0
-spawn_protection = 16
+seed = 0                         # 0 keeps the original terrain. Choose a new world.path to change it.
+spawn_protection = 16  # Overworld radius in blocks; 0 or an empty operator list disables protection
 pvp = true                       # players can damage each other
 
 # Initial game rules; only used when the world has no level.json yet.

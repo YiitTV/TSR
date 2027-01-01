@@ -627,12 +627,21 @@ pub fn lava_pass(
                 (cy + rng.gen_range(-16..16)).clamp(dim.min_y(), dim.max_y() - 1),
                 cz + rng.gen_range(-32..32),
             );
-            let s = read(world, dim, p);
-            if crate::block_ticks::fluid_of(s).is_some_and(|(k, _)| k == crate::block_ticks::FluidKind::Lava) {
-                let get = |q: Pos| read(world, dim, q);
-                if let Some((fp, fs)) = lava_random_tick(&get, p, rng) {
-                    apply(world, dim, fp, fs, &mut changed);
+            let ignition = world.with_cached_chunk(dim, (p.0.div_euclid(16), p.2.div_euclid(16)), |cache| {
+                let s = cache.cell(p).map(|cell| cell.0).unwrap_or(blocks::AIR);
+                if !crate::block_ticks::fluid_of(s).is_some_and(|(k, _)| k == crate::block_ticks::FluidKind::Lava) {
+                    return None;
                 }
+                let missing = std::cell::Cell::new(false);
+                let get = |q: Pos| cache.cell(q).map(|cell| cell.0).unwrap_or_else(|| {
+                    missing.set(true);
+                    blocks::AIR
+                });
+                let ignition = lava_random_tick(&get, p, rng);
+                if missing.get() { None } else { ignition }
+            }).flatten();
+            if let Some((fp, fs)) = ignition {
+                apply(world, dim, fp, fs, &mut changed);
             }
         }
         if !changed.is_empty() {
@@ -1697,31 +1706,42 @@ mod integration_tests {
                 username: "Lavaman".into(),
                 properties: Vec::new(),
                 game_mode: 0,
-                x: 0.5,
+                x: 8.5,
                 y: f64::from(FLOOR_Y + 1),
-                z: 0.5,
+                z: 8.5,
                 yaw: 0.0,
                 pitch: 0.0,
             })
             .unwrap();
         let y = FLOOR_Y + 1;
-        h.put(0, y, 0, blocks::LAVA);
+        h.put(8, y, 8, blocks::LAVA);
         let planks = blocks::by_name("oak_planks").unwrap().default_state;
-        h.put(0, y + 1, 0, planks);
-        h.put(1, y, 0, planks);
-        let mut rng = rand::thread_rng();
-        let mut lit = false;
-        for _ in 0..40 {
-            let result = lava_pass(&h.world, &h.players, &FireRules::default(), 20_000, &mut rng);
-            if result.iter().any(|(_, c)| c.iter().any(|(_, _, _, s)| is_any_fire(*s))) {
-                lit = true;
-                break;
-            }
-        }
-        assert!(lit, "lava never lit a nearby fire");
-        // doFireTick off: nothing happens.
+        h.put(8, y + 1, 8, blocks::AIR);
+        h.put(9, y + 1, 8, planks);
+        h.world.chunk_packet_sync_in(Dimension::Overworld, 0, 0).unwrap();
+        // Midpoint draws select the player's block, then one step straight up.
+        let mut rng = rand::rngs::mock::StepRng::new(0x8000_0000, 0);
         let off = FireRules { do_fire_tick: false, ..FireRules::default() };
-        assert!(lava_pass(&h.world, &h.players, &off, 20_000, &mut rng).is_empty());
+        assert!(lava_pass(&h.world, &h.players, &off, 1, &mut rng).is_empty());
+        let result = lava_pass(&h.world, &h.players, &FireRules::default(), 1, &mut rng);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0, Dimension::Overworld);
+        assert!(matches!(result[0].1.as_slice(), [(8, fy, 8, s)] if *fy == y + 1 && is_any_fire(*s)));
+    }
+
+    #[test]
+    fn lava_pass_does_not_load_cold_sampled_chunks() {
+        let h = H::new(LevelState::default());
+        let id = h.players.allocate_entity_id();
+        let _rx = h.players.join(JoinInfo {
+            entity_id: id, uuid: Uuid::from_u128(78), username: "ColdLava".into(),
+            properties: Vec::new(), game_mode: 0, x: 1024.5,
+            y: f64::from(FLOOR_Y + 1), z: 1024.5, yaw: 0.0, pitch: 0.0,
+        }).unwrap();
+        let dim = Dimension::Overworld;
+        let mut rng = rand::rngs::mock::StepRng::new(0x8000_0000, 0);
+        assert!(lava_pass(&h.world, &h.players, &FireRules::default(), 1, &mut rng).is_empty());
+        assert!(h.world.with_cached_chunk(dim, (64, 64), |_| ()).is_none());
     }
 
     fn level_at(time: i64) -> LevelState {

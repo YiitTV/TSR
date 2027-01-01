@@ -5,6 +5,7 @@
 use crate::{
     blocks,
     end,
+    spawn_protection::SpawnProtection,
     world::{Dimension, World},
 };
 
@@ -54,17 +55,38 @@ pub struct EyeInsert {
 }
 
 /// Puts an eye of ender into the frame at `(x, y, z)` if it is an empty frame.
-pub fn try_insert_eye(world: &World, dim: Dimension, x: i32, y: i32, z: i32) -> Option<EyeInsert> {
+pub fn try_insert_eye(
+    world: &World,
+    dim: Dimension,
+    x: i32,
+    y: i32,
+    z: i32,
+    protection: SpawnProtection,
+) -> Option<EyeInsert> {
+    if protection.contains((x, y, z)) {
+        return None;
+    }
     let state = world.block_state_sync_in(dim, x, y, z).ok()?;
     if !end::is_portal_frame(state) || end::frame_has_eye(state) {
         return None;
     }
     let filled = end::frame_with_eye(state, true);
+    let get = |bx, by, bz| {
+        if (bx, by, bz) == (x, y, z) {
+            filled
+        } else {
+            world.block_state_sync_in(dim, bx, by, bz).unwrap_or(blocks::AIR)
+        }
+    };
+    let center = find_complete_portal(&get, x, y, z);
+    if center.is_some_and(|(cx, cz)| {
+        (-1..=1).any(|dz| (-1..=1).any(|dx| protection.contains((cx + dx, y, cz + dz))))
+    }) {
+        return None;
+    }
     world.set_block_sync_in(dim, x, y, z, filled).ok()?;
     let mut changes = vec![(x, y, z, filled)];
-    let get = |bx: i32, by: i32, bz: i32| world.block_state_sync_in(dim, bx, by, bz).unwrap_or(blocks::AIR);
-    let mut portal_created = false;
-    if let Some((cx, cz)) = find_complete_portal(&get, x, y, z) {
+    if let Some((cx, cz)) = center {
         for dz in -1..=1 {
             for dx in -1..=1 {
                 if world.set_block_sync_in(dim, cx + dx, y, cz + dz, end::END_PORTAL).is_ok() {
@@ -72,9 +94,8 @@ pub fn try_insert_eye(world: &World, dim: Dimension, x: i32, y: i32, z: i32) -> 
                 }
             }
         }
-        portal_created = true;
     }
-    Some(EyeInsert { changes, portal_created })
+    Some(EyeInsert { changes, portal_created: center.is_some() })
 }
 
 /// Whether a player standing at `(x, y, z)` is inside an end portal block.
@@ -159,13 +180,14 @@ mod tests {
         }
         let mut created_at = None;
         for (i, &(x, y, z, _)) in frames.iter().enumerate() {
-            let r = try_insert_eye(&world, dim, x, y, z).expect("empty frame accepts an eye");
+            let r = try_insert_eye(&world, dim, x, y, z, SpawnProtection::default())
+                .expect("empty frame accepts an eye");
             if r.portal_created {
                 created_at = Some(i);
                 assert_eq!(r.changes.len(), 1 + 9);
             }
             // A second eye is refused.
-            assert!(try_insert_eye(&world, dim, x, y, z).is_none());
+            assert!(try_insert_eye(&world, dim, x, y, z, SpawnProtection::default()).is_none());
         }
         assert_eq!(created_at, Some(11), "portal appears only with the 12th eye");
         for dz in -1..=1 {
@@ -176,7 +198,9 @@ mod tests {
         assert!(player_in_end_portal(&world, dim, 5000.5, f64::from(stronghold::Y0 + 2) + 0.1, 5000.5));
         assert!(!player_in_end_portal(&world, dim, 5004.5, f64::from(stronghold::Y0 + 2), 5000.5));
         // Not a frame: nothing happens.
-        assert!(try_insert_eye(&world, dim, 5000, stronghold::Y0 + 2, 5000).is_none());
+        assert!(try_insert_eye(
+            &world, dim, 5000, stronghold::Y0 + 2, 5000, SpawnProtection::default(),
+        ).is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

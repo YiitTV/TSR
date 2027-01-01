@@ -638,6 +638,7 @@ name = "mc-server"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "flate2",
  "mc-protocol",
  "md5",
  "rand 0.8.8",

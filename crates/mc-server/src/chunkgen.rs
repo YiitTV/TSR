@@ -27,7 +27,7 @@ impl Drop for AbortOnDrop {
 
 /// Chunk packets being generated in parallel, delivered in completion order.
 pub struct ChunkStream {
-    rx: mpsc::UnboundedReceiver<(i32, i32, Result<Vec<u8>, WorldError>)>,
+    rx: mpsc::Receiver<(i32, i32, Result<Vec<u8>, WorldError>)>,
     remaining: usize,
     _producer: AbortOnDrop,
 }
@@ -36,16 +36,22 @@ impl ChunkStream {
     /// Starts generating `chunks` (passed in priority order, nearest first) on the worker slots.
     pub fn start(world: &Arc<World>, dim: Dimension, chunks: Vec<(i32, i32)>) -> Self {
         let remaining = chunks.len();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(workers());
         let world = world.clone();
         let producer = tokio::spawn(async move {
             for (x, z) in chunks {
+                // A slow socket must not hold global generation slots or queue
+                // an entire view distance of uncompressed packets in memory.
+                let Ok(output) = tx.clone().reserve_owned().await else { return };
                 let Ok(permit) = slots().clone().acquire_owned().await else { return };
-                let (world, tx) = (world.clone(), tx.clone());
+                if tx.is_closed() {
+                    return;
+                }
+                let world = world.clone();
                 tokio::spawn(async move {
                     let packet = world.chunk_packet_in(dim, x, z).await;
                     drop(permit);
-                    let _ = tx.send((x, z, packet));
+                    output.send((x, z, packet));
                 });
             }
         });
@@ -94,6 +100,20 @@ mod tests {
     fn temp_world() -> Arc<World> {
         let dir = std::env::temp_dir().join(format!("rustmc-gen-{}", rand::random::<u64>()));
         Arc::new(World::open(WorldConfig { path: dir, ..WorldConfig::default() }).unwrap())
+    }
+
+    #[tokio::test]
+    async fn stream_drains_past_the_buffer_limit() {
+        let world = temp_world();
+        let count = workers() + 3;
+        let mut stream = ChunkStream::start(&world, Dimension::Overworld, vec![(0, 0); count]);
+        assert_eq!(stream.rx.max_capacity(), workers());
+        for _ in 0..count {
+            let (x, z, packet) = stream.next().await.unwrap();
+            assert_eq!((x, z), (0, 0));
+            assert!(!packet.unwrap().is_empty());
+        }
+        assert!(stream.next().await.is_none());
     }
 
     /// Cold generation of the 17x17 spawn area (`THREADS=n cargo test --release -- --ignored

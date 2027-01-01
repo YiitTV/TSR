@@ -2,7 +2,7 @@
 //! Server-wide world state: time, weather, difficulty and game rules.
 //!
 //! One [`GameState`] is shared (via `Arc`) by every connection. A single tick
-//! task ([`GameState::spawn_tick_task`]) advances it at 20 TPS. Connections
+//! task ([`GameState::spawn_tick_task_until`]) advances it at 20 TPS. Connections
 //! call [`GameState::subscribe`] to learn about explicit changes (set time,
 //! weather toggles, difficulty, game rules) and use [`GameSync`] to turn
 //! snapshots into the packets a client needs.
@@ -22,14 +22,12 @@ use thiserror::Error;
 use tokio::{
     sync::watch,
     task::JoinHandle,
-    time::{MissedTickBehavior, interval},
 };
 use tracing::warn;
 
 use crate::config::GameConfig;
 
 pub const TICKS_PER_DAY: i64 = 24_000;
-const SAVE_INTERVAL_TICKS: u64 = 1_200;
 const LEVEL_FILE: &str = "level.json";
 
 // ---------------------------------------------------------------------------
@@ -270,6 +268,7 @@ pub const RULE_SPAWN_RADIUS: &str = "spawnRadius";
 pub const RULE_DO_MOB_SPAWNING: &str = "doMobSpawning";
 pub const RULE_MOB_GRIEFING: &str = "mobGriefing";
 pub const RULE_DO_FIRE_TICK: &str = "doFireTick";
+pub const RULE_RANDOM_TICK_SPEED: &str = "randomTickSpeed";
 pub const RULE_PLAYERS_SLEEPING_PERCENTAGE: &str = "playersSleepingPercentage";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -300,6 +299,7 @@ const RULE_DEFAULTS: &[(&str, GameRuleValue)] = &[
     (RULE_DO_MOB_SPAWNING, GameRuleValue::Bool(true)),
     (RULE_MOB_GRIEFING, GameRuleValue::Bool(true)),
     (RULE_DO_FIRE_TICK, GameRuleValue::Bool(true)),
+    (RULE_RANDOM_TICK_SPEED, GameRuleValue::Int(3)),
     (RULE_PLAYERS_SLEEPING_PERCENTAGE, GameRuleValue::Int(100)),
 ];
 
@@ -552,6 +552,11 @@ pub struct DifficultyLocked;
 // ---------------------------------------------------------------------------
 
 pub struct GameState {
+    pub(crate) clock_stats: crate::tick_stats::TickStats,
+    pub(crate) entity_stats: crate::tick_stats::TickStats,
+    pub(crate) block_stats: crate::tick_stats::TickStats,
+    // Serialize writers without blocking ticks on disk I/O.
+    save_lock: Mutex<()>,
     level: Mutex<LevelState>,
     revision: watch::Sender<u64>,
     path: Option<PathBuf>,
@@ -566,6 +571,10 @@ impl GameState {
     fn build(level: LevelState, path: Option<PathBuf>) -> Arc<Self> {
         let (revision, _) = watch::channel(0);
         Arc::new(Self {
+            clock_stats: Default::default(),
+            entity_stats: Default::default(),
+            block_stats: Default::default(),
+            save_lock: Mutex::new(()),
             level: Mutex::new(level),
             revision,
             path,
@@ -705,32 +714,21 @@ impl GameState {
         let Some(path) = &self.path else {
             return Ok(());
         };
+        let _guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = serde_json::to_vec_pretty(&self.snapshot()).map_err(io::Error::other)?;
         let tmp = path.with_extension("json.tmp");
         fs::write(&tmp, bytes)?;
         fs::rename(&tmp, path)
     }
 
-    /// The single server-wide tick task (20 TPS). Saves every minute.
-    pub fn spawn_tick_task(self: &Arc<Self>) -> JoinHandle<()> {
+    /// The server-wide clock runs independently of disk writes.
+    pub fn spawn_tick_task_until(self: &Arc<Self>, shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
         let state = self.clone();
-        tokio::spawn(async move {
-            let mut timer = interval(Duration::from_millis(50));
-            timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            let mut ticks = 0_u64;
-            loop {
-                timer.tick().await;
-                state.tick();
-                ticks += 1;
-                if ticks % SAVE_INTERVAL_TICKS == 0 {
-                    let state = state.clone();
-                    match tokio::task::spawn_blocking(move || state.save()).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => warn!(%error, "could not save level state"),
-                        Err(error) => warn!(%error, "level save task failed"),
-                    }
-                }
-            }
+        crate::schedule::periodic(shutdown, Duration::from_millis(50), true, move || {
+            let start = std::time::Instant::now();
+            state.tick();
+            state.clock_stats.record(start);
+            std::future::ready(())
         })
     }
 }
@@ -983,6 +981,27 @@ mod tests {
         assert_eq!(state.difficulty(), Difficulty::Hard);
         assert_eq!(Difficulty::parse("H"), Some(Difficulty::Hard));
         assert_eq!(GameMode::parse("creative"), Some(GameMode::Creative));
+    }
+
+    #[test]
+    fn concurrent_level_saves_share_one_temp_file_safely() {
+        let dir = std::env::temp_dir().join(format!("rustmc-saves-{}", rand::random::<u64>()));
+        fs::create_dir_all(&dir).unwrap();
+        let config = GameConfig::default();
+        let state = GameState::load(&dir, &config).unwrap();
+        state.set_time(5678);
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    state.save().unwrap();
+                });
+            }
+        });
+        assert_eq!(GameState::load(&dir, &config).unwrap().snapshot().time_of_day, 5678);
+        assert!(!dir.join("level.json.tmp").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

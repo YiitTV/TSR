@@ -39,7 +39,7 @@ impl Level for OverworldLevel {
         SEA_LEVEL
     }
     fn seed(&self) -> i64 {
-        terrain::SEED as i64
+        crate::worldgen::seed()
     }
     fn base_chunk(&self, cx: i32, cz: i32) -> Arc<BaseChunk> {
         terrain::base_chunk(cx, cz)
@@ -63,10 +63,10 @@ impl Level for OverworldLevel {
 }
 
 /// The overworld decorator (features of all origins, cached).
-pub fn decorator() -> &'static Decorator {
-    static D: OnceLock<Decorator> = OnceLock::new();
-    D.get_or_init(|| {
+pub fn decorator() -> Arc<Decorator> {
+    static D: crate::worldgen::memo::SeededMemo<(), Arc<Decorator>> = crate::worldgen::memo::SeededMemo::new(4);
+    D.get_or_init((), || {
         let order: Vec<usize> = biome_source::biome_order().into_iter().map(lib_index).collect();
-        Decorator::new(Box::new(OverworldLevel), &order, extra::default_filter)
+        Arc::new(Decorator::new(Box::new(OverworldLevel), &order, extra::default_filter))
     })
 }

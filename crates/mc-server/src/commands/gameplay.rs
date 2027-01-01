@@ -16,7 +16,7 @@ use crate::{
 };
 
 pub fn cmd_seed(ctx: &CommandContext) -> CommandOutput {
-    let seed = ctx.config.game.seed;
+    let seed = ctx.world.seed();
     let component = Text::plain("Seed: [")
         .extra(Text::plain(seed.to_string()).color(Color::Green))
         .extra(Text::plain("]"));
@@ -463,9 +463,11 @@ pub fn cmd_summon(
     if args.len() != 1 && args.len() != 4 {
         return Err("Usage: /summon <entity> [x y z]".into());
     }
-    let Some(mob_kind) = crate::mobs::MobKind::parse(&args[0].value) else {
+    let extra = crate::vehicles::summon_extra(&args[0].value);
+    let mob_kind = crate::mobs::MobKind::parse(&args[0].value);
+    if extra.is_none() && mob_kind.is_none() {
         return Err(format!("Unable to summon entity '{}'", args[0].value));
-    };
+    }
     let origin = sender
         .entity_id()
         .and_then(|id| ctx.players.find_by_entity(id));
@@ -488,6 +490,14 @@ pub fn cmd_summon(
     if !valid_position(x, y, z) {
         return Err("Position is outside the supported world bounds".into());
     }
+    if let Some(extra) = extra {
+        let name = extra.type_name();
+        ctx.entities.spawn_extra(dim, extra, [x, y, z], 0.0, 0.0);
+        return Ok(vec![Feedback::ok(format!("Summoned new {name}"))]);
+    }
+    let Some(mob_kind) = mob_kind else {
+        return Err(format!("Unable to summon entity '{}'", args[0].value));
+    };
     ctx.entities.spawn_mob_in(dim, mob_kind, [x, y, z], true);
     Ok(vec![Feedback::ok(format!(
         "Summoned new {}",

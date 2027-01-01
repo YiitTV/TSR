@@ -7,10 +7,7 @@
 //! Chunks have 16 sections (`y = 0..256`, noise terrain `0..128`) and NO sky light; the
 //! dimension has a fixed time (handled by the client's built-in `minecraft:the_end` type).
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
-};
+use std::sync::{Arc, OnceLock};
 
 use mc_protocol::chunk::{ChunkSection, NETHER_SECTIONS, SECTION_VOLUME};
 
@@ -145,9 +142,10 @@ pub fn spikes_for_seed(level_seed: i64) -> [Pillar; PILLAR_COUNT] {
 }
 
 /// The ten spikes of this world.
-pub fn pillars() -> &'static [Pillar; PILLAR_COUNT] {
-    static PILLARS: OnceLock<[Pillar; PILLAR_COUNT]> = OnceLock::new();
-    PILLARS.get_or_init(|| spikes_for_seed(crate::terrain::SEED as i64))
+pub fn pillars() -> [Pillar; PILLAR_COUNT] {
+    use crate::worldgen::memo::SeededMemo;
+    static PILLARS: SeededMemo<(), [Pillar; PILLAR_COUNT]> = SeededMemo::new(4);
+    PILLARS.get_or_init((), || spikes_for_seed(crate::worldgen::seed()))
 }
 
 /// `EndSpikeFeature.placeSpike` as a pure function of the position: obsidian below the cap
@@ -189,8 +187,9 @@ fn pillar_state_at(p: &Pillar, x: i32, y: i32, z: i32) -> Option<u32> {
 /// Y of the exit portal layer: the topmost generated end stone block at the origin
 /// (`getHeightmapPos(MOTION_BLOCKING_NO_LEAVES, (0, 0)).below()` in the dragon fight).
 pub fn podium_y() -> i32 {
-    static Y: OnceLock<i32> = OnceLock::new();
-    *Y.get_or_init(|| {
+    use crate::worldgen::memo::SeededMemo;
+    static Y: SeededMemo<(), i32> = SeededMemo::new(4);
+    Y.get_or_init((), || {
         let base = crate::worldgen::dim::end().base_chunk(0, 0);
         (0..crate::worldgen::dim::NOISE_HEIGHT).rev().find(|&y| base.blocks[(y as usize) << 8] != 0).unwrap_or(62)
     })
@@ -198,8 +197,7 @@ pub fn podium_y() -> i32 {
 
 /// Block of the (inactive) bedrock exit portal fountain at the origin, if any
 /// (`EndPodiumFeature`); `active` fills the center disc with `end_portal`.
-pub fn podium_state(x: i32, y: i32, z: i32, active: bool) -> Option<u32> {
-    let origin = podium_y();
+fn podium_state(origin: i32, x: i32, y: i32, z: i32, active: bool) -> Option<u32> {
     if x.abs() > 4 || z.abs() > 4 || !(origin - 1..=origin + 32).contains(&y) {
         return None;
     }
@@ -339,10 +337,10 @@ fn generate_blocks(chunk_x: i32, chunk_z: i32) -> ChunkBlocks {
     };
     for p in pillars() {
         let r = p.radius.max(2);
-        apply(&mut data, p.x - r, p.x + r, p.z - r, p.z + r, MIN_Y, p.height + 10, &|x, y, z| pillar_state_at(p, x, y, z));
+        apply(&mut data, p.x - r, p.x + r, p.z - r, p.z + r, MIN_Y, p.height + 10, &|x, y, z| pillar_state_at(&p, x, y, z));
     }
     let origin = podium_y();
-    apply(&mut data, -4, 4, -4, 4, origin - 1, origin + 32, &|x, y, z| podium_state(x, y, z, false));
+    apply(&mut data, -4, 4, -4, 4, origin - 1, origin + 32, &|x, y, z| podium_state(origin, x, y, z, false));
     let (cx, cy, cz) = PLATFORM_CENTER;
     apply(&mut data, cx - 2, cx + 2, cz - 2, cz + 2, cy, cy + 3, &platform_state);
     data
@@ -353,7 +351,7 @@ fn generate_blocks(chunk_x: i32, chunk_z: i32) -> ChunkBlocks {
 const CACHE_CAPACITY: usize = 192;
 
 fn chunk_blocks(chunk_x: i32, chunk_z: i32) -> Arc<ChunkBlocks> {
-    static CACHE: crate::worldgen::memo::Memo<(i32, i32), Arc<ChunkBlocks>> = crate::worldgen::memo::Memo::new(CACHE_CAPACITY);
+    static CACHE: crate::worldgen::memo::SeededMemo<(i32, i32), Arc<ChunkBlocks>> = crate::worldgen::memo::SeededMemo::new(CACHE_CAPACITY);
     CACHE.get_or_init((chunk_x, chunk_z), || Arc::new(generate_blocks(chunk_x, chunk_z)))
 }
 
@@ -404,10 +402,10 @@ mod tests {
 
     #[test]
     fn pillars_are_deterministic_with_vanilla_heights() {
-        let a = *pillars();
-        let b = *pillars();
+        let a = pillars();
+        let b = pillars();
         assert_eq!(a, b);
-        assert_eq!(a, spikes_for_seed(crate::terrain::SEED as i64));
+        assert_eq!(a, spikes_for_seed(crate::worldgen::LEGACY_SEED));
         let mut heights: Vec<i32> = a.iter().map(|p| p.height).collect();
         heights.sort_unstable();
         assert_eq!(heights, vec![76, 79, 82, 85, 88, 91, 94, 97, 100, 103]);
@@ -515,14 +513,14 @@ mod tests {
         assert_eq!(generated_block(3, y0 - 1, 0), END_STONE, "end stone below the ring");
         assert_eq!(generated_block(0, y0 - 1, 1), blocks::BEDROCK);
         assert_eq!(blocks::by_state(generated_block(1, y0 + 2, 0)).unwrap().name, "wall_torch");
-        assert_eq!(podium_state(1, y0, 0, true), Some(END_PORTAL));
+        assert_eq!(podium_state(y0, 1, y0, 0, true), Some(END_PORTAL));
         assert_eq!(dragon_egg_pos(), (0, y0 + 4, 0));
         let positions = exit_portal_positions();
         assert!(positions.contains(&(2, y0, 0)));
         assert!(!positions.contains(&(0, y0, 0)));
         assert_eq!(positions.len(), 20);
         for (x, y, z) in positions {
-            assert_eq!(podium_state(x, y, z, true), Some(END_PORTAL));
+            assert_eq!(podium_state(y, x, y, z, true), Some(END_PORTAL));
         }
     }
 

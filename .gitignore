@@ -2,3 +2,11 @@
 /world*
 **/*.rs.bk
 *.log
+*.zip
+__pycache__/
+
+# Sunucunun calisirken olusturdugu yonetim dosyalari (oyuncu adi, UUID, IP icerir)
+/ops.json
+/whitelist.json
+/banned-players.json
+/banned-ips.json

@@ -166,6 +166,13 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
     },
     // Level 2 (gamemaster)
     CommandSpec {
+        name: "tps",
+        aliases: &[],
+        min_level: 2,
+        usage: "tps",
+        summary: "Show tick rates and 95th percentile timings over the last minute",
+    },
+    CommandSpec {
         name: "seed",
         aliases: &[],
         min_level: 2,
@@ -269,6 +276,34 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         min_level: 2,
         usage: "fill <from> <to> <block> [replace|destroy|keep|hollow|outline]",
         summary: "Fill a region with a block",
+    },
+    CommandSpec {
+        name: "clone",
+        aliases: &[],
+        min_level: 2,
+        usage: "clone <begin> <end> <destination> [replace|masked] [normal|force]",
+        summary: "Copy block states in a region",
+    },
+    CommandSpec {
+        name: "locate",
+        aliases: &[],
+        min_level: 2,
+        usage: "locate structure <structure>",
+        summary: "Search nearby Overworld structure starts",
+    },
+    CommandSpec {
+        name: "execute",
+        aliases: &[],
+        min_level: 2,
+        usage: "execute <if|unless> block <pos> <block> run <command>",
+        summary: "Run a command conditionally on a block state",
+    },
+    CommandSpec {
+        name: "data",
+        aliases: &[],
+        min_level: 2,
+        usage: "data get block <pos>",
+        summary: "Read sign text at a block position",
     },
     CommandSpec {
         name: "effect",
@@ -433,10 +468,36 @@ pub async fn dispatch(
         )];
     }
 
+    if spec.name == "execute" {
+        if tokens.len() < 9 || tokens[2].value != "block" || tokens[7].value != "run" {
+            return vec![Feedback::error("Usage: /execute <if|unless> block <pos> <block> run <command>")];
+        }
+        if !matches!(tokens[1].value.as_str(), "if" | "unless") {
+            return vec![Feedback::error("Expected if or unless")];
+        }
+        let passed = match extra::execute_block_condition(ctx, sender, &tokens[3..7]) {
+            Ok(value) => value,
+            Err(error) => return vec![Feedback::error(error)],
+        };
+        if passed != (tokens[1].value == "if") {
+            return vec![Feedback::error("Conditional check failed")];
+        }
+        if tokens[8].value.trim_start_matches('/').eq_ignore_ascii_case("execute") {
+            return vec![Feedback::error("Nested execute is not supported")];
+        }
+        return Box::pin(dispatch(ctx, sender, &stripped[tokens[8].start..])).await;
+    }
+
     let args = &tokens[1..];
     let result: CommandOutput = match spec.name {
         "help" => basic::cmd_help(sender, args),
         "list" => basic::cmd_list(ctx),
+        "tps" => Ok(vec![Feedback::ok(format!(
+            "Last 60s | Clock: {} | Entities: {} | Blocks: {}",
+            ctx.game.clock_stats.summary(),
+            ctx.game.entity_stats.summary(),
+            ctx.game.block_stats.summary(),
+        ))]),
         "msg" => basic::cmd_msg(ctx, sender, stripped, &tokens),
         "me" => basic::cmd_me(ctx, sender, stripped, &tokens),
         "kill" => basic::cmd_kill(ctx, sender, args),
@@ -454,7 +515,10 @@ pub async fn dispatch(
         "summon" => gameplay::cmd_summon(ctx, sender, args),
         "experience" => gameplay::cmd_experience(ctx, sender, args),
         "setblock" => extra::cmd_setblock(ctx, sender, args),
-        "fill" => extra::cmd_fill(ctx, sender, args),
+        "fill" => extra::cmd_fill(ctx, sender, args).await,
+        "clone" => extra::cmd_clone(ctx, sender, args),
+        "locate" => extra::cmd_locate(ctx, sender, args).await,
+        "data" => extra::cmd_data(ctx, sender, args),
         "effect" => extra::cmd_effect(ctx, sender, args),
         "spawnpoint" => extra::cmd_spawnpoint(ctx, sender, args),
         "setworldspawn" => extra::cmd_setworldspawn(ctx, sender, args),
@@ -545,6 +609,27 @@ mod tests {
         (ctx, shutdown_rx)
     }
 
+    #[tokio::test]
+    async fn bounded_admin_commands_enforce_permissions_and_preserve_data() {
+        let (ctx, _) = test_ctx();
+        let visitor = CommandSender::Player { entity_id: 999, uuid: Uuid::from_u128(999), username: "Visitor".into(), permission_level: 0 };
+        for command in ["clone 0 200 0 0 200 0 2 200 0", "locate structure village_plains", "data get block 0 200 0", "execute if block 0 200 0 stone run list"] {
+            assert!(dispatch(&ctx, &visitor, command).await[0].is_error);
+        }
+        let console = CommandSender::Console;
+        assert!(!dispatch(&ctx, &console, "setblock 0 200 0 stone").await[0].is_error);
+        assert!(!dispatch(&ctx, &console, "clone 0 200 0 0 200 0 2 200 0").await[0].is_error);
+        assert_eq!(ctx.world.block_state_sync(0, 200, 0).unwrap(), ctx.world.block_state_sync(2, 200, 0).unwrap());
+        assert!(dispatch(&ctx, &console, "clone 0 200 0 2 200 0 1 200 0").await[0].is_error);
+        assert!(!dispatch(&ctx, &console, "execute if block 2 200 0 stone run list").await[0].is_error);
+        assert!(dispatch(&ctx, &console, "execute unless block 2 200 0 stone run list").await[0].is_error);
+        assert!(dispatch(&ctx, &console, "execute if block 2 200 0 stone run execute if block 2 200 0 stone run list").await[0].is_error);
+        assert!(dispatch(&ctx, &console, "data get block 2 200 0").await[0].is_error);
+        assert!(dispatch(&ctx, &console, "locate structure definitely_unknown").await[0].is_error);
+        assert!(!visible_command_names(0).contains(&"clone"));
+        assert!(visible_command_names(2).contains(&"clone"));
+    }
+
     fn join_player(
         ctx: &CommandContext,
         name: &str,
@@ -572,6 +657,24 @@ mod tests {
             )
             .unwrap();
         (entity_id, uuid, pkt_rx, cmd_rx)
+    }
+
+    #[tokio::test]
+    async fn save_all_reports_closed_and_unresponsive_player_connections() {
+        let (ctx, _shutdown_rx) = test_ctx();
+        let (_, _, _closed_packets, closed) = join_player(&ctx, "Gone", 1, "127.0.0.1");
+        let (_, _, _pending_packets, pending) = join_player(&ctx, "Busy", 2, "127.0.0.1");
+        drop(closed);
+
+        let feedback = dispatch(&ctx, &CommandSender::Console, "save-all").await;
+        drop(pending);
+        assert_eq!(feedback.len(), 1);
+        assert!(feedback[0].is_error);
+        assert_eq!(
+            feedback[0].plain,
+            "Could not save players: Gone (connection closed before confirming the save), Busy (save timed out)"
+        );
+        std::fs::remove_dir_all(ctx.world.root()).unwrap();
     }
 
     #[test]
@@ -687,13 +790,16 @@ mod tests {
         let _ = bob_uuid;
 
         // Level 0 cannot run /gamemode, /seed, /stop, or /kill Bob.
-        for denied in ["gamemode creative", "seed", "stop", "kill Bob"] {
+        for denied in ["gamemode creative", "seed", "tps", "stop", "kill Bob"] {
             let out = dispatch(&ctx, &player_lvl0, denied).await;
             assert!(
                 out.len() == 1 && out[0].is_error,
                 "expected error for '{denied}'"
             );
         }
+
+        let out = dispatch(&ctx, &player_lvl2, "tps").await;
+        assert!(!out[0].is_error && out[0].plain.contains("Entities"));
 
         // Level 0 CAN kill self.
         let out = dispatch(&ctx, &player_lvl0, "kill").await;
@@ -779,7 +885,10 @@ mod tests {
 
         let (_, _, mob_matches) = suggest(&ctx, &CommandSender::Console, "/summon c");
         let mob_names: Vec<&str> = mob_matches.iter().map(|m| m.text.as_str()).collect();
-        assert_eq!(mob_names, vec!["chicken", "cow", "creeper"]);
+        for expected in ["chicken", "cow", "creeper"] {
+            assert!(mob_names.contains(&expected), "{mob_names:?}");
+        }
+        assert!(mob_names.iter().all(|n| n.starts_with('c')));
     }
 
     #[tokio::test]
@@ -1247,6 +1356,31 @@ mod tests {
         assert!(!out[0].is_error, "{}", out[0].plain);
         assert!(out[0].plain.contains("1 block"));
         assert_eq!(ctx.world.block_state_sync(11, 71, 11).unwrap(), crate::blocks::DIRT);
+    }
+
+    #[tokio::test]
+    async fn fill_across_negative_chunk_boundaries_survives_restart() {
+        let (ctx, _) = test_ctx();
+        let path = ctx.world.root().to_path_buf();
+        let sender = CommandSender::Console;
+        let cmd = "fill 1 222 1 -2 221 -2 glass";
+        let result = dispatch(&ctx, &sender, cmd).await;
+        assert!(result[0].plain.contains("32 block"), "{}", result[0].plain);
+        assert!(dispatch(&ctx, &sender, cmd).await[0].is_error);
+        drop(ctx);
+        let world = crate::world::World::open(crate::config::WorldConfig {
+            path: path.clone(),
+            ..Default::default()
+        }).unwrap();
+        for x in -2..=1 {
+            for z in -2..=1 {
+                for y in 221..=222 {
+                    assert_eq!(world.block_state_sync(x, y, z).unwrap(), crate::blocks::GLASS);
+                }
+            }
+        }
+        drop(world);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[tokio::test]

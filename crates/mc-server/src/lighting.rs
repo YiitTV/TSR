@@ -612,6 +612,27 @@ struct DimLightCache {
     clock: u64,
 }
 
+pub(crate) struct CachedChunkRead<'a>(&'a DimLightCache);
+
+impl CachedChunkRead<'_> {
+    /// Returns the block state, sky light and block light, without loading a chunk.
+    pub(crate) fn cell(&self, (x, y, z): (i32, i32, i32)) -> Option<(u32, u8, u8)> {
+        let cache = self.0;
+        if !(cache.spec.min_y..cache.spec.max_y).contains(&y) {
+            return Some((blocks::AIR, 0, 0));
+        }
+        let chunk = cache.chunks.get(&(x.div_euclid(16), z.div_euclid(16)))?;
+        let lx = x.rem_euclid(16) as usize;
+        let lz = z.rem_euclid(16) as usize;
+        let layer = (y - cache.spec.min_y) as usize;
+        Some((
+            chunk.block_state(lx, layer, lz),
+            chunk.get_sky(lx, layer, lz),
+            chunk.get_block(lx, layer, lz),
+        ))
+    }
+}
+
 impl DimLightCache {
     fn new(dim: Dimension) -> Self {
         Self {
@@ -947,23 +968,21 @@ impl DimLightCache {
         updates
     }
 
-    fn on_block_change<F>(
+    fn on_block_changes<F>(
         &mut self,
-        x: i32,
-        y: i32,
-        z: i32,
-        old_state: u32,
-        new_state: u32,
+        edits: &[(i32, i32, i32, u32, u32)],
         changes_for_chunk: &F,
     ) -> Vec<(i32, i32, Vec<u8>)>
     where
         F: Fn(i32, i32) -> Option<BTreeMap<(i32, i32, i32), u32>>,
     {
-        if !(self.spec.min_y..self.spec.max_y).contains(&y) {
+        let valid_y = self.spec.min_y..self.spec.max_y;
+        let Some(&(x, _, z, _, _)) = edits.iter().find(|edit| valid_y.contains(&edit.1)) else {
             return Vec::new();
-        }
+        };
         let cx = x.div_euclid(16);
         let cz = z.div_euclid(16);
+        let cpos = (cx, cz);
         let chunk_loaded = self.chunks.contains_key(&(cx, cz));
         let neighbor_loaded = CARDINAL_4
             .iter()
@@ -972,162 +991,180 @@ impl DimLightCache {
             return Vec::new();
         }
 
-        let mut dirty: HashMap<(i32, i32), (u64, u64)> = HashMap::new();
-        if !chunk_loaded {
-            // Load chunk with `old_state` at (x, y, z) so removal BFS can darken
-            // any light previously cast into already-loaded neighbors.
-            let lx_i = x.rem_euclid(16);
-            let lz_i = z.rem_euclid(16);
+        let mut dirty = if chunk_loaded {
+            HashMap::new()
+        } else {
+            // Restore the pre-edit states so removal can reach stale light from
+            // this chunk in cached neighbors, even if the chunk was evicted.
             let old_changes = |qx: i32, qz: i32| {
                 let mut map = changes_for_chunk(qx, qz).unwrap_or_default();
-                if (qx, qz) == (cx, cz) {
-                    map.insert((lx_i, y, lz_i), old_state);
+                if (qx, qz) == cpos {
+                    for &(x, y, z, old_state, _) in edits.iter().rev() {
+                        if (x.div_euclid(16), z.div_euclid(16)) == cpos && valid_y.contains(&y) {
+                            map.insert((x.rem_euclid(16), y, z.rem_euclid(16)), old_state);
+                        }
+                    }
                 }
                 Some(map)
             };
-            let stitch_dirty = self.ensure_chunk_loaded(cx, cz, &old_changes);
-            for (k, (sm, bm)) in stitch_dirty {
-                let entry = dirty.entry(k).or_default();
-                entry.0 |= sm;
-                entry.1 |= bm;
-            }
-        }
+            self.ensure_chunk_loaded(cx, cz, &old_changes)
+        };
 
-        let lx = x.rem_euclid(16) as usize;
-        let lz = z.rem_euclid(16) as usize;
-        let layer = (y - self.spec.min_y) as usize;
         let height = self.spec.height();
+        let top_y = self.spec.max_y - 1;
         let ts = self.bump_clock();
-        if let Some(chunk) = self.chunks.get_mut(&(cx, cz)) {
-            chunk.blocks[(layer << 8) | (lz << 4) | lx] = new_state as u16;
-            chunk.update_column_heightmap(lx, lz, height);
-            chunk.last_used = ts;
+        let mut sky_remove = VecDeque::new();
+        let mut sky_openings = Vec::new();
+        let mut sky_sources = Vec::new();
+        let mut block_remove = VecDeque::new();
+        let mut block_openings = Vec::new();
+        let mut block_sources = Vec::new();
+        let mut columns = [false; 256];
+        let mut sky_mask = 0;
+        let mut block_mask = 0;
+        let chunk = self.chunks.get_mut(&cpos).expect("edited chunk is loaded");
+
+        // Apply every state before propagating light. Clear the original removal
+        // seeds as they are queued so overlapping edits share one removal walk.
+        for &(x, y, z, _, new_state) in edits {
+            debug_assert_eq!((x.div_euclid(16), z.div_euclid(16)), cpos);
+            if !valid_y.contains(&y) || (x.div_euclid(16), z.div_euclid(16)) != cpos {
+                continue;
+            }
+            let lx = x.rem_euclid(16) as usize;
+            let lz = z.rem_euclid(16) as usize;
+            let layer = (y - self.spec.min_y) as usize;
+            let col = (lz << 4) | lx;
+            let at = (layer << 8) | col;
+            let old_state = std::mem::replace(&mut chunk.blocks[at], new_state as u16).into();
+            if old_state == new_state {
+                continue;
+            }
+            columns[col] = true;
+            let old_filter = blocks::light_filter(old_state);
+            let new_filter = blocks::light_filter(new_state);
+            let old_emit = blocks::light_emission(old_state);
+            let new_emit = blocks::light_emission(new_state);
+            let section_bit = 1_u64 << ((layer >> 4) + 1);
+
+            if self.spec.has_sky_light {
+                if new_filter < old_filter {
+                    sky_openings.push((x, y, z));
+                } else if new_filter > old_filter {
+                    let old_sky = chunk.get_sky(lx, layer, lz);
+                    if old_sky > 0 {
+                        chunk.set_sky(lx, layer, lz, 0);
+                        sky_mask |= section_bit;
+                        sky_remove.push_back((x, y, z, old_sky));
+                    }
+                }
+                if y == top_y && old_filter != new_filter {
+                    sky_sources.push((x, y, z));
+                }
+            }
+            if new_emit < old_emit || new_filter > old_filter {
+                let old_block = chunk.get_block(lx, layer, lz);
+                if old_block > 0 {
+                    chunk.set_block(lx, layer, lz, 0);
+                    block_mask |= section_bit;
+                    block_remove.push_back((x, y, z, old_block));
+                }
+            }
+            if new_filter < old_filter {
+                block_openings.push((x, y, z));
+            }
+            if new_emit > 0 && (new_emit != old_emit || new_filter != old_filter) {
+                block_sources.push((x, y, z));
+            }
+        }
+        for (col, changed) in columns.into_iter().enumerate() {
+            if changed {
+                chunk.update_column_heightmap(col & 15, col >> 4, height);
+            }
+        }
+        chunk.last_used = ts;
+        if sky_mask != 0 || block_mask != 0 {
+            let masks = dirty.entry(cpos).or_default();
+            masks.0 |= sky_mask;
+            masks.1 |= block_mask;
         }
 
-        let old_filter = blocks::light_filter(old_state);
-        let new_filter = blocks::light_filter(new_state);
-        let old_emit = blocks::light_emission(old_state);
-        let new_emit = blocks::light_emission(new_state);
-
-        // 1. Incremental sky light update (removal + re-propagation).
-        if self.spec.has_sky_light && old_filter != new_filter {
-            let old_sky = self.try_get_sky(x, y, z).unwrap_or(0);
-            let mut remove_q: VecDeque<(i32, i32, i32, u8)> = VecDeque::new();
-            let mut prop_q: VecDeque<(i32, i32, i32)> = VecDeque::new();
-            let mut top_reseed: Vec<(i32, i32, i32)> = Vec::new();
-            let top_y = self.spec.max_y - 1;
-
-            if old_sky > 0 && new_filter > old_filter {
-                self.try_set_sky(x, y, z, 0, &mut dirty);
-                remove_q.push_back((x, y, z, old_sky));
-                while let Some((px, py, pz, old_val)) = remove_q.pop_front() {
-                    for (dx, dy, dz) in DIRS_6 {
-                        let (nx, ny, nz) = (px + dx, py + dy, pz + dz);
-                        let Some(nb_sky) = self.try_get_sky(nx, ny, nz) else {
-                            continue;
-                        };
-                        if nb_sky == 0 {
-                            continue;
-                        }
-                        if nb_sky < old_val || (dy == -1 && old_val == 15 && nb_sky == 15) {
-                            self.try_set_sky(nx, ny, nz, 0, &mut dirty);
-                            if ny == top_y {
-                                top_reseed.push((nx, ny, nz));
-                            }
-                            remove_q.push_back((nx, ny, nz, nb_sky));
-                        } else {
-                            prop_q.push_back((nx, ny, nz));
-                        }
+        let mut sky_prop = VecDeque::new();
+        while let Some((px, py, pz, old_val)) = sky_remove.pop_front() {
+            for (dx, dy, dz) in DIRS_6 {
+                let (nx, ny, nz) = (px + dx, py + dy, pz + dz);
+                let Some(level) = self.try_get_sky(nx, ny, nz).filter(|&level| level > 0) else {
+                    continue;
+                };
+                if level < old_val || (dy == -1 && old_val == 15 && level == 15) {
+                    self.try_set_sky(nx, ny, nz, 0, &mut dirty);
+                    if ny == top_y {
+                        sky_sources.push((nx, ny, nz));
                     }
+                    sky_remove.push_back((nx, ny, nz, level));
+                } else {
+                    sky_prop.push_back((nx, ny, nz));
                 }
             }
-
-            // Re-seed any darkened top-of-world cells from virtual sky (15).
-            for (rx, ry, rz) in top_reseed {
-                if let Some((cur, f)) = self.try_get_sky_and_filter(rx, ry, rz) {
-                    if f < 15 {
-                        let val = 15 - f;
-                        if val > cur {
-                            self.try_set_sky(rx, ry, rz, val, &mut dirty);
-                            prop_q.push_back((rx, ry, rz));
-                        }
-                    }
-                }
-            }
-
-            if new_filter < 15 {
-                if y == top_y {
-                    let val = 15 - new_filter;
-                    if val > self.try_get_sky(x, y, z).unwrap_or(0) {
-                        self.try_set_sky(x, y, z, val, &mut dirty);
-                        prop_q.push_back((x, y, z));
-                    }
-                }
-                for (dx, dy, dz) in DIRS_6 {
-                    let (nx, ny, nz) = (x + dx, y + dy, z + dz);
-                    if self.try_get_sky(nx, ny, nz).unwrap_or(0) > 0 {
-                        prop_q.push_back((nx, ny, nz));
-                    }
-                }
-            }
-
-            self.propagate_sky(&mut prop_q, &mut dirty);
         }
-
-        // 2. Incremental block light update (removal + re-propagation).
-        if old_filter != new_filter || old_emit != new_emit {
-            let old_bl = self.try_get_block_light(x, y, z).unwrap_or(0);
-            let mut remove_q: VecDeque<(i32, i32, i32, u8)> = VecDeque::new();
-            let mut prop_q: VecDeque<(i32, i32, i32)> = VecDeque::new();
-            let mut reseed: Vec<(i32, i32, i32, u8)> = Vec::new();
-
-            if old_bl > 0 && (new_emit < old_bl || new_filter > old_filter) {
-                self.try_set_block_light(x, y, z, 0, &mut dirty);
-                remove_q.push_back((x, y, z, old_bl));
-                while let Some((px, py, pz, old_val)) = remove_q.pop_front() {
-                    for (dx, dy, dz) in DIRS_6 {
-                        let (nx, ny, nz) = (px + dx, py + dy, pz + dz);
-                        let Some((nb_bl, nb_emit)) = self.try_get_block_and_emit(nx, ny, nz) else {
-                            continue;
-                        };
-                        if nb_bl == 0 {
-                            continue;
-                        }
-                        if nb_bl < old_val {
-                            self.try_set_block_light(nx, ny, nz, 0, &mut dirty);
-                            if nb_emit > 0 {
-                                reseed.push((nx, ny, nz, nb_emit));
-                            }
-                            remove_q.push_back((nx, ny, nz, nb_bl));
-                        } else {
-                            prop_q.push_back((nx, ny, nz));
-                        }
-                    }
+        // Top cells receive sky light directly from above the world.
+        for (x, y, z) in sky_sources {
+            if let Some((cur, filter)) = self.try_get_sky_and_filter(x, y, z) {
+                let level = 15 - filter;
+                if level > cur {
+                    self.try_set_sky(x, y, z, level, &mut dirty);
+                    sky_prop.push_back((x, y, z));
                 }
             }
-
-            for (rx, ry, rz, emit) in reseed {
-                if emit > self.try_get_block_light(rx, ry, rz).unwrap_or(0) {
-                    self.try_set_block_light(rx, ry, rz, emit, &mut dirty);
-                    prop_q.push_back((rx, ry, rz));
-                }
-            }
-
-            if new_emit > self.try_get_block_light(x, y, z).unwrap_or(0) {
-                self.try_set_block_light(x, y, z, new_emit, &mut dirty);
-                prop_q.push_back((x, y, z));
-            }
-            if new_filter < 15 {
-                for (dx, dy, dz) in DIRS_6 {
-                    let (nx, ny, nz) = (x + dx, y + dy, z + dz);
-                    if self.try_get_block_light(nx, ny, nz).unwrap_or(0) > 1 {
-                        prop_q.push_back((nx, ny, nz));
-                    }
-                }
-            }
-
-            self.propagate_block(&mut prop_q, &mut dirty);
         }
+        for (x, y, z) in sky_openings {
+            for (dx, dy, dz) in DIRS_6 {
+                let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                if self.try_get_sky(nx, ny, nz).unwrap_or(0) > 1 {
+                    sky_prop.push_back((nx, ny, nz));
+                }
+            }
+        }
+        self.propagate_sky(&mut sky_prop, &mut dirty);
+
+        let mut block_prop = VecDeque::new();
+        while let Some((px, py, pz, old_val)) = block_remove.pop_front() {
+            for (dx, dy, dz) in DIRS_6 {
+                let (nx, ny, nz) = (px + dx, py + dy, pz + dz);
+                let Some((level, emission)) = self.try_get_block_and_emit(nx, ny, nz) else {
+                    continue;
+                };
+                if level == 0 {
+                    continue;
+                }
+                if level < old_val {
+                    self.try_set_block_light(nx, ny, nz, 0, &mut dirty);
+                    if emission > 0 {
+                        block_sources.push((nx, ny, nz));
+                    }
+                    block_remove.push_back((nx, ny, nz, level));
+                } else {
+                    block_prop.push_back((nx, ny, nz));
+                }
+            }
+        }
+        for (x, y, z) in block_sources {
+            if let Some((level, emission)) = self.try_get_block_and_emit(x, y, z) {
+                if emission > level {
+                    self.try_set_block_light(x, y, z, emission, &mut dirty);
+                    block_prop.push_back((x, y, z));
+                }
+            }
+        }
+        for (x, y, z) in block_openings {
+            for (dx, dy, dz) in DIRS_6 {
+                let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                if self.try_get_block_light(nx, ny, nz).unwrap_or(0) > 1 {
+                    block_prop.push_back((nx, ny, nz));
+                }
+            }
+        }
+        self.propagate_block(&mut block_prop, &mut dirty);
 
         self.build_update_packets(&dirty, None)
     }
@@ -1169,6 +1206,19 @@ impl LightEngine {
             Dimension::End => &self.end,
         };
         m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn with_cached_chunk<R>(
+        &self,
+        dim: Dimension,
+        chunk: (i32, i32),
+        sample: impl FnOnce(CachedChunkRead<'_>) -> R,
+    ) -> Option<R> {
+        let cache = self.cache_for(dim);
+        cache
+            .chunks
+            .contains_key(&chunk)
+            .then(|| sample(CachedChunkRead(&cache)))
     }
 
     /// Encodes chunk `(cx, cz)` in `dim` using cached blocks + cross-chunk light.
@@ -1217,8 +1267,21 @@ impl LightEngine {
     where
         F: Fn(i32, i32) -> Option<BTreeMap<(i32, i32, i32), u32>>,
     {
-        let mut cache = self.cache_for(dim);
-        cache.on_block_change(x, y, z, old_state, new_state, &changes_for_chunk)
+        self.on_block_changes(dim, &[(x, y, z, old_state, new_state)], changes_for_chunk)
+    }
+
+    /// Relights a batch of absolute-position edits to one chunk.
+    /// `changes_for_chunk` returns the final state and each affected chunk receives one update.
+    pub fn on_block_changes<F>(
+        &self,
+        dim: Dimension,
+        edits: &[(i32, i32, i32, u32, u32)],
+        changes_for_chunk: F,
+    ) -> Vec<(i32, i32, Vec<u8>)>
+    where
+        F: Fn(i32, i32) -> Option<BTreeMap<(i32, i32, i32), u32>>,
+    {
+        self.cache_for(dim).on_block_changes(edits, &changes_for_chunk)
     }
 
     /// Queries sky light at `(x, y, z)` in `dim` (loading the chunk into the cache if needed).
@@ -1337,6 +1400,29 @@ mod tests {
         }
         r.finish().unwrap();
         (cx, cz, sky_mask, block_mask, empty_sky, empty_block)
+    }
+
+    #[test]
+    fn bulk_lighting_updates_each_loaded_chunk_once_and_clears_neighbor() {
+        let world = temp_world();
+        let dim = Dimension::Overworld;
+        let _ = world.chunk_packet_sync_in(dim, 0, 0).unwrap();
+        let _ = world.chunk_packet_sync_in(dim, 1, 0).unwrap();
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let sink = updates.clone();
+        world.set_light_update_hook(Arc::new(move |_, cx, cz, _| {
+            sink.lock().unwrap().push((cx, cz));
+        }));
+        let line: Vec<_> = (2..14).map(|z| (15, 230, z)).collect();
+        let torch = blocks::by_name("torch").unwrap().default_state;
+        for (state, expected) in [(torch, 13), (blocks::AIR, 0)] {
+            world.edit_chunk(dim, (0, 0), &line, |_, _| Some(state)).unwrap();
+            assert_eq!(world.block_light_sync(16, 230, 8), expected);
+            let mut sent = std::mem::take(&mut *updates.lock().unwrap());
+            sent.sort_unstable();
+            assert_eq!(sent, [(0, 0), (1, 0)]);
+        }
+        std::fs::remove_dir_all(world.root()).unwrap();
     }
 
     #[test]

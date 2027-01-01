@@ -402,7 +402,7 @@ fn carved(cx: i32, cz: i32) -> (Vec<u16>, Vec<u16>) {
     let fill = crate::worldgen::fill_cached(cx, cz);
     let original = fill.blocks.clone();
     let mut data = original.clone();
-    super::carver::carve_chunk(&mut data, cx, cz, terrain::SEED as i64);
+    super::carver::carve_chunk(&mut data, cx, cz, crate::worldgen::LEGACY_SEED);
     (original, data)
 }
 
@@ -495,7 +495,7 @@ fn stage_timing_report() {
     }
     let t_surface = t.elapsed();
     let t = Instant::now();
-    super::carver::carve_chunk(&mut data, cx, cz, terrain::SEED as i64);
+    super::carver::carve_chunk(&mut data, cx, cz, crate::worldgen::LEGACY_SEED);
     let t_carve = t.elapsed();
     let dec = overworld::decorator();
     for dz in -1..=1 {

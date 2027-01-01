@@ -25,7 +25,10 @@ const MAGIC: &[u8; 4] = b"RMCE";
 const FORMAT_VERSION: u8 = 2;
 const TAG_ITEM: u8 = 1;
 const TAG_MOB: u8 = 2;
+/// Vehicles / hanging entities / armor stands: an opaque `vehicles::ExtraEntity` blob.
+const TAG_EXTRA: u8 = 20;
 const MAX_VILLAGER_BYTES: usize = 16 * 1024;
+const MAX_EXTRA_BYTES: usize = 4 * 1024;
 const MAX_ENTITIES: usize = 200_000;
 const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -45,6 +48,8 @@ pub enum PersistedKind {
         /// Serialized `trading::VillagerData` (villagers only).
         villager: Option<Vec<u8>>,
     },
+    /// Encoded `vehicles::ExtraEntity`.
+    Extra(Vec<u8>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -80,6 +85,11 @@ impl PersistedEntity {
             mob.size = crate::nether_mobs::valid_size(wool_color);
         }
         mob.wool_color = wool_color & 0x0f;
+        if kind == MobKind::Sheep {
+            if let Some(animal) = mob.animal.as_mut() {
+                animal.variant = i32::from(mob.wool_color);
+            }
+        }
         mob.panic_ticks = panic_ticks;
         mob.attack_cooldown = attack_cooldown;
         mob
@@ -100,6 +110,7 @@ pub fn encode_entities(entities: &[PersistedEntity]) -> Vec<u8> {
         match &entity.kind {
             PersistedKind::Item { .. } => writer.put_u8(TAG_ITEM),
             PersistedKind::Mob { .. } => writer.put_u8(TAG_MOB),
+            PersistedKind::Extra(_) => writer.put_u8(TAG_EXTRA),
         }
         writer.put_uuid(entity.uuid);
         writer.put_u8(entity.dimension.id());
@@ -124,6 +135,9 @@ pub fn encode_entities(entities: &[PersistedEntity]) -> Vec<u8> {
                 crate::enchant::write_meta_tail(&mut writer, stack);
                 writer.put_varint(i32::from(*pickup_delay));
                 writer.put_varint(*age as i32);
+            }
+            PersistedKind::Extra(bytes) => {
+                let _ = writer.put_byte_array(bytes);
             }
             PersistedKind::Mob {
                 kind,
@@ -266,6 +280,7 @@ pub fn decode_entities(bytes: &[u8]) -> io::Result<Vec<PersistedEntity>> {
                     villager,
                 }
             }
+            TAG_EXTRA => PersistedKind::Extra(reader.read_byte_array(MAX_EXTRA_BYTES).map_err(map_err)?),
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -285,6 +300,7 @@ pub fn decode_entities(bytes: &[u8]) -> io::Result<Vec<PersistedEntity>> {
         }
         let clamped_health = match &kind {
             PersistedKind::Item { .. } => health.min(crate::entities::DEFAULT_ITEM_HEALTH),
+            PersistedKind::Extra(_) => health,
             PersistedKind::Mob { kind, wool_color, .. } => health.min(if *kind == MobKind::MagmaCube {
                 crate::nether_mobs::magma_health(*wool_color)
             } else {
@@ -307,13 +323,23 @@ pub fn decode_entities(bytes: &[u8]) -> io::Result<Vec<PersistedEntity>> {
     Ok(out)
 }
 
-pub fn save_atomic(world_root: &Path, entities: &[PersistedEntity]) -> io::Result<()> {
+pub(crate) fn prepare_save(entities: &[PersistedEntity]) -> io::Result<Vec<u8>> {
+    if entities.len() > MAX_ENTITIES {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "too many entities to save"));
+    }
+    let bytes = encode_entities(entities);
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "entity store exceeds maximum file size"));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn save_prepared(world_root: &Path, bytes: &[u8]) -> io::Result<()> {
     let path = store_path(world_root);
     let tmp = world_root.join("entities.bin.tmp");
-    let bytes = encode_entities(entities);
     {
         let mut file = File::create(&tmp)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
     }
     fs::rename(&tmp, &path)
@@ -402,7 +428,25 @@ mod tests {
                 },
             },
         ];
-        save_atomic(&dir, &records).unwrap();
+        let mut extra = Vec::new();
+        {
+            let mut w = PacketWriter::new();
+            crate::vehicles::ExtraEntity::Frame(crate::vehicles::FrameState::new(true, 3, [1, 64, 2])).encode(&mut w);
+            extra.extend(w.into_inner());
+        }
+        let mut records = records;
+        records.push(PersistedEntity {
+            uuid: Uuid::from_u128(0x4444),
+            dimension: Dimension::End,
+            pos: [1.5, 64.5, 2.47],
+            vel: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            on_ground: false,
+            health: 20.0,
+            kind: PersistedKind::Extra(extra),
+        });
+        save_prepared(&dir, &prepare_save(&records).unwrap()).unwrap();
         let loaded = load_file(&dir).unwrap();
         assert_eq!(loaded, records);
 

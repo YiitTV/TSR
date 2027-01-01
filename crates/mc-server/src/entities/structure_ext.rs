@@ -45,13 +45,13 @@ impl EntityManager {
         if tick % 20 == 0 {
             self.populate_villages(&active);
         }
-        if tick % 20 == 10 {
-            self.populate_monuments(&active);
+        if allow_monsters {
+            if tick % 20 == 10 {
+                self.populate_monuments(&active);
+                self.populate_structure_mobs(&active);
+            }
+            self.run_dungeon_spawners(&active);
         }
-        if tick % 20 == 10 && allow_monsters {
-            self.populate_structure_mobs(&active);
-        }
-        self.run_dungeon_spawners(&active, allow_monsters);
     }
 
     /// Creates the piglins and hoglins of bastion remnants near Nether players (once per bastion
@@ -183,7 +183,7 @@ impl EntityManager {
         }
     }
 
-    fn run_dungeon_spawners(&self, players: &[&crate::players::PlayerSnapshot], allow_monsters: bool) {
+    fn run_dungeon_spawners(&self, players: &[&crate::players::PlayerSnapshot]) {
         let mut candidates: HashSet<([i32; 3], MobKind)> = HashSet::new();
         for player in players {
             for spot in structures::spawners_near(player.x, player.z, nether_mobs::SPAWNER_ACTIVATION_RANGE) {
@@ -215,9 +215,6 @@ impl EntityManager {
             let Some(attempts) = timer.tick(true, &mut rng) else {
                 continue;
             };
-            if !allow_monsters {
-                continue;
-            }
             let world = &self.world;
             let free = |x: i32, y: i32, z: i32| {
                 world

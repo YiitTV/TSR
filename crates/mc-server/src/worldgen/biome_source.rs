@@ -5,10 +5,7 @@
 //! `erosion`, `depth`, `ridges`) sampled at quart positions (`x >> 2` ...) and quantised by
 //! `* 10000`, like `Climate.Sampler`.
 
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, OnceLock},
-};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::biomes::Biome;
 
@@ -579,6 +576,7 @@ const UNKNOWN: u8 = 255;
 
 /// Lazily filled 4x4x96 biome cells of one chunk (`[(qy * 4 + qz) * 4 + qx]`).
 pub struct ChunkBiomes {
+    router: Arc<super::NoiseRouter>,
     chunk_x: i32,
     chunk_z: i32,
     cells: Vec<std::cell::Cell<u8>>,
@@ -591,7 +589,13 @@ pub const BIOME_ZOOM: i32 = 1;
 
 impl ChunkBiomes {
     fn new(chunk_x: i32, chunk_z: i32) -> Self {
-        Self { chunk_x, chunk_z, cells: (0..16 * BIOME_CELLS_Y).map(|_| std::cell::Cell::new(UNKNOWN)).collect(), cols: std::array::from_fn(|_| std::cell::Cell::new(None)) }
+        Self {
+            router: super::router(),
+            chunk_x,
+            chunk_z,
+            cells: (0..16 * BIOME_CELLS_Y).map(|_| std::cell::Cell::new(UNKNOWN)).collect(),
+            cols: std::array::from_fn(|_| std::cell::Cell::new(None)),
+        }
     }
 
     fn column_values(&self, qx: usize, qz: usize) -> [i64; 5] {
@@ -599,7 +603,7 @@ impl ChunkBiomes {
             return v;
         }
         let (bx, bz) = (self.chunk_x * 16 + qx as i32 * 4, self.chunk_z * 16 + qz as i32 * 4);
-        let r = super::router();
+        let r = &self.router;
         let f = |name: &str| q(r.sample(name, bx, 0, bz) as f32);
         // Temperature and humidity are sampled on a zoomed coordinate so biomes are
         // BIOME_ZOOM times smaller than vanilla; continents/erosion/ridges stay at the real
@@ -623,7 +627,7 @@ impl ChunkBiomes {
             super::MIN_Y + qy as i32 * 4,
             self.chunk_z * 16 + qz as i32 * 4,
         );
-        let depth = q(super::router().sample("depth", bx, by, bz) as f32);
+        let depth = q(self.router.sample("depth", bx, by, bz) as f32);
         let biome = tree().find(&[c[0], c[1], c[2], c[3], depth, c[4]]);
         self.cells[at].set(Biome::ALL.iter().position(|b| *b == biome).unwrap() as u8);
         biome
@@ -646,7 +650,7 @@ impl ChunkBiomes {
 const CACHE: usize = 1024;
 
 pub fn chunk(chunk_x: i32, chunk_z: i32) -> Arc<Mutex<ChunkBiomes>> {
-    static C: super::memo::Memo<(i32, i32), Arc<Mutex<ChunkBiomes>>> = super::memo::Memo::new(CACHE);
+    static C: super::memo::SeededMemo<(i32, i32), Arc<Mutex<ChunkBiomes>>> = super::memo::SeededMemo::new(CACHE);
     C.get_or_init((chunk_x, chunk_z), || Arc::new(Mutex::new(ChunkBiomes::new(chunk_x, chunk_z))))
 }
 

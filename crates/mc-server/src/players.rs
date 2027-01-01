@@ -23,7 +23,11 @@ use mc_protocol::{login::ProfileProperty, play};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use crate::{game_state::GameMode, text::Text, world::Dimension};
+use crate::{
+    game_state::GameMode,
+    text::Text,
+    world::{Dimension, WorldError},
+};
 
 /// An encoded play-state clientbound packet: id plus payload.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -40,6 +44,31 @@ impl Packet {
 
 pub type PacketReceiver = mpsc::UnboundedReceiver<Packet>;
 pub type CommandReceiver = mpsc::UnboundedReceiver<PlayerCommand>;
+pub type PlayerSaveWaiter = (String, oneshot::Receiver<Result<(), WorldError>>);
+
+/// Displacement needed to clear the final cells of blocks moved by a piston.
+/// Player/entity positions are bottom-center; touching a face is not overlap.
+pub(crate) fn piston_displacement(
+    pos: [f64; 3], half_width: f64, height: f64,
+    destinations: &[(i32, i32, i32)], direction: (i32, i32, i32),
+) -> Option<[f64; 3]> {
+    let d = [direction.0, direction.1, direction.2];
+    if d.iter().map(|v| v.abs()).sum::<i32>() != 1 { return None; }
+    let axis = d.iter().position(|v| *v != 0)?;
+    let lo = [pos[0] - half_width, pos[1], pos[2] - half_width];
+    let hi = [pos[0] + half_width, pos[1] + height, pos[2] + half_width];
+    let mut distance: f64 = 0.0;
+    for &(x, y, z) in destinations {
+        let cell = [x as f64, y as f64, z as f64];
+        if !(0..3).all(|i| lo[i] < cell[i] + 1.0 - 1e-7 && hi[i] > cell[i] + 1e-7) { continue; }
+        let needed = if d[axis] > 0 { cell[axis] + 1.0 - lo[axis] } else { hi[axis] - cell[axis] };
+        distance = distance.max(needed);
+    }
+    if distance <= 0.0 { return None; }
+    let mut delta = [0.0; 3];
+    delta[axis] = distance.min(1.0) * f64::from(d[axis]);
+    Some(delta)
+}
 
 /// Per-player control action handled inside the target player's connection task.
 #[derive(Debug)]
@@ -85,7 +114,7 @@ pub enum PlayerCommand {
     },
     /// Wake up from a bed (e.g. after night skip).
     WakeUp,
-    Save(Option<oneshot::Sender<()>>),
+    Save(oneshot::Sender<Result<(), WorldError>>),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1154,16 +1183,15 @@ impl PlayerRegistry {
         }
     }
 
-    /// Triggers an immediate save on every online player and returns receivers
-    /// that resolve once each connection finishes saving.
-    pub fn request_save_all(&self) -> Vec<oneshot::Receiver<()>> {
+    /// Requests an immediate save for each online player and retains a receiver
+    /// even if that player's connection has already closed its command channel.
+    pub fn request_save_all(&self) -> Vec<PlayerSaveWaiter> {
         let inner = self.lock();
         let mut waiters = Vec::with_capacity(inner.players.len());
         for entry in inner.players.values() {
             let (tx, rx) = oneshot::channel();
-            if entry.commands.send(PlayerCommand::Save(Some(tx))).is_ok() {
-                waiters.push(rx);
-            }
+            let _ = entry.commands.send(PlayerCommand::Save(tx));
+            waiters.push((entry.snapshot.username.clone(), rx));
         }
         waiters
     }
@@ -1196,6 +1224,18 @@ pub fn system_message_packet(text: &str, action_bar: bool) -> Packet {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn piston_displacement_uses_overlap_and_direction() {
+        use super::piston_displacement;
+        let cells = [(1, 5, 0)];
+        let east = piston_displacement([1.5, 5.0, 0.5], 0.3, 1.8, &cells, (1, 0, 0)).unwrap();
+        assert!((east[0] - 0.8).abs() < 1e-9);
+        let west = piston_displacement([1.5, 5.0, 0.5], 0.3, 1.8, &cells, (-1, 0, 0)).unwrap();
+        assert!((west[0] + 0.8).abs() < 1e-9);
+        assert!(piston_displacement([2.3, 5.0, 0.5], 0.3, 1.8, &cells, (1, 0, 0)).is_none());
+        assert!(piston_displacement([1.5, 6.0, 0.5], 0.3, 1.8, &cells, (0, 1, 0)).is_none());
+        assert!(piston_displacement([1.5, 5.0, 0.5], 0.3, 1.8, &cells, (1, 1, 0)).is_none());
+    }
     use super::*;
 
     fn join(registry: &PlayerRegistry, name: &str, uuid: u128) -> (i32, PacketReceiver) {

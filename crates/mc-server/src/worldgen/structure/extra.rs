@@ -79,7 +79,7 @@ fn generate_member(set: &'static ExtraSet, name: &'static str, cx: i32, cz: i32)
 }
 
 fn start_for(set: &'static ExtraSet, cx: i32, cz: i32) -> Option<Arc<Start>> {
-    static CACHE: crate::worldgen::memo::Memo<(usize, i32, i32), Option<Arc<Start>>> = crate::worldgen::memo::Memo::new(512);
+    static CACHE: crate::worldgen::memo::SeededMemo<(usize, i32, i32), Option<Arc<Start>>> = crate::worldgen::memo::SeededMemo::new(512);
     CACHE.get_or_init((set as *const ExtraSet as usize, cx, cz), || {
         let mut candidates: Vec<(&'static str, i32)> = set.members.to_vec();
         if candidates.len() == 1 {

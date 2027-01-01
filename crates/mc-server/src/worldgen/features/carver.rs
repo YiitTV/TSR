@@ -15,7 +15,7 @@ use super::{
     rng::{JavaRandom, mth_cos, mth_sin},
 };
 use crate::worldgen::{
-    HEIGHT, MIN_Y,
+    HEIGHT, MIN_Y, NoiseRouter,
     aquifer::{Aquifer, Fluid, Substance},
     density::Ctx,
     router,
@@ -124,6 +124,7 @@ fn shared_carvers() -> &'static Option<Vec<String>> {
 /// Target chunk state while carving.
 struct Carving<'a> {
     data: &'a mut [u16],
+    router: &'a NoiseRouter,
     ox: i32,
     oz: i32,
     mask: Vec<u64>,
@@ -155,7 +156,7 @@ impl Carving<'_> {
         if y <= self.lava_y {
             return Some(crate::blocks::LAVA);
         }
-        match self.aquifer.compute_substance(router(), &mut self.ctx, x, y, z, 0.0) {
+        match self.aquifer.compute_substance(self.router, &mut self.ctx, x, y, z, 0.0) {
             Substance::Default => None,
             Substance::Air => Some(crate::blocks::AIR),
             Substance::Fluid(Fluid::Water) => Some(crate::blocks::WATER),
@@ -431,10 +432,11 @@ pub fn carve_chunk(data: &mut [u16], cx: i32, cz: i32, seed: i64) -> bool {
     let (ox, oz) = (cx * 16, cz * 16);
     let mut ctx = r.density.new_ctx();
     let mut aquifer = Aquifer::new(r.aquifer_factory);
-    aquifer.init_for_chunk(r, &mut ctx, ox, oz);
+    aquifer.init_for_chunk(&r, &mut ctx, ox, oz);
     r.density.prepare_chunk(&mut ctx, ox, oz);
     let mut state = Carving {
         data,
+        router: &r,
         ox,
         oz,
         mask: vec![0_u64; (HEIGHT as usize * 256).div_ceil(64)],

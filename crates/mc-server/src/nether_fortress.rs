@@ -16,11 +16,10 @@
 //! the terrain and are applied per chunk column.
 
 use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, OnceLock},
 };
 
-use crate::{blocks, terrain};
+use crate::{blocks, worldgen::{self, memo::SeededMemo}};
 
 /// `structure_set/nether_complexes`: `random_spread` spacing (chunks) and separation.
 pub const SPACING: i32 = 27;
@@ -35,7 +34,7 @@ const GRID_HALF: i32 = 2;
 const TOP_OFFSET: i32 = 6;
 pub const SPAWNER_STATE: u32 = 3687;
 
-const FORTRESS_SEED: u64 = terrain::SEED ^ 0x464F_5254_5245_5353;
+const FORTRESS_SALT: u64 = 0x464F_5254_5245_5353;
 
 fn mix(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -398,7 +397,7 @@ impl Fortress {
 
 /// `RandomSpreadStructurePlacement.getPotentialStructureChunk` for the nether complexes.
 pub fn potential_chunk(rx: i32, rz: i32) -> (i32, i32) {
-    let seed = terrain::SEED as i64;
+    let seed = worldgen::seed();
     let mut random = crate::worldgen::random::LegacyRandom::new(0);
     random.set_large_feature_with_salt(seed, rx, rz, SALT);
     let k = SPACING - SEPARATION;
@@ -424,7 +423,7 @@ pub fn complex_at(rx: i32, rz: i32) -> Option<(Complex, i32, i32)> {
     let basalt = crate::worldgen::surface::biome_registry_id("basalt_deltas");
     let mut list = vec![(Complex::Fortress, 2), (Complex::Bastion, 3)];
     let mut random = crate::worldgen::random::LegacyRandom::new(0);
-    random.set_large_feature_seed(terrain::SEED as i64, cx, cz);
+    random.set_large_feature_seed(worldgen::seed(), cx, cz);
     let mut total: i32 = 5;
     while !list.is_empty() {
         let mut i = random.next_int_bound(total);
@@ -459,7 +458,7 @@ pub fn placed_fortress(rx: i32, rz: i32) -> Option<Arc<Fortress>> {
 }
 
 fn build(rx: i32, rz: i32) -> Fortress {
-    let mut rng = Rng::new(FORTRESS_SEED, rx, rz);
+    let mut rng = Rng::new(worldgen::seed() as u64 ^ FORTRESS_SALT, rx, rz);
     let (pcx, pcz) = potential_chunk(rx, rz);
     let sx = pcx * 16 + 8;
     let sz = pcz * 16 + 8;
@@ -650,19 +649,11 @@ fn build(rx: i32, rz: i32) -> Fortress {
     fortress
 }
 
-fn cache() -> &'static Mutex<HashMap<(i32, i32), Arc<Fortress>>> {
-    static CACHE: OnceLock<Mutex<HashMap<(i32, i32), Arc<Fortress>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 /// The fortress layout of region `(rx, rz)` built from its start chunk (whether or not the
 /// structure set actually places a fortress there; see [`placed_fortress`]).
 pub fn fortress_for_region(rx: i32, rz: i32) -> Arc<Fortress> {
-    let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .entry((rx, rz))
-        .or_insert_with(|| Arc::new(build(rx, rz)))
-        .clone()
+    static CACHE: SeededMemo<(i32, i32), Arc<Fortress>> = SeededMemo::new(256);
+    CACHE.get_or_init((rx, rz), || Arc::new(build(rx, rz)))
 }
 
 /// Fortresses whose region intersects the square of half size `range` around `(x, z)`.
@@ -751,6 +742,8 @@ fn apply_fortress(fortress: &Fortress, data: &mut [u16], chunk_x: i32, chunk_z: 
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
 
     fn assemble(fortress: &Fortress) -> HashMap<(i32, i32), Vec<u16>> {

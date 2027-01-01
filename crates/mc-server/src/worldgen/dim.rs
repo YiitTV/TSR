@@ -3,11 +3,7 @@
 //! cell interpolation, default block / lava sea fill, the surface rule interpreter and the two
 //! biome sources (multi-noise nether preset, `TheEndBiomeSource`).
 
-use std::{
-    cell::RefCell,
-    collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, OnceLock},
-};
+use std::{cell::RefCell, sync::Arc};
 
 use serde_json::Value;
 
@@ -111,7 +107,7 @@ fn state_of(v: &Value) -> u32 {
 }
 
 thread_local! {
-    static CTX: RefCell<Option<(usize, Ctx)>> = const { RefCell::new(None) };
+    static CTX: RefCell<Option<((DimKind, i64), Ctx)>> = const { RefCell::new(None) };
 }
 
 /// One generated chunk (terrain + surface; features come later).
@@ -124,6 +120,7 @@ pub struct Filled {
 
 pub struct DimNoise {
     pub kind: DimKind,
+    seed: i64,
     density: Density,
     final_density: usize,
     temperature: usize,
@@ -168,6 +165,7 @@ impl DimNoise {
         let names: &[&str] = if kind == DimKind::Nether { &NETHER_BIOMES } else { &["the_end", "end_highlands", "end_midlands", "small_end_islands", "end_barrens"] };
         Self {
             kind,
+            seed,
             final_density: ids["final_density"],
             temperature: ids["temperature"],
             vegetation: ids["vegetation"],
@@ -197,7 +195,7 @@ impl DimNoise {
     }
 
     fn with_ctx<R>(&self, f: impl FnOnce(&Density, &mut Ctx) -> R) -> R {
-        let key = self as *const _ as usize;
+        let key = (self.kind, self.seed);
         CTX.with(|cell| {
             let mut slot = cell.borrow_mut();
             if slot.as_ref().is_none_or(|(k, _)| *k != key) {
@@ -311,20 +309,20 @@ impl DimNoise {
     }
 }
 
-pub fn nether() -> &'static DimNoise {
-    static N: OnceLock<DimNoise> = OnceLock::new();
-    N.get_or_init(|| DimNoise::new(DimKind::Nether, crate::terrain::SEED as i64))
+pub fn nether() -> Arc<DimNoise> {
+    static N: super::memo::SeededMemo<(), Arc<DimNoise>> = super::memo::SeededMemo::new(4);
+    N.get_or_init((), || Arc::new(DimNoise::new(DimKind::Nether, super::seed())))
 }
 
-pub fn end() -> &'static DimNoise {
-    static E: OnceLock<DimNoise> = OnceLock::new();
-    E.get_or_init(|| DimNoise::new(DimKind::End, crate::terrain::SEED as i64))
+pub fn end() -> Arc<DimNoise> {
+    static E: super::memo::SeededMemo<(), Arc<DimNoise>> = super::memo::SeededMemo::new(4);
+    E.get_or_init((), || Arc::new(DimNoise::new(DimKind::End, super::seed())))
 }
 
 /// Shared `EndIslands` instance for callers that only need the density value.
-pub fn end_islands() -> &'static EndIslands {
-    static I: OnceLock<EndIslands> = OnceLock::new();
-    I.get_or_init(|| EndIslands::new(crate::terrain::SEED as i64))
+pub fn end_islands() -> Arc<EndIslands> {
+    static I: super::memo::SeededMemo<(), Arc<EndIslands>> = super::memo::SeededMemo::new(4);
+    I.get_or_init((), || Arc::new(EndIslands::new(super::seed())))
 }
 
 /// Per-quart-column biome registry ids (`[qz * 4 + qx]`) of a Nether / End chunk.

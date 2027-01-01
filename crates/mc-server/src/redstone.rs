@@ -11,7 +11,7 @@
 //! signal toward a receiver, solid conductor blocks pass strong power on.
 //!
 //! Simplifications (documented): pistons move blocks instantly (final block
-//! states are sent, no Block Action animation, no entity pushing, no slime
+//! states are sent, no Block Action animation, no slime
 //! blocks), dispensers/droppers fire from `crate::dispenser`, hoppers tick from
 //! `crate::hopper`; daylight detectors/tripwires are not implemented, primed
 //! TNT is an engine-managed client entity without physics.
@@ -35,7 +35,7 @@ use crate::{
     game_state::{Difficulty, GameState},
     inventory::ItemStack,
     mobs,
-    players::{Packet, PlayerRegistry},
+    players::{Packet, PlayerCommand, PlayerRegistry, piston_displacement},
     sounds::{self, SoundCategory},
     world::{Dimension, World},
 };
@@ -188,6 +188,11 @@ pub enum Kind {
     NoteBlock,
     Dispenser,
     Hopper,
+    /// Plain rail (only reshapes next to a junction when powered).
+    Rail,
+    /// Powered and activator rails (power spreads along the track).
+    PoweredRail,
+    DetectorRail,
 }
 
 fn classify(name: &str) -> Kind {
@@ -207,6 +212,9 @@ fn classify(name: &str) -> Kind {
         "note_block" => Kind::NoteBlock,
         "dispenser" | "dropper" => Kind::Dispenser,
         "hopper" => Kind::Hopper,
+        "rail" => Kind::Rail,
+        "powered_rail" | "activator_rail" => Kind::PoweredRail,
+        "detector_rail" => Kind::DetectorRail,
         "light_weighted_pressure_plate" | "heavy_weighted_pressure_plate" => Kind::WeightedPlate,
         n if n.ends_with("_pressure_plate") => Kind::Plate,
         n if n.ends_with("_button") => Kind::Button,
@@ -636,6 +644,11 @@ impl RedstoneEngine {
         }
         for (dim, pos) in crate::hopper::tick_all(&self.world, &self.entities) {
             self.notify_neighbors(dim, pos);
+            if let Ok(s) = self.world.block_state_sync_in(dim, pos.0, pos.1, pos.2) {
+                if crate::farming::nm(s) == "composter" {
+                    self.players.broadcast_block_changes_in(dim, &[(pos.0, pos.1, pos.2, s)], None);
+                }
+            }
         }
     }
 
@@ -669,6 +682,22 @@ pub fn ignite_tnt(world: &World, dim: Dimension, pos: Pos) -> bool {
 // ---------------------------------------------------------------------------
 // Simulation
 // ---------------------------------------------------------------------------
+
+/// Lets the rail power search read the simulation.
+struct SimRails<'a, 'b> {
+    sim: &'a mut Sim<'b>,
+    dim: Dimension,
+}
+
+impl crate::rails::RailSignals for SimRails<'_, '_> {
+    fn state(&mut self, pos: Pos) -> u32 {
+        self.sim.state(self.dim, pos)
+    }
+
+    fn has_neighbor_signal(&mut self, pos: Pos) -> bool {
+        self.sim.has_neighbor_signal(self.dim, pos)
+    }
+}
 
 struct Sim<'a> {
     e: &'a RedstoneEngine,
@@ -782,6 +811,9 @@ impl Sim<'_> {
                 }
             }
             Kind::Plate => {
+                if is_true(s, "powered") && (!direct || d == Dir::Up) { 15 } else { 0 }
+            }
+            Kind::DetectorRail => {
                 if is_true(s, "powered") && (!direct || d == Dir::Up) { 15 } else { 0 }
             }
             Kind::WeightedPlate => {
@@ -1039,6 +1071,9 @@ impl Sim<'_> {
     }
 
     fn container_signal(&mut self, dim: Dimension, q: Pos, s: u32) -> Option<u8> {
+        if blocks::by_state(s).is_some_and(|block| block.name == "composter") {
+            return Some(prop(s, "level").and_then(|value| value.parse().ok()).unwrap_or(0));
+        }
         let root = self.e.world.dim_root(dim);
         if crate::container::is_chest(s) {
             let store = crate::container::ChestStore::shared(&root);
@@ -1305,6 +1340,30 @@ impl Sim<'_> {
 
     // ---- pistons ----
 
+    fn push_piston_entities(&mut self, dim: Dimension, destinations: &[Pos], f: Dir) {
+        let direction = f.off();
+        for player in self.e.players.list_in(dim) {
+            if player.game_mode == 3 { continue; }
+            let pos = [player.x, player.y, player.z];
+            let Some(delta) = piston_displacement(pos, 0.3, 1.8, destinations, direction) else { continue };
+            let next = [pos[0] + delta[0], pos[1] + delta[1], pos[2] + delta[2]];
+            // Do not teleport through a solid wall or outside the dimension.
+            let min = [(next[0] - 0.3 + 1e-7).floor() as i32, (next[1] + 1e-7).floor() as i32, (next[2] - 0.3 + 1e-7).floor() as i32];
+            let max = [(next[0] + 0.3 - 1e-7).floor() as i32, (next[1] + 1.8 - 1e-7).floor() as i32, (next[2] + 0.3 - 1e-7).floor() as i32];
+            if min[1] < dim.min_y() || max[1] >= dim.max_y() { continue; }
+            let mut blocked = false;
+            for x in min[0]..=max[0] { for y in min[1]..=max[1] { for z in min[2]..=max[2] {
+                if blocks::by_state(self.state(dim, (x, y, z))).is_some_and(|b| b.solid) { blocked = true; }
+            } } }
+            if !blocked {
+                self.e.players.send_command(player.entity_id, PlayerCommand::Teleport {
+                    x: next[0], y: next[1], z: next[2], yaw: None, pitch: None,
+                });
+            }
+        }
+        self.e.entities.push_by_piston(dim, destinations, direction);
+    }
+
     fn piston_has_signal(&mut self, dim: Dimension, p: Pos, f: Dir) -> bool {
         for d in Dir::ALL {
             if d != f && self.get_signal(dim, step(p, d), d, false) > 0 {
@@ -1390,6 +1449,9 @@ impl Sim<'_> {
         ]);
         self.set(dim, step(p, f), head);
         self.set(dim, p, with(st, "extended", "true"));
+        let mut destinations: Vec<Pos> = push.iter().map(|&q| step(q, f)).collect();
+        destinations.push(step(p, f));
+        self.push_piston_entities(dim, &destinations, f);
         self.play(dim, "minecraft:block.piston.extend", p, 0.5, 0.75);
         true
     }
@@ -1408,6 +1470,7 @@ impl Sim<'_> {
             if push_reaction(s) == Push::Normal {
                 self.set(dim, head_pos, s);
                 self.set(dim, from, blocks::AIR);
+                self.push_piston_entities(dim, &[head_pos], f.opposite());
             }
         }
         self.play(dim, "minecraft:block.piston.contract", p, 0.5, 0.65);
@@ -1565,6 +1628,60 @@ impl Sim<'_> {
         count
     }
 
+    // ---- rails ----
+
+    fn handle_powered_rail(&mut self, dim: Dimension, p: Pos, st: u32) {
+        let Some(info) = crate::rails::info(st) else { return };
+        let target = {
+            let mut sig = SimRails { sim: self, dim };
+            crate::rails::should_power(&mut sig, p)
+        };
+        if target != info.powered {
+            self.set(dim, p, crate::rails::with_powered(st, target));
+            self.e.notify_neighbors(dim, step(p, Dir::Down));
+            if info.shape.is_ascending() {
+                self.e.notify_neighbors(dim, step(p, Dir::Up));
+            }
+        }
+    }
+
+    /// Plain rails only re-shape when a power source next to a three-way
+    /// junction changes (`RailBlock.updateState`).
+    fn handle_plain_rail(&mut self, dim: Dimension, p: Pos, st: u32, it: &DirtyItem) {
+        if it.hop != 0 || it.src == p || kind(self.state(dim, it.src)) == Kind::None {
+            return;
+        }
+        let signal = self.has_neighbor_signal(dim, p);
+        let changes = {
+            let sim = std::cell::RefCell::new(&mut *self);
+            let get = |q: Pos| sim.borrow_mut().state(dim, q);
+            crate::rails::reshape_for_signal(&get, p, signal)
+        };
+        let _ = st;
+        for (q, state) in changes {
+            self.set(dim, q, state);
+        }
+    }
+
+    fn run_detector_rail(&mut self, key: Key, st: u32) {
+        let (dim, p) = key;
+        let Some(info) = crate::rails::info(st) else { return };
+        let lo = [f64::from(p.0) + 0.2, f64::from(p.1), f64::from(p.2) + 0.2];
+        let hi = [f64::from(p.0) + 0.8, f64::from(p.1) + 0.8, f64::from(p.2) + 0.8];
+        let now = self.inner.tick;
+        let desired = if self.e.entities.cart_overlaps(dim, lo, hi) {
+            self.inner.plate_last_active.insert(key, now);
+            true
+        } else {
+            let last = self.inner.plate_last_active.get(&key).copied().unwrap_or(0);
+            info.powered && now.saturating_sub(last) < PLATE_RELEASE_TICKS
+        };
+        if desired != info.powered {
+            self.set(dim, p, crate::rails::with_powered(st, desired));
+            self.e.notify_neighbors(dim, step(p, Dir::Down));
+        }
+    }
+
     fn run_plates(&mut self) {
         if self.inner.tick % 2 != 0 || self.inner.plates.is_empty() {
             return;
@@ -1574,6 +1691,10 @@ impl Sim<'_> {
             let (dim, p) = key;
             let st = self.state(dim, p);
             let k = kind(st);
+            if k == Kind::DetectorRail {
+                self.run_detector_rail(key, st);
+                continue;
+            }
             if !matches!(k, Kind::Plate | Kind::WeightedPlate) {
                 self.inner.plates.remove(&key);
                 self.inner.plate_last_active.remove(&key);
@@ -1643,6 +1764,19 @@ impl Sim<'_> {
                 let below = self.state(dim, step(p, Dir::Down));
                 is_sturdy(below) || (k == Kind::Wire && below_is_hopper(below))
             }
+            Kind::Rail | Kind::PoweredRail | Kind::DetectorRail => {
+                let below = self.state(dim, step(p, Dir::Down));
+                if !is_sturdy(below) {
+                    return false;
+                }
+                match crate::rails::info(st).map(|i| i.shape) {
+                    Some(crate::rails::Shape::AscendingEast) => is_sturdy(self.state(dim, step(p, Dir::East))),
+                    Some(crate::rails::Shape::AscendingWest) => is_sturdy(self.state(dim, step(p, Dir::West))),
+                    Some(crate::rails::Shape::AscendingNorth) => is_sturdy(self.state(dim, step(p, Dir::North))),
+                    Some(crate::rails::Shape::AscendingSouth) => is_sturdy(self.state(dim, step(p, Dir::South))),
+                    _ => true,
+                }
+            }
             Kind::WallTorch => match facing(st) {
                 Some(f) => {
                     let s = self.state(dim, step(p, f.opposite()));
@@ -1704,6 +1838,11 @@ impl Sim<'_> {
             Kind::NoteBlock => self.handle_note_block(dim, p, st),
             Kind::Dispenser => self.handle_dispenser(dim, p, st),
             Kind::Hopper => self.handle_hopper(dim, p, st),
+            Kind::PoweredRail => self.handle_powered_rail(dim, p, st),
+            Kind::Rail => self.handle_plain_rail(dim, p, st, &it),
+            Kind::DetectorRail => {
+                self.inner.plates.insert((dim, p));
+            }
             Kind::Plate | Kind::WeightedPlate => {
                 self.inner.plates.insert((dim, p));
             }
@@ -2136,6 +2275,48 @@ mod tests {
     }
 
     #[test]
+    fn piston_moves_players_and_respects_solid_walls() {
+        for wall in [false, true] {
+            let h = H::new();
+            let id = h.players.allocate_entity_id();
+            let (_packets, mut commands) = h.players.join_with_commands(JoinInfo {
+                entity_id: id, uuid: Uuid::from_u128(100), username: "Pushed".into(),
+                properties: Vec::new(), game_mode: 0, x: 1.5, y: 101.0, z: 0.5,
+                yaw: 0.0, pitch: 0.0,
+            }, None).unwrap();
+            h.put_named(0, 101, 0, "piston", &[("facing", "east"), ("extended", "false")]);
+            if wall { h.put(2, 101, 0, blocks::OBSIDIAN); }
+            h.put(0, 102, 0, REDSTONE_BLOCK);
+            h.step(4);
+            match commands.try_recv() {
+                Ok(PlayerCommand::Teleport { x, y, z, .. }) if !wall => {
+                    assert!((x - 2.3).abs() < 1e-6);
+                    assert_eq!((y, z), (101.0, 0.5));
+                }
+                Err(_) if wall => {},
+                other => panic!("unexpected piston movement: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn blocked_piston_does_not_push_players() {
+        let h = H::new();
+        let id = h.players.allocate_entity_id();
+        let (_packets, mut commands) = h.players.join_with_commands(JoinInfo {
+            entity_id: id, uuid: Uuid::from_u128(101), username: "Visitor".into(),
+            properties: Vec::new(), game_mode: 0, x: 1.5, y: 101.0, z: 0.5,
+            yaw: 0.0, pitch: 0.0,
+        }, None).unwrap();
+        h.put_named(0, 101, 0, "piston", &[("facing", "east"), ("extended", "false")]);
+        h.put(1, 101, 0, blocks::OBSIDIAN);
+        h.put(0, 102, 0, REDSTONE_BLOCK);
+        h.step(4);
+        assert!(commands.try_recv().is_err());
+        assert_eq!(h.get(0, 101, 0, "extended"), Some("false"));
+    }
+
+    #[test]
     fn tnt_is_primed_by_power_and_explodes_after_eighty_ticks() {
         let h = H::new();
         let pid = h.players.allocate_entity_id();
@@ -2286,6 +2467,23 @@ mod tests {
     }
 
     #[test]
+    fn comparator_tracks_composter_fill_level() {
+        let h = H::new();
+        h.put_named(0, 101, 0, "composter", &[("level", "0")]);
+        h.put_named(1, 101, 0, "comparator", &[("facing", "west"), ("mode", "compare"), ("powered", "false")]);
+        h.step(6);
+        assert_eq!(h.get(1, 101, 0, "powered"), Some("false"));
+        for (level, expected) in [("3", 3), ("8", 8), ("0", 0)] {
+            h.put_named(0, 101, 0, "composter", &[("level", level)]);
+            h.step(6);
+            let signal = h.ticks.redstone().inner.lock().unwrap().comparator_out
+                .get(&(Dimension::Overworld, (1, 101, 0))).copied().unwrap_or(0);
+            assert_eq!(signal, expected);
+            assert_eq!(h.get(1, 101, 0, "powered"), Some(if expected == 0 { "false" } else { "true" }));
+        }
+    }
+
+    #[test]
     fn observer_pulses_when_front_block_changes() {
         let h = H::new();
         // Observer at x=1 watching west (x=0); output east into a lamp at x=2.
@@ -2325,6 +2523,62 @@ mod tests {
             .unwrap();
         h.step(6);
         assert_eq!(h.get(8, 101, 0, "powered"), Some("false"));
+    }
+
+    #[test]
+    fn powered_rails_spread_power_nine_rails_from_a_source() {
+        let h = H::new();
+        for x in 1..=12 {
+            h.put_named(x, 101, 0, "powered_rail", &[("shape", "east_west")]);
+        }
+        h.put(0, 101, 0, REDSTONE_BLOCK);
+        h.step(6);
+        for x in 1..=9 {
+            assert_eq!(h.get(x, 101, 0, "powered"), Some("true"), "rail {x}");
+        }
+        assert_eq!(h.get(10, 101, 0, "powered"), Some("false"), "out of range");
+        h.put(0, 101, 0, blocks::AIR);
+        h.step(6);
+        for x in 1..=12 {
+            assert_eq!(h.get(x, 101, 0, "powered"), Some("false"), "rail {x} unpowers again");
+        }
+    }
+
+    #[test]
+    fn activator_rails_take_power_from_levers_beside_them() {
+        let h = H::new();
+        h.put_named(3, 101, 0, "activator_rail", &[("shape", "east_west")]);
+        h.put_named(3, 101, 1, "lever", &[("face", "floor"), ("facing", "north"), ("powered", "true")]);
+        h.step(3);
+        assert_eq!(h.get(3, 101, 0, "powered"), Some("true"));
+    }
+
+    #[test]
+    fn detector_rail_is_powered_by_a_minecart_and_powers_neighbours() {
+        let h = H::new();
+        h.put_named(3, 101, 0, "detector_rail", &[("shape", "east_west")]);
+        h.put_named(4, 101, 0, "redstone_lamp", &[]);
+        h.step(4);
+        assert_eq!(h.get(3, 101, 0, "powered"), Some("false"));
+        let cart = h.entities.spawn_minecart(Dimension::Overworld, [3.5, 101.0625, 0.5], crate::vehicles::CartKind::Rideable);
+        h.step(6);
+        assert_eq!(h.get(3, 101, 0, "powered"), Some("true"), "cart on the rail");
+        assert_eq!(h.get(4, 101, 0, "lit"), Some("true"), "detector rails power adjacent lamps");
+        h.entities.remove(cart);
+        h.step(40);
+        assert_eq!(h.get(3, 101, 0, "powered"), Some("false"), "released after the cart left");
+        assert_eq!(h.get(4, 101, 0, "lit"), Some("false"));
+    }
+
+    #[test]
+    fn rails_without_support_break() {
+        let h = H::new();
+        h.put_named(5, 105, 0, "rail", &[("shape", "north_south")]);
+        h.step(3);
+        assert_eq!(h.at(5, 105, 0), blocks::AIR);
+        h.put_named(5, 101, 0, "rail", &[("shape", "north_south")]);
+        h.step(3);
+        assert_eq!(kind(h.at(5, 101, 0)), Kind::Rail);
     }
 
     #[test]

@@ -7,6 +7,7 @@ use std::collections::{HashSet, VecDeque};
 
 use crate::{
     blocks, nether, terrain,
+    spawn_protection::SpawnProtection,
     world::{Dimension, World, WorldError},
 };
 
@@ -211,10 +212,11 @@ fn detect_portal_frame_axis(
 
 /// Attempts to light a Nether portal containing `target` in `dim`.
 /// Returns all placed `(x, y, z, portal_state)` blocks when a valid frame was lit.
-pub fn try_light_portal(
+fn try_light_portal(
     world: &World,
     dim: Dimension,
     target: (i32, i32, i32),
+    protection: SpawnProtection,
 ) -> Result<Option<(PortalAxis, Vec<(i32, i32, i32, u32)>)>, WorldError> {
     let frame = detect_portal_frame(
         |x, y, z| world.block_state_sync_in(dim, x, y, z).unwrap_or(blocks::AIR),
@@ -223,9 +225,13 @@ pub fn try_light_portal(
     let Some(frame) = frame else {
         return Ok(None);
     };
+    let interior = frame.interior_positions();
+    if interior.iter().any(|&pos| protection.contains(pos)) {
+        return Ok(Some((frame.axis, Vec::new())));
+    }
     let state = frame.axis.block_state();
     let mut changes = Vec::new();
-    for (x, y, z) in frame.interior_positions() {
+    for (x, y, z) in interior {
         world.set_block_sync_in(dim, x, y, z, state)?;
         changes.push((x, y, z, state));
     }
@@ -238,12 +244,13 @@ pub fn use_igniter(
     world: &World,
     dim: Dimension,
     target: (i32, i32, i32),
+    protection: SpawnProtection,
 ) -> Result<(bool, Vec<(i32, i32, i32, u32)>), WorldError> {
-    if !(dim.min_y()..dim.max_y()).contains(&target.1) {
+    if !(dim.min_y()..dim.max_y()).contains(&target.1) || protection.contains(target) {
         return Ok((false, Vec::new()));
     }
-    if let Some((_axis, changes)) = try_light_portal(world, dim, target)? {
-        return Ok((true, changes));
+    if let Some((_axis, changes)) = try_light_portal(world, dim, target, protection)? {
+        return Ok((!changes.is_empty(), changes));
     }
     // Fire (or soul fire on soul sand / soil) with faces set from flammable neighbors.
     if let Some(fire) = crate::fire::ignition_state(world, dim, target) {
@@ -524,7 +531,7 @@ fn find_safe_build_origin(
                             continue;
                         }
                         let (cx, cz) = (tx + dx, tz + dz);
-                        let top = terrain::column(cx, cz).height;
+                        let top = world.with_generation_seed(|| terrain::column(cx, cz).height);
                         let y = (top + 1).clamp(terrain::SEA_LEVEL + 1, 250);
                         if is_valid_portal_site(world, dim, cx, y, cz, axis) {
                             return (cx, y, cz);
@@ -532,11 +539,8 @@ fn find_safe_build_origin(
                     }
                 }
             }
-            let fallback_y = terrain::column(tx, tz)
-                .height
-                .max(terrain::SEA_LEVEL)
-                .clamp(64, 240)
-                + 1;
+            let top = world.with_generation_seed(|| terrain::column(tx, tz).height);
+            let fallback_y = top.max(terrain::SEA_LEVEL).clamp(64, 240) + 1;
             (tx, fallback_y, tz)
         }
     }
@@ -754,7 +758,9 @@ mod tests {
                 world.set_block_sync(5, 80 + dy, 5 + dz, state).unwrap();
             }
         }
-        let (axis, lit) = try_light_portal(&world, Dimension::Overworld, (5, 80, 5))
+        let (axis, lit) = try_light_portal(
+            &world, Dimension::Overworld, (5, 80, 5), SpawnProtection::default(),
+        )
             .unwrap()
             .expect("portal lit");
         assert_eq!(axis, PortalAxis::Z);

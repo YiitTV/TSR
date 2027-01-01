@@ -19,10 +19,15 @@ use crate::{
     mobs::MobKind,
     terrain::{self, MIN_Y, WORLD_HEIGHT},
     wgblocks,
-    worldgen::structure::{self, Body, Start, place as structure_place},
+    worldgen::{
+        memo::SeededMemo,
+        structure::{self, Body, Start, place as structure_place},
+    },
 };
 
-pub const STRUCTURE_SEED: u64 = terrain::SEED ^ 0x5354_5255_4354_0001;
+pub fn structure_seed() -> u64 {
+    crate::worldgen::seed() as u64 ^ 0x5354_5255_4354_0001
+}
 
 pub fn mix(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -272,10 +277,10 @@ fn cached(
 
 /// Converts a template based start into the block bucket representation (cached per start).
 fn converted(start: &Arc<Start>) -> Option<Arc<Structure>> {
-    type Key = (&'static str, i32, i32);
+    type Key = (i64, &'static str, i32, i32);
     static CACHE: OnceLock<Mutex<HashMap<Key, Option<Arc<Structure>>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (start.structure, start.chunk.0, start.chunk.1);
+    let key = (crate::worldgen::seed(), start.structure, start.chunk.0, start.chunk.1);
     if let Some(found) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return found.clone();
     }
@@ -384,7 +389,7 @@ pub fn villages_near(x: i32, z: i32, range: i32) -> Vec<Arc<Structure>> {
     let r = (range / 16 + 1).min(structure::START_RADIUS);
     let (cx, cz) = (x.div_euclid(16), z.div_euclid(16));
     let mut out = Vec::new();
-    for start in structure::starts_near(cx, cz, structure::START_RADIUS + r).iter() {
+    for start in structure::village_starts_near(cx, cz, structure::START_RADIUS + r).iter() {
         if !start.structure.starts_with("village") {
             continue;
         }
@@ -403,28 +408,49 @@ pub fn village_id(structure: &Structure) -> (i32, i32) {
     (c[0].div_euclid(16), c[2].div_euclid(16))
 }
 
-/// Spawners of dungeons and mineshafts near a position (for the spawner ticker).
+struct SpawnerCandidates {
+    monster_rooms: Vec<SpawnerSpot>,
+    structures: Vec<SpawnerSpot>,
+}
+
+/// Spawners of dungeons, mineshafts and strongholds near a position.
 pub fn spawners_near(x: f64, z: f64, range: f64) -> Vec<SpawnerSpot> {
     let (cx, cz) = ((x.floor() as i32).div_euclid(16), (z.floor() as i32).div_euclid(16));
     let chunk_range = (range / 16.0).ceil() as i32;
-    let mut out = Vec::new();
+    static CACHE: SeededMemo<(i32, i32, i32), Arc<SpawnerCandidates>> = SeededMemo::new(256);
+    let candidates = CACHE.get_or_init((cx, cz, chunk_range), || {
+        Arc::new(spawner_candidates(cx, cz, chunk_range))
+    });
+    let mut out = candidates.monster_rooms.clone();
+    out.extend(candidates.structures.iter().copied().filter(|spot| {
+        (f64::from(spot.pos[0]) - x).abs() <= range && (f64::from(spot.pos[2]) - z).abs() <= range
+    }));
+    out
+}
+
+fn spawner_candidates(cx: i32, cz: i32, chunk_range: i32) -> SpawnerCandidates {
+    let decorator = crate::worldgen::features::overworld::decorator();
+    let mut monster_rooms = Vec::new();
     for dz in -chunk_range..=chunk_range {
         for dx in -chunk_range..=chunk_range {
             // Monster rooms are the vanilla `monster_room` feature.
-            out.extend(crate::worldgen::features::overworld::decorator().spawners_in_chunk(cx + dx, cz + dz));
+            monster_rooms.extend(decorator.spawners_in_chunk(cx + dx, cz + dz));
         }
     }
-    out.extend(crate::stronghold::spawners_near(x, z, range));
+    // Cover every player position in this chunk. The caller filters by exact position.
+    let (x, z) = (f64::from(cx * 16 + 8), f64::from(cz * 16 + 8));
+    let reach = f64::from(chunk_range) * 16.0 + 8.0;
+    let mut structures = crate::stronghold::spawners_near(x, z, reach);
     for start in structure::starts_near(cx, cz, structure::START_RADIUS).iter() {
         if let Body::Mineshaft(m) = &start.body {
             for pos in &m.spawners {
-                if (f64::from(pos[0]) - x).abs() <= range && (f64::from(pos[2]) - z).abs() <= range {
-                    out.push(SpawnerSpot { pos: *pos, mob: MobKind::Spider });
+                if (f64::from(pos[0]) - x).abs() <= reach && (f64::from(pos[2]) - z).abs() <= reach {
+                    structures.push(SpawnerSpot { pos: *pos, mob: MobKind::Spider });
                 }
             }
         }
     }
-    out
+    SpawnerCandidates { monster_rooms, structures }
 }
 
 // ---------------------------------------------------------------- terrain helpers
@@ -570,7 +596,14 @@ mod tests {
         let mut mineshafts = 0;
         'outer: for cz in (-60..60).step_by(3) {
             for cx in (-60..60).step_by(3) {
-                for start in structure::starts_near(cx, cz, 2).iter() {
+                let starts = structure::starts_near(cx, cz, 2);
+                let villages_only = structure::village_starts_near(cx, cz, 2);
+                assert_eq!(
+                    villages_only.iter().map(|s| s.chunk).collect::<Vec<_>>(),
+                    starts.iter().filter(|s| s.structure.starts_with("village"))
+                        .map(|s| s.chunk).collect::<Vec<_>>()
+                );
+                for start in starts.iter() {
                     match &start.body {
                         Body::Blocks(p) if start.structure.starts_with("village") => {
                             villages += 1;

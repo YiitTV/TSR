@@ -20,6 +20,7 @@ use thiserror::Error;
 use tokio::{
     net::TcpStream,
     sync::watch,
+    task::JoinSet,
     time::{Instant, MissedTickBehavior, interval, timeout},
 };
 use tracing::{debug, info, warn};
@@ -32,6 +33,7 @@ use crate::{
     game_state::{GameMode, GameState, GameSync},
     inventory::ItemStack,
     players::{self, JoinInfo, PlayerCommand, PlayerRegistry},
+    spawn_protection::SpawnProtection,
     survival, terrain,
     text::Text,
     world::{Dimension, PlayerState, World, WorldError, valid_position},
@@ -41,6 +43,8 @@ const STATUS_REQUEST_ID: i32 = 0;
 const STATUS_RESPONSE_ID: i32 = 0;
 const PING_REQUEST_ID: i32 = 1;
 const PONG_RESPONSE_ID: i32 = 1;
+const CLIENT_RECIPE_BOOK_CHANGE_SETTINGS_ID: i32 = 0x2d;
+const SERVER_RECIPE_BOOK_SETTINGS_ID: i32 = 0x4a;
 
 type ServerTransport = Transport<TcpStream>;
 
@@ -371,12 +375,19 @@ async fn handle_play(
     crate::players::set_skin_parts(entity_id, skin_parts);
     let mut view_distance = client_view_distance
         .map_or(config.play.view_distance, |d| d.clamp(2, config.play.view_distance));
-    let mut state = world.load_player(profile.uuid).await?;
+    let (mut state, has_saved_state) = world.load_player_with_status(profile.uuid).await?;
+    let spawn = world.spawn_state();
     if state.health <= 0.0 {
-        state = world.spawn_state();
+        let game_mode = state.game_mode;
+        let recipe_book_settings = state.recipe_book_settings;
+        let statistics = state.statistics;
+        state = spawn.clone();
+        state.game_mode = game_mode;
+        state.recipe_book_settings = recipe_book_settings;
+        state.statistics = statistics;
     }
     // Players with no saved progress get the configured default game mode.
-    if state == world.spawn_state() {
+    if !has_saved_state {
         state.game_mode = config.game.default_game_mode.id();
     }
     let game_rx_initial = game.snapshot();
@@ -391,7 +402,7 @@ async fn handle_play(
         dimension_name: state.dimension.name().to_owned(),
         sea_level: state.dimension.sea_level(),
         game_mode: state.game_mode as i8,
-        flat: true,
+        flat: false,
         ..PlayLogin::default()
     };
     transport
@@ -401,11 +412,11 @@ async fn handle_play(
         .write_frame(
             play::SERVER_SPAWN_POSITION_ID,
             &play::encode_spawn_position(
-                state.x.floor() as i32,
-                state.y.floor() as i32,
-                state.z.floor() as i32,
-                state.yaw,
-                state.pitch,
+                spawn.x.floor() as i32,
+                spawn.y.floor() as i32,
+                spawn.z.floor() as i32,
+                spawn.yaw,
+                spawn.pitch,
             ),
         )
         .await?;
@@ -428,6 +439,9 @@ async fn handle_play(
         )
         .await?;
     container::send_inventory(transport, &state.inventory).await?;
+    transport
+        .write_frame(SERVER_RECIPE_BOOK_SETTINGS_ID, &encode_recipe_book_settings(&state.recipe_book_settings))
+        .await?;
     let position = play::PlayerPosition {
         teleport_id: 1,
         x: state.x,
@@ -525,7 +539,7 @@ async fn handle_play(
         std::time::Duration::from_secs(1),
     );
     game_time_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    survival_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    survival_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut next_keep_alive = 1_i64;
     let mut pending_keep_alive: Option<(i64, Instant)> = None;
     let mut pending_teleport = Some(1_i32);
@@ -551,11 +565,21 @@ async fn handle_play(
             players.clone(),
         );
     }
-    let mut editing_sign: Option<(i32, i32, i32)> = None;
+    let mut editing_sign = None;
+    let spawn_protection = |dimension| {
+        SpawnProtection::for_player(
+            &world,
+            dimension,
+            config.game.spawn_protection,
+            &admin,
+            profile.uuid,
+        )
+    };
     let mut portal_tracker = crate::portals::PortalTracker::default();
     let mut active_dig = None;
     let mut interaction = crate::interact::Interaction::default();
     let mut sent_pose = (false, false);
+    let mut last_held_item: u32 = u32::MAX;
     let mut sleeping_bed: Option<(i32, i32, i32)> = None;
     let mut sleep_ticks: u16 = 0;
     let mut active_effects = crate::effects::ActiveEffects::default();
@@ -600,6 +624,8 @@ async fn handle_play(
     };
     chat::broadcast_join(&players, &profile.username);
     let result = async {
+        // A command can need this connection to process a control message before it finishes.
+        let mut command_task = JoinSet::new();
         if *shutdown_rx.borrow() {
             let kick = chat::disconnect_packet(&Text::translate(
                 "multiplayer.disconnect.server_shutdown",
@@ -609,6 +635,8 @@ async fn handle_play(
             return Ok(());
         }
         loop {
+            // Closing or replacing a menu may leave overflow even without a click.
+            throw_container_drops(&entities, &state, &mut containers);
             tokio::select! {
                 changed = shutdown_rx.changed() => {
                     if changed.is_ok() && *shutdown_rx.borrow() {
@@ -625,6 +653,11 @@ async fn handle_play(
                         return Ok(());
                     };
                     transport.write_frame(packet.id, &packet.payload).await?;
+                }
+                result = command_task.join_next(), if !command_task.is_empty() => {
+                    if let Some(Err(error)) = result {
+                        warn!(username = profile.username, %error, "command task failed");
+                    }
                 }
                 cmd = control_rx.recv() => {
                     let Some(cmd) = cmd else {
@@ -739,6 +772,7 @@ async fn handle_play(
                                     players.set_sleeping(entity_id, None);
                                 }
                                 state.health = 0.0;
+                                state.statistics.record_death();
                                 transport
                                     .write_frame(
                                         play::SERVER_UPDATE_HEALTH_ID,
@@ -880,6 +914,7 @@ async fn handle_play(
                                         )
                                         .await?;
                                     if state.health <= 0.0 {
+                                        state.statistics.record_death();
                                         let sound = crate::sounds::player_death_packet_and_broadcast(
                                     &players,
                                     [state.x, state.y, state.z],
@@ -1048,6 +1083,7 @@ async fn handle_play(
                                             )
                                             .await?;
                                         if state.health <= 0.0 {
+                                            state.statistics.record_death();
                                             if let Some(head) = sleeping_bed.take() {
                                                 sleep_ticks = 0;
                                                 crate::beds::set_bed_occupied(&world, &players, head, false);
@@ -1167,12 +1203,11 @@ async fn handle_play(
                                 .await?;
                         }
                         PlayerCommand::Save(reply) => {
-                            if let Err(error) = world.save_player(profile.uuid, state.clone()).await {
+                            let result = world.save_player(profile.uuid, state.clone()).await;
+                            if let Err(error) = &result {
                                 warn!(username = profile.username, %error, "could not save player state");
                             }
-                            if let Some(tx) = reply {
-                                let _ = tx.send(());
-                            }
+                            let _ = reply.send(result);
                         }
                     }
                 }
@@ -1191,6 +1226,37 @@ async fn handle_play(
                 }
                 _ = survival_timer.tick() => {
                     flush_chest_events(&mut containers, &players, &world, state.dimension);
+                    if entities.is_riding(entity_id) {
+                        // Riders follow their vehicle (chunks, nearby entities).
+                        if state.health <= 0.0 {
+                            entities.release_passenger(entity_id);
+                        } else if let Some((seat, _)) = entities.seat_of(entity_id) {
+                            let previous_center = (
+                                (state.x.floor() as i32).div_euclid(16),
+                                (state.z.floor() as i32).div_euclid(16),
+                            );
+                            state.x = seat[0];
+                            state.y = seat[1];
+                            state.z = seat[2];
+                            fall_distance = 0.0;
+                            let new_center = (
+                                (state.x.floor() as i32).div_euclid(16),
+                                (state.z.floor() as i32).div_euclid(16),
+                            );
+                            players.update_transform(entity_id, state.x, state.y, state.z, state.yaw, state.pitch, false);
+                            if new_center != previous_center {
+                                update_chunks(
+                                    transport,
+                                    new_center,
+                                    &world,
+                                    state.dimension,
+                                    view_distance,
+                                    &mut loaded_chunks,
+                                )
+                                .await?;
+                            }
+                        }
+                    }
                     containers.furnace_sync(transport).await?;
                     if let Some(slot) = interaction.tick(&mut state) {
                         transport
@@ -1289,6 +1355,7 @@ async fn handle_play(
                                 players.set_sleeping(entity_id, None);
                             }
                             containers.close(&mut state.inventory);
+                            throw_container_drops(&entities, &state, &mut containers);
                             flush_chest_events(&mut containers, &players, &world, state.dimension);
                             handle_dimension_transfer(
                                 transport,
@@ -1347,6 +1414,7 @@ async fn handle_play(
                             players.set_sleeping(entity_id, None);
                         }
                         containers.close(&mut state.inventory);
+                        throw_container_drops(&entities, &state, &mut containers);
                         flush_chest_events(&mut containers, &players, &world, state.dimension);
                         let (dest_dim, dest_pos, created) = if state.dimension == Dimension::End {
                             (Dimension::Overworld, overworld_return_pos(&world, &state), Vec::new())
@@ -1497,6 +1565,7 @@ async fn handle_play(
                         }
                     }
                     if update.died {
+                        state.statistics.record_death();
                         if let Some(head) = sleeping_bed.take() {
                             sleep_ticks = 0;
                             crate::beds::set_bed_occupied(&world, &players, head, false);
@@ -1547,7 +1616,7 @@ async fn handle_play(
                         }
                     }
                 }
-                frame = transport.read_frame() => {
+                frame = transport.read_frame(), if command_task.is_empty() => {
                     let Some(frame) = frame? else {
                         return Ok(());
                     };
@@ -1633,7 +1702,10 @@ async fn handle_play(
                             username: profile.username.clone(),
                             permission_level,
                         };
-                        commands::execute(&cmd_ctx, &sender, &command_text).await;
+                        let cmd_ctx = cmd_ctx.clone();
+                        command_task.spawn(async move {
+                            commands::execute(&cmd_ctx, &sender, &command_text).await;
+                        });
                     } else if frame.id == play::CLIENT_TAB_COMPLETE_ID {
                         let req = play::CommandSuggestionsRequest::decode(&frame.payload)?;
                         let sender = commands::CommandSender::Player {
@@ -1702,7 +1774,13 @@ async fn handle_play(
                         let mut reader = PacketReader::new(&frame.payload);
                         let action = reader.read_varint()?;
                         reader.finish()?;
-                        if vitals.credits.on_client_command(action) {
+                        if action == 1 {
+                            let stats = &state.statistics;
+                            transport.write_frame(
+                                play::SERVER_STATISTICS_ID,
+                                &play::encode_statistics(stats.jumps, stats.deaths),
+                            ).await?;
+                        } else if vitals.credits.on_client_command(action) {
                             // Credits finished: the portal check on the next tick sends the player home.
                         } else if action == 0 && state.health <= 0.0 && pending_teleport.is_none() {
                             let died_dim = state.dimension;
@@ -1758,7 +1836,21 @@ async fn handle_play(
                         }
                     } else if frame.id == play::CLIENT_PLAYER_INPUT_ID {
                         let flags = play::decode_player_input(&frame.payload)?;
+                        let was_sneaking = sneaking;
                         sneaking = flags & 0x20 != 0;
+                        if sneaking && entities.is_riding(entity_id) {
+                            entities.dismount_player(entity_id);
+                        }
+                        if sneaking && !was_sneaking {
+                            // Shift dismounts animals and shakes shoulder parrots off.
+                            entities.dismount(entity_id);
+                            entities.release_shoulder_parrots(
+                                entity_id,
+                                profile.uuid,
+                                state.dimension,
+                                [state.x, state.y, state.z],
+                            );
+                        }
                         // Like vanilla, the sprint key bit does not decide the sprint state:
                         // the client keeps sprinting after Ctrl is released and reports
                         // start/stop through Player Command (entity action 1/2).
@@ -1834,6 +1926,16 @@ async fn handle_play(
                         if matches!(dig.status, 3 | 4) {
                             drop_held_item(&entities, &mut state, dig.status == 3);
                         } else {
+                            let pos = (dig.x, dig.y, dig.z);
+                            if matches!(dig.status, 0 | 1 | 2)
+                                && spawn_protection(state.dimension).contains(pos)
+                            {
+                                active_dig = None;
+                                resync_block_action(
+                                    transport, &world, state.dimension, dig.sequence, &[pos],
+                                ).await?;
+                                continue;
+                            }
                             let removed_state = if matches!(dig.status, 0 | 2) {
                                 world.block_state_in(state.dimension, dig.x, dig.y, dig.z).await.unwrap_or(0)
                             } else {
@@ -1953,6 +2055,18 @@ async fn handle_play(
                             return Err(ConnectionError::ActionBeforeTeleport);
                         }
                         let place = play::BlockPlace::decode(&frame.payload)?;
+                        let protection = spawn_protection(state.dimension);
+                        let clicked_pos = (place.x, place.y, place.z);
+                        if protection.contains(clicked_pos) {
+                            resync_block_action(
+                                transport,
+                                &world,
+                                state.dimension,
+                                place.sequence,
+                                &[clicked_pos, place_target(&place)],
+                            ).await?;
+                            continue;
+                        }
                         if place.hand == 0 && (!sneaking || state.inventory.selected_slot().is_empty()) {
                             let clicked = world.block_state_in(state.dimension, place.x, place.y, place.z).await?;
                             if crate::signs::is_sign_state(clicked) {
@@ -1968,7 +2082,7 @@ async fn handle_play(
                                     + (f64::from(pos.2) + 0.5 - state.z).powi(2);
                                 if reach <= crate::signs::EDIT_REACH_SQ {
                                     let front = crate::signs::facing_front(clicked, pos, state.x, state.z);
-                                    editing_sign = Some(pos);
+                                    editing_sign = Some((state.dimension, pos));
                                     transport
                                         .write_frame(
                                             crate::signs::SERVER_OPEN_SIGN_EDITOR_ID,
@@ -1986,6 +2100,18 @@ async fn handle_play(
                             continue;
                         }
                         if !sneaking && place.hand == 0 {
+                            if protection.is_active()
+                                && crate::beds::bed_parts_in(
+                                    &world, state.dimension, place.x, place.y, place.z,
+                                ).is_some_and(|parts| {
+                                    protection.contains(parts.head) || protection.contains(parts.foot)
+                                })
+                            {
+                                resync_block_action(
+                                    transport, &world, state.dimension, place.sequence, &[clicked_pos],
+                                ).await?;
+                                continue;
+                            }
                             let (changed, release) = crate::interact::use_block_in(
                                 &world,
                                 state.dimension,
@@ -2102,6 +2228,10 @@ async fn handle_play(
                                 crate::beds::SleepAttempt::NotABed => {}
                             }
                         }
+                        // Minecarts, item frames, paintings, armor stands, end crystals.
+                        if crate::vehicle_net::try_place_entity_item(transport, &entities, &mut state, &place).await? {
+                            continue;
+                        }
                         // Eye of ender on an end portal frame.
                         if place.hand == 0
                             && !place.world_border_hit
@@ -2117,6 +2247,7 @@ async fn handle_play(
                                 place.x,
                                 place.y,
                                 place.z,
+                                protection,
                             ) {
                                 transport
                                     .write_frame(
@@ -2193,8 +2324,14 @@ async fn handle_play(
                                 } else {
                                     place_target(&place)
                                 };
+                                if protection.contains(target) {
+                                    resync_block_action(
+                                        transport, &world, state.dimension, place.sequence, &[target],
+                                    ).await?;
+                                    continue;
+                                }
                                 let (lit_portal, changes) =
-                                    crate::portals::use_igniter(&world, state.dimension, target)?;
+                                    crate::portals::use_igniter(&world, state.dimension, target, protection)?;
                                 transport
                                     .write_frame(
                                         play::SERVER_ACKNOWLEDGE_DIGGING_ID,
@@ -2255,8 +2392,52 @@ async fn handle_play(
                                 continue;
                             }
                         }
+                        // Bone meal, hoes, shovels, axes, honeycomb and the composter.
+                        if place.hand == 0 && !place.world_border_hit {
+                            let reach = (f64::from(place.x) + 0.5 - state.x).powi(2)
+                                + (f64::from(place.y) + 0.5 - state.y).powi(2)
+                                + (f64::from(place.z) + 0.5 - state.z).powi(2);
+                            if reach <= 36.0 {
+                                let face = crate::farming::DIRS6[(place.direction as usize).min(5)];
+                                let mut held = *state.inventory.selected_slot_mut();
+                                if let Some(used) = crate::bonemeal::use_item_on_block(
+                                    &world,
+                                    &players,
+                                    &entities,
+                                    &game,
+                                    state.dimension,
+                                    (place.x, place.y, place.z),
+                                    face,
+                                    &mut held,
+                                    state.game_mode,
+                                    sneaking,
+                                    Some(entity_id),
+                                    protection,
+                                ) {
+                                    transport
+                                        .write_frame(
+                                            play::SERVER_ACKNOWLEDGE_DIGGING_ID,
+                                            &play::encode_sequence(place.sequence),
+                                        )
+                                        .await?;
+                                    for &(bx, by, bz, bstate) in &used.changes {
+                                        transport
+                                            .write_frame(
+                                                play::SERVER_BLOCK_CHANGE_ID,
+                                                &play::encode_block_change(bx, by, bz, bstate),
+                                            )
+                                            .await?;
+                                    }
+                                    if used.used {
+                                        *state.inventory.selected_slot_mut() = held;
+                                        sync_inventory_slot(transport, &state, state.inventory.selected_index()).await?;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         let (changed, placed_sound) =
-                            handle_block_place(transport, &world, &mut state, place).await?;
+                            handle_block_place(transport, &world, &mut state, place, protection).await?;
                         if let Some((px, py, pz, pstate)) = placed_sound {
                             if let Some(block) = crate::blocks::by_state(pstate) {
                                 crate::sounds::play_at_in(
@@ -2275,10 +2456,13 @@ async fn handle_play(
                             broadcast_block(&players, &world, state.dimension, entity_id, x, y, z).await;
                         }
                         if let Some((px, py, pz, pstate)) = placed_sound {
+                            crate::vehicle_net::reshape_placed_rail(&world, &players, state.dimension, (px, py, pz), pstate);
+                        }
+                        if let Some((px, py, pz, pstate)) = placed_sound {
                             if crate::signs::is_sign_state(pstate) {
                                 // A freshly placed sign opens its editor on the front.
                                 world.signs.remove(state.dimension, (px, py, pz));
-                                editing_sign = Some((px, py, pz));
+                                editing_sign = Some((state.dimension, (px, py, pz)));
                                 transport
                                     .write_frame(
                                         crate::signs::SERVER_OPEN_SIGN_EDITOR_ID,
@@ -2287,6 +2471,9 @@ async fn handle_play(
                                     .await?;
                             }
                         }
+                    } else if frame.id == CLIENT_RECIPE_BOOK_CHANGE_SETTINGS_ID {
+                        let (book, settings) = decode_recipe_book_change_settings(&frame.payload)?;
+                        state.recipe_book_settings[book] = settings;
                     } else if frame.id == play::CLIENT_HELD_ITEM_SLOT_ID {
                         let mut reader = PacketReader::new(&frame.payload);
                         let slot = reader.read_i16()?;
@@ -2326,7 +2513,9 @@ async fn handle_play(
                         containers.handle_select_trade(transport, &mut state, &frame.payload).await?;
                     } else if frame.id == crate::signs::CLIENT_UPDATE_SIGN_ID {
                         let update = crate::signs::UpdateSign::decode(&frame.payload)?;
-                        if editing_sign.take() == Some(update.pos) {
+                        if editing_sign.take() == Some((state.dimension, update.pos))
+                            && !spawn_protection(state.dimension).contains(update.pos)
+                        {
                             let (x, y, z) = update.pos;
                             let near = (f64::from(x) + 0.5 - state.x).powi(2)
                                 + (f64::from(y) + 0.5 - state.y).powi(2)
@@ -2361,6 +2550,52 @@ async fn handle_play(
                         if !chunks_per_tick.is_finite() || chunks_per_tick < 0.0 {
                             return Err(CodecError::InvalidValue("invalid chunk batch rate").into());
                         }
+                    } else if frame.id == crate::animals::CLIENT_MOVE_VEHICLE_ID
+                        && entities.rider_mount(entity_id).is_some()
+                    {
+                        // The rider's client simulates its mount and reports where it went.
+                        let (pos, yaw, pitch, on_ground) = crate::animals::decode_move_vehicle(&frame.payload)?;
+                        let previous_center = (
+                            (state.x.floor() as i32).div_euclid(16),
+                            (state.z.floor() as i32).div_euclid(16),
+                        );
+                        if let Some(accepted) = entities.mount_move(entity_id, pos, yaw, pitch, on_ground) {
+                            state.x = accepted[0];
+                            state.y = accepted[1];
+                            state.z = accepted[2];
+                            players.update_transform(
+                                entity_id, state.x, state.y, state.z, state.yaw, state.pitch, on_ground,
+                            );
+                            let new_center = (
+                                (state.x.floor() as i32).div_euclid(16),
+                                (state.z.floor() as i32).div_euclid(16),
+                            );
+                            if new_center != previous_center {
+                                update_chunks(
+                                    transport,
+                                    new_center,
+                                    &world,
+                                    state.dimension,
+                                    view_distance,
+                                    &mut loaded_chunks,
+                                )
+                                .await?;
+                            }
+                        }
+                    } else if matches!(
+                        frame.id,
+                        play::CLIENT_POSITION_ID | play::CLIENT_POSITION_LOOK_ID | play::CLIENT_LOOK_ID | play::CLIENT_FLYING_ID
+                    ) && entities.rider_mount(entity_id).is_some()
+                    {
+                        // Riding: the client sends a placeholder position (y = -999); only look matters.
+                        if let Some(movement) = play::PlayerMovement::decode(frame.id, &frame.payload)? {
+                            if let (Some(yaw), Some(pitch)) = (movement.yaw, movement.pitch) {
+                                if yaw.is_finite() && pitch.is_finite() {
+                                    state.yaw = yaw;
+                                    state.pitch = pitch;
+                                }
+                            }
+                        }
                     } else if let Some(movement) = play::PlayerMovement::decode(frame.id, &frame.payload)? {
                         if pending_teleport.is_some() {
                             return Err(ConnectionError::MovementBeforeTeleport);
@@ -2370,6 +2605,7 @@ async fn handle_play(
                             (state.z.floor() as i32).div_euclid(16),
                         );
                         let health_before_move = state.health;
+                        let fall_before_move = fall_distance;
                         let mut update = apply_movement(
                             &world,
                             &mut state,
@@ -2379,6 +2615,22 @@ async fn handle_play(
                             &active_effects,
                         )
                         .await?;
+                        if state.on_ground
+                            && fall_before_move > 0.5
+                            && state.game_mode != 3
+                            && !spawn_protection(state.dimension).contains((
+                                state.x.floor() as i32, 0, state.z.floor() as i32,
+                            ))
+                        {
+                            crate::bonemeal::trample_farmland(
+                                &world,
+                                &players,
+                                &entities,
+                                state.dimension,
+                                [state.x, state.y, state.z],
+                                fall_before_move,
+                            );
+                        }
                         if !game.snapshot().rules.fall_damage() && (update.health_changed || update.died) {
                             state.health = health_before_move;
                             update.health_changed = false;
@@ -2407,6 +2659,7 @@ async fn handle_play(
                             }
                         }
                         if update.died {
+                            state.statistics.record_death();
                             if let Some(head) = sleeping_bed.take() {
                                 sleep_ticks = 0;
                                 crate::beds::set_bed_occupied(&world, &players, head, false);
@@ -2478,14 +2731,43 @@ async fn handle_play(
                                 &play::encode_sequence(use_item.sequence),
                             )
                             .await?;
+                        if use_item.hand == 0 {
+                            // Carrot / warped fungus on a stick boosts the mount.
+                            if let Some(cost) = entities.try_boost(entity_id, state.inventory.selected_slot().item_id) {
+                                if state.game_mode != 1 {
+                                    let index = state.inventory.selected_index();
+                                    let slot = state.inventory.selected_slot_mut();
+                                    if crate::enchant::damage_item(slot, cost, &mut rand::thread_rng()) {
+                                        *slot = ItemStack::EMPTY;
+                                    }
+                                    sync_inventory_slot(transport, &state, index).await?;
+                                }
+                            }
+                        }
+                        if use_item.hand == 0
+                            && crate::vehicle_net::try_use_boat(
+                                transport,
+                                &entities,
+                                &mut state,
+                                use_item.yaw,
+                                use_item.pitch,
+                                sneaking,
+                            )
+                            .await?
+                        {
+                            continue;
+                        }
                         if use_item.hand == 0
                             && !interaction.start_eating(&state)
                             && !interaction.start_bow(&state)
                         {
+                            let protection = spawn_protection(state.dimension);
                             if state.inventory.selected_slot().item_id == crate::end_portal::ITEM_ENDER_EYE
                                 && state.dimension == Dimension::Overworld
                             {
-                                if let Some(target) = crate::stronghold::eye_target(state.x, state.z) {
+                                if let Some(target) = world.with_generation_seed(|| {
+                                    crate::stronghold::eye_target(state.x, state.z)
+                                }) {
                                     let origin = [state.x, state.y + 1.62 - 0.1, state.z];
                                     let survive = rand::Rng::gen_range(&mut rand::thread_rng(), 0..5) > 0;
                                     entities.spawn_eye_of_ender(state.dimension, origin, target, survive);
@@ -2539,6 +2821,7 @@ async fn handle_play(
                                 &mut state,
                                 use_item.yaw,
                                 use_item.pitch,
+                                protection,
                             )
                             .await?
                             {
@@ -2551,6 +2834,7 @@ async fn handle_play(
                                 &mut state,
                                 use_item.yaw,
                                 use_item.pitch,
+                                protection,
                             )
                             .await?
                             {
@@ -2569,6 +2853,15 @@ async fn handle_play(
                                         new_state,
                                         Some(entity_id),
                                     );
+                                } else if let Some((x, y, z)) = outcome.denied_at {
+                                    if let Ok(block_state) = world.block_state_in(state.dimension, x, y, z).await {
+                                        transport
+                                            .write_frame(
+                                                play::SERVER_BLOCK_CHANGE_ID,
+                                                &play::encode_block_change(x, y, z, block_state),
+                                            )
+                                            .await?;
+                                    }
                                 } else if let Some((x, y, z)) = outcome.evaporated_at {
                                     crate::sounds::play_at_in(
                                         &players,
@@ -2586,6 +2879,19 @@ async fn handle_play(
                         }
                     } else if frame.id == crate::combat::CLIENT_USE_ENTITY_ID {
                         let use_entity = crate::combat::UseEntity::decode(&frame.payload)?;
+                        if crate::vehicle_net::handle_use_entity(
+                            transport,
+                            &entities,
+                            &mut containers,
+                            &mut state,
+                            entity_id,
+                            sneaking,
+                            &use_entity,
+                        )
+                        .await?
+                        {
+                            continue;
+                        }
                         if let crate::combat::InteractKind::Interact { hand: 0 } = use_entity.kind {
                             let world_age = game.snapshot().world_age;
                             crate::trading::open_for_player(
@@ -2597,6 +2903,27 @@ async fn handle_play(
                                 world_age,
                             )
                             .await?;
+                        }
+                        if let crate::combat::InteractKind::Interact { hand: 0 } = use_entity.kind {
+                            let outcome = entities.animal_interact(
+                                &crate::entities::AnimalInteractCtx {
+                                    player: entity_id,
+                                    uuid: profile.uuid,
+                                    name: &profile.username,
+                                    pos: [state.x, state.y, state.z],
+                                    dimension: state.dimension,
+                                    sneaking,
+                                    creative: state.game_mode == 1,
+                                    held: state.inventory.selected_slot(),
+                                },
+                                use_entity.target,
+                            );
+                            if outcome.handled {
+                                players.swing(entity_id, 0);
+                                for slot in crate::entities::apply_interact_outcome(&entities, &mut state, outcome) {
+                                    sync_inventory_slot(transport, &state, slot).await?;
+                                }
+                            }
                         }
                         if matches!(use_entity.kind, crate::combat::InteractKind::Attack) {
                             let weapon_before = state.inventory.selected_slot();
@@ -2621,6 +2948,10 @@ async fn handle_play(
                                 sync_inventory_slot(transport, &state, index).await?;
                             }
                         }
+                    } else if frame.id == crate::vehicles::CLIENT_VEHICLE_MOVE_ID {
+                        crate::vehicle_net::handle_move_vehicle(transport, &entities, entity_id, &frame.payload).await?;
+                    } else if frame.id == crate::vehicles::CLIENT_STEER_BOAT_ID {
+                        crate::vehicle_net::handle_steer_boat(&entities, entity_id, &frame.payload)?;
                     } else if frame.id == play::CLIENT_ARM_ANIMATION_ID {
                         let hand = play::decode_arm_animation(&frame.payload)?;
                         players.swing(entity_id, hand);
@@ -2631,6 +2962,12 @@ async fn handle_play(
                         sent_pose = (sneaking, sprinting);
                         players.set_pose(entity_id, sneaking, sprinting);
                     }
+                    // Animals are tempted by the held item (see `animals`).
+                    let held_now = state.inventory.selected_slot().item_id;
+                    if held_now != last_held_item {
+                        last_held_item = held_now;
+                        entities.note_held_item(entity_id, held_now);
+                    }
                 }
             }
         }
@@ -2639,10 +2976,12 @@ async fn handle_play(
     if let Some(head) = sleeping_bed.take() {
         crate::beds::set_bed_occupied(&world, &players, head, false);
     }
+    entities.release_passenger(entity_id);
     if players.leave(entity_id) {
         chat::broadcast_leave(&players, &profile.username);
     }
     containers.close(&mut state.inventory);
+    throw_container_drops(&entities, &state, &mut containers);
     flush_chest_events(&mut containers, &players, &world, state.dimension);
     let save_result = world.save_player(profile.uuid, state).await;
     match result {
@@ -2671,6 +3010,27 @@ fn is_peer_disconnect(error: &ConnectionError) -> bool {
     )
 }
 
+fn encode_recipe_book_settings(settings: &[u8; 4]) -> Vec<u8> {
+    let mut writer = PacketWriter::new();
+    for setting in settings {
+        writer.put_bool(setting & 1 != 0);
+        writer.put_bool(setting & 2 != 0);
+    }
+    writer.into_inner()
+}
+
+fn decode_recipe_book_change_settings(payload: &[u8]) -> Result<(usize, u8), CodecError> {
+    let mut reader = PacketReader::new(payload);
+    let book = reader.read_varint()?;
+    if !(0..4).contains(&book) {
+        return Err(CodecError::InvalidValue("invalid recipe book type"));
+    }
+    let open = reader.read_bool()?;
+    let filter = reader.read_bool()?;
+    reader.finish()?;
+    Ok((book as usize, u8::from(open) | (u8::from(filter) << 1)))
+}
+
 /// Position of the block a placement packet affects.
 fn place_target(place: &play::BlockPlace) -> (i32, i32, i32) {
     if place.inside_block {
@@ -2684,6 +3044,35 @@ fn place_target(place: &play::BlockPlace) -> (i32, i32, i32) {
         4 => (place.x - 1, place.y, place.z),
         _ => (place.x + 1, place.y, place.z),
     }
+}
+
+async fn resync_block_action(
+    transport: &mut ServerTransport,
+    world: &Arc<World>,
+    dimension: Dimension,
+    sequence: i32,
+    positions: &[(i32, i32, i32)],
+) -> Result<(), ConnectionError> {
+    transport
+        .write_frame(
+            play::SERVER_ACKNOWLEDGE_DIGGING_ID,
+            &play::encode_sequence(sequence),
+        )
+        .await?;
+    for (index, &(x, y, z)) in positions.iter().enumerate() {
+        if positions[..index].contains(&(x, y, z)) {
+            continue;
+        }
+        if let Ok(state) = world.block_state_in(dimension, x, y, z).await {
+            transport
+                .write_frame(
+                    play::SERVER_BLOCK_CHANGE_ID,
+                    &play::encode_block_change(x, y, z, state),
+                )
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 /// Tells every other player in `dim` the current state of a block after an edit.
@@ -2915,9 +3304,12 @@ async fn handle_respawn(
     keep_inventory: bool,
 ) -> Result<(), ConnectionError> {
     let previous = state.clone();
-    *state = world.spawn_state();
+    let spawn = world.spawn_state();
+    *state = spawn.clone();
     state.dimension = Dimension::Overworld;
     state.game_mode = previous.game_mode;
+    state.recipe_book_settings = previous.recipe_book_settings;
+    state.statistics = previous.statistics;
     let mut missing_bed = false;
     if let Some(head) = previous.respawn_pos {
         if previous.respawn_forced {
@@ -2961,11 +3353,11 @@ async fn handle_respawn(
         .write_frame(
             play::SERVER_SPAWN_POSITION_ID,
             &play::encode_spawn_position(
-                state.x.floor() as i32,
-                state.y.floor() as i32,
-                state.z.floor() as i32,
-                state.yaw,
-                state.pitch,
+                spawn.x.floor() as i32,
+                spawn.y.floor() as i32,
+                spawn.z.floor() as i32,
+                spawn.yaw,
+                spawn.pitch,
             ),
         )
         .await?;
@@ -3161,6 +3553,7 @@ async fn handle_block_place(
     world: &Arc<World>,
     player: &mut PlayerState,
     place: play::BlockPlace,
+    protection: SpawnProtection,
 ) -> Result<(Vec<(i32, i32, i32)>, Option<(i32, i32, i32, u32)>), ConnectionError> {
     let dim = player.dimension;
     let clicked_state = world.block_state_in(dim, place.x, place.y, place.z).await?;
@@ -3221,6 +3614,15 @@ async fn handle_block_place(
         }
         None => None,
     };
+    let target = (target_x, target_y, target_z);
+    if protection.contains(target) || extra.is_some_and(|(pos, _, _)| protection.contains(pos)) {
+        let mut affected = vec![target];
+        if let Some((pos, _, _)) = extra {
+            affected.push(pos);
+        }
+        resync_block_action(transport, world, dim, place.sequence, &affected).await?;
+        return Ok((Vec::new(), None));
+    }
     let intersects_player =
         block_intersects_player((target_x, target_y, target_z), player.x, player.y, player.z);
     let replaceable_target = merged.is_some() || crate::blocks::is_replaceable(current);
@@ -3312,16 +3714,15 @@ async fn update_chunks(
         .write_frame(play::SERVER_UPDATE_VIEW_POSITION_ID, &view.into_inner())
         .await?;
 
-    let area: HashSet<_> = terrain::chunk_area(center.0, center.1, view_distance)
-        .into_iter()
-        .collect();
+    let ordered = terrain::chunk_area(center.0, center.1, view_distance);
+    let area: HashSet<_> = ordered.iter().copied().collect();
     let removals: Vec<_> = loaded.difference(&area).copied().collect();
     for (x, z) in removals {
         transport
             .write_frame(play::SERVER_UNLOAD_CHUNK_ID, &play::encode_unload_chunk(x, z))
             .await?;
     }
-    let additions: Vec<_> = terrain::chunk_area(center.0, center.1, view_distance)
+    let additions: Vec<_> = ordered
         .into_iter()
         .filter(|chunk| !loaded.contains(chunk))
         .collect();
@@ -3329,7 +3730,7 @@ async fn update_chunks(
         transport
             .write_frame(play::SERVER_CHUNK_BATCH_START_ID, &[])
             .await?;
-        let mut stream = crate::chunkgen::ChunkStream::start(world, dim, additions.clone());
+        let mut stream = crate::chunkgen::ChunkStream::start(world, dim, additions);
         let mut sent = 0;
         while let Some((_, _, packet)) = stream.next().await {
             transport.write_frame(play::SERVER_CHUNK_ID, &packet?).await?;
@@ -3381,6 +3782,15 @@ async fn apply_movement(
 
     let supported = world.is_supported_in(state.dimension, x, y, z).await?;
     let on_ground = movement.on_ground && supported;
+    if state.on_ground
+        && !on_ground
+        && y - state.y >= 0.2
+        && y - state.y <= 0.7
+        && matches!(state.game_mode, 0 | 2)
+    {
+        state.statistics.record_jump();
+        survival::add_exhaustion(state, 0.05);
+    }
     let mut health_changed = false;
     let mut died = false;
     if y < state.y {
@@ -3566,7 +3976,7 @@ mod tests {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
-        task::JoinHandle,
+        task::{JoinHandle, JoinSet},
     };
     use uuid::Uuid;
 
@@ -3586,6 +3996,29 @@ mod tests {
         assert_eq!(fall_damage(3.99), 0.0);
         assert_eq!(fall_damage(4.0), 1.0);
         assert_eq!(fall_damage(23.0), 20.0);
+    }
+
+    #[test]
+    fn recipe_book_settings_round_trip_and_validate_book_id() {
+        let settings = [0b01, 0b10, 0b11, 0];
+        let payload = encode_recipe_book_settings(&settings);
+        let mut reader = PacketReader::new(&payload);
+        for expected in settings {
+            assert_eq!(reader.read_bool().unwrap(), expected & 1 != 0);
+            assert_eq!(reader.read_bool().unwrap(), expected & 2 != 0);
+        }
+        reader.finish().unwrap();
+
+        let mut writer = PacketWriter::new();
+        writer.put_varint(2);
+        writer.put_bool(true);
+        writer.put_bool(true);
+        assert_eq!(decode_recipe_book_change_settings(&writer.into_inner()).unwrap(), (2, 3));
+        let mut invalid = PacketWriter::new();
+        invalid.put_varint(4);
+        invalid.put_bool(false);
+        invalid.put_bool(false);
+        assert!(decode_recipe_book_change_settings(&invalid.into_inner()).is_err());
     }
 
     #[test]
@@ -3645,6 +4078,47 @@ mod tests {
             .unwrap();
         assert!(update.corrected);
         assert_eq!(state.y, start_y);
+
+        // Start on the cleared column without simulating a fall from the spawn height.
+        state.y = f64::from(h + 1);
+        state.on_ground = world.is_supported_in(state.dimension, px, state.y, pz).await.unwrap();
+        assert!(state.on_ground);
+        assert_eq!(state.statistics.jumps, 0);
+        let jump = play::PlayerMovement {
+            x: Some(px),
+            y: Some(f64::from(h + 1) + 0.42),
+            z: Some(pz),
+            on_ground: false,
+            ..play::PlayerMovement::default()
+        };
+        assert!(!apply_movement(
+            &world,
+            &mut state,
+            jump,
+            &mut distance,
+            false,
+            &crate::effects::ActiveEffects::default(),
+        )
+        .await
+        .unwrap()
+        .corrected);
+        assert_eq!(state.statistics.jumps, 1);
+        let airborne = play::PlayerMovement {
+            y: Some(f64::from(h + 1) + 0.7),
+            on_ground: false,
+            ..jump
+        };
+        apply_movement(
+            &world,
+            &mut state,
+            airborne,
+            &mut distance,
+            false,
+            &crate::effects::ActiveEffects::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.statistics.jumps, 1, "airborne movement is not another jump");
 
         state.y = f64::from(h + 5);
         state.on_ground = false;
@@ -4053,6 +4527,11 @@ mod tests {
                 .any(|w| w == b"death.fell.accident.generic")
         );
 
+        client.write_frame(play::CLIENT_CLIENT_COMMAND_ID, &[1]).await.unwrap();
+        let stats = read_game_frame(&mut client).await;
+        assert_eq!(stats.id, play::SERVER_STATISTICS_ID);
+        assert_eq!(&stats.payload[..], &[2, 8, 23, 0, 8, 32, 1]);
+
         let mut command = PacketWriter::new();
         command.put_varint(0);
         client
@@ -4122,6 +4601,8 @@ mod tests {
         server.await.unwrap().unwrap();
         let saved = world.load_player(offline_uuid(username)).await.unwrap();
         assert_eq!(saved.health, 20.0);
+        assert_eq!(saved.statistics.deaths, 1);
+        assert_eq!(saved.statistics.jumps, 0);
         assert_eq!(saved.y, sp.y);
         assert!(saved.inventory.selected_slot().is_empty());
         std::fs::remove_dir_all(world.root()).unwrap();
@@ -4347,6 +4828,9 @@ mod tests {
         }
         let held = client.read_frame().await.unwrap().unwrap();
         assert_eq!(held.id, play::SERVER_HELD_ITEM_SLOT_ID);
+        let book = client.read_frame().await.unwrap().unwrap();
+        assert_eq!(book.id, SERVER_RECIPE_BOOK_SETTINGS_ID);
+        assert_eq!(&book.payload[..], &[0; 8]);
         for expected in [
             play::SERVER_POSITION_ID,
             play::SERVER_GAME_EVENT_ID,
@@ -4434,6 +4918,211 @@ mod tests {
             .write_frame(play::CLIENT_KEEP_ALIVE_ID, &response.into_inner())
             .await
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn serves_four_concurrent_offline_clients() {
+        four_client_run(false, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "timing benchmark: run separately from CPU-intensive world generation tests"]
+    async fn four_client_sustained_tps() {
+        four_client_run(true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "timing benchmark with natural spawning enabled"]
+    async fn four_client_natural_spawns_tps() {
+        four_client_run(true, true).await;
+    }
+
+    async fn four_client_run(measure: bool, natural_spawns: bool) {
+        use std::time::Duration;
+
+        const USERNAMES: [&str; 4] = ["Load_One", "Load_Two", "Load_Three", "Load_Four"];
+
+        let mut config = Config {
+            login: crate::config::LoginConfig {
+                online_mode: false,
+                compression_threshold: 8,
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        config.world.path =
+            std::env::temp_dir().join(format!("rustmc-load-{}", rand::random::<u64>()));
+        config.play.view_distance = 2;
+        config.play.keep_alive_interval_seconds = 1;
+        let world = Arc::new(World::open(config.world.clone()).unwrap());
+        let players = Arc::new(PlayerRegistry::new());
+        let game = GameState::in_memory(crate::game_state::LevelState::default());
+        if !natural_spawns {
+            game.set_gamerule(crate::game_state::RULE_DO_MOB_SPAWNING, "false").unwrap();
+        }
+        let entities =
+            crate::entities::EntityManager::with_game(players.clone(), world.clone(), game.clone());
+        let block_ticks = crate::block_ticks::BlockTickManager::with_simulation_distance(
+            world.clone(),
+            players.clone(),
+            entities.clone(),
+            config.play.simulation_distance,
+        );
+        block_ticks.redstone().set_game(game.clone());
+        block_ticks.set_game(game.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let login = Arc::new(LoginService::new(config.login.clone()).unwrap());
+        let admin = AdminStore::in_memory(config.admin.whitelist, config.admin.op_permission_level);
+        let config = Arc::new(config);
+        let (disconnect, _) = watch::channel(false);
+        let (tick_shutdown, _) = watch::channel(false);
+        let tick_tasks = [
+            game.spawn_tick_task_until(tick_shutdown.subscribe()),
+            entities.spawn_tick_task_until(tick_shutdown.subscribe()),
+            block_ticks.spawn_tick_task_until(tick_shutdown.subscribe()),
+        ];
+
+        let start = Instant::now();
+        let server = async {
+            let mut connections = JoinSet::new();
+            for _ in USERNAMES {
+                let (stream, peer) = listener.accept().await.unwrap();
+                connections.spawn(handle(
+                    stream,
+                    config.clone(),
+                    login.clone(),
+                    world.clone(),
+                    players.clone(),
+                    entities.clone(),
+                    game.clone(),
+                    admin.clone(),
+                    disconnect.clone(),
+                    peer.ip(),
+                ));
+            }
+            while let Some(result) = connections.join_next().await {
+                result.unwrap().expect("load client connection failed");
+            }
+        };
+        let clients = async {
+            let (ready, mut ready_rx) = tokio::sync::mpsc::channel(USERNAMES.len());
+            let mut tasks = JoinSet::new();
+            for username in USERNAMES {
+                tasks.spawn(run_load_client(address, username, start, ready.clone()));
+            }
+            drop(ready);
+
+            let mut joined = Duration::ZERO;
+            for _ in USERNAMES {
+                let elapsed = ready_rx
+                    .recv()
+                    .await
+                    .expect("load client did not reach play");
+                joined = joined.max(elapsed);
+            }
+            assert_eq!(players.len(), USERNAMES.len());
+            for username in USERNAMES {
+                assert!(players.find_by_uuid(offline_uuid(username)).is_some());
+            }
+
+            let played = start.elapsed();
+            if measure {
+                eprintln!("Join | Clock: {} | Entities: {} | Blocks: {}",
+                    game.clock_stats.summary(), game.entity_stats.summary(), game.block_stats.summary());
+                let begin = std::time::Instant::now();
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                let end = std::time::Instant::now();
+                let seconds = end.duration_since(begin).as_secs_f64();
+                assert_eq!(players.len(), USERNAMES.len());
+                for (name, stats) in [
+                    ("Clock", &game.clock_stats),
+                    ("Entities", &game.entity_stats),
+                    ("Blocks", &game.block_stats),
+                ] {
+                    let count = stats.completions(begin, end);
+                    eprintln!("{name}: {count} ticks in {seconds:.3}s = {:.2} TPS", count as f64 / seconds);
+                }
+            }
+            disconnect.send(true).unwrap();
+            while let Some(result) = tasks.join_next().await {
+                result.unwrap();
+            }
+            (joined, played)
+        };
+
+        let budget = if measure { 50 } else { 30 };
+        let result = timeout(Duration::from_secs(budget), async {
+            tokio::join!(server, clients)
+        })
+        .await;
+        let elapsed = start.elapsed();
+        tick_shutdown.send(true).unwrap();
+        timeout(Duration::from_secs(5), async {
+            for task in tick_tasks {
+                task.await.unwrap();
+            }
+        })
+        .await
+        .expect("tick tasks did not stop after the load test");
+
+        std::fs::remove_dir_all(world.root()).unwrap();
+        let ((), (joined, played)) = result.expect("four-client load test timed out");
+        assert!(players.is_empty());
+        eprintln!(
+            "{} clients joined in {joined:.2?}, finished keep-alives in {played:.2?}, total {elapsed:.2?}",
+            USERNAMES.len(),
+        );
+        eprintln!(
+            "Last 60s | Clock: {} | Entities: {} | Blocks: {}",
+            game.clock_stats.summary(),
+            game.entity_stats.summary(),
+            game.block_stats.summary(),
+        );
+    }
+
+    async fn run_load_client(
+        address: SocketAddr,
+        username: &str,
+        start: Instant,
+        ready: tokio::sync::mpsc::Sender<std::time::Duration>,
+    ) {
+        let mut client = connect_offline(address, username).await;
+        complete_configuration_and_play(&mut client).await;
+        let joined = start.elapsed();
+        let mut ready = Some(ready);
+        loop {
+            let frame = read_game_frame(&mut client).await;
+            match frame.id {
+                play::SERVER_KEEP_ALIVE_ID => {
+                    let mut reader = PacketReader::new(&frame.payload);
+                    let value = reader.read_i64().unwrap();
+                    reader.finish().unwrap();
+                    client
+                        .write_frame(play::CLIENT_KEEP_ALIVE_ID, &frame.payload)
+                        .await
+                        .unwrap();
+                    if let Some(ready) = ready.take() {
+                        assert_eq!(value, 2, "second keep-alive for {username}");
+                        ready.send(joined).await.unwrap();
+                    }
+                }
+                play::SERVER_DISCONNECT_ID => {
+                    let reason = b"multiplayer.disconnect.server_shutdown";
+                    assert!(frame.payload.windows(reason.len()).any(|w| w == reason));
+                    // Windows may reset the socket after a valid disconnect
+                    // if the last keep-alive reply is still in flight.
+                    match client.read_frame().await {
+                        Ok(None) => {}
+                        Err(e) => assert!(is_peer_disconnect(&e.into())),
+                        Ok(Some(frame)) => panic!("unexpected frame after disconnect: {}", frame.id),
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
     }
 
     #[tokio::test]
@@ -4643,7 +5332,7 @@ mod tests {
                 );
             }));
             let entities = crate::entities::EntityManager::new(players.clone(), task_world.clone());
-            let _tick = entities.spawn_tick_task();
+            let _tick = entities.spawn_tick_task_until(shutdown.subscribe());
             handle(
                 stream,
                 config,
@@ -4663,6 +5352,140 @@ mod tests {
             .await
         });
         (address, server, world)
+    }
+
+    #[tokio::test]
+    async fn spawn_protection_reconciles_denied_dig_and_allows_operator_bypass() {
+        let config = Config {
+            login: crate::config::LoginConfig {
+                online_mode: false,
+                compression_threshold: 8,
+                ..crate::config::LoginConfig::default()
+            },
+            game: crate::config::GameConfig {
+                default_game_mode: GameMode::Creative,
+                spawn_protection: 16,
+                ..crate::config::GameConfig::default()
+            },
+            ..Config::default()
+        };
+        let login = LoginService::new(config.login.clone()).unwrap();
+        let username = "SpawnVisitor";
+        let admin = AdminStore::in_memory(false, 4);
+        admin.add_op(Uuid::from_u128(55), "OtherOperator", None).unwrap();
+        let (address, server, world) =
+            spawn_server_with_admin(config, login, admin.clone()).await;
+        let spawn = world.spawn_state();
+        let (x, y, z) = (spawn.x.floor() as i32 + 2, spawn.y.floor() as i32, spawn.z.floor() as i32);
+        world.set_block(x, y, z, crate::blocks::STONE).await.unwrap();
+
+        let mut client = connect_offline(address, username).await;
+        complete_configuration_and_play(&mut client).await;
+        for (sequence, expected) in [(1, crate::blocks::STONE), (2, terrain::AIR)] {
+            if sequence == 2 {
+                admin.add_op(offline_uuid(username), username, Some(0)).unwrap();
+            }
+            let mut dig = PacketWriter::new();
+            dig.put_varint(0);
+            dig.put_position(x, y, z);
+            dig.put_i8(0);
+            dig.put_varint(sequence);
+            client.write_frame(play::CLIENT_BLOCK_DIG_ID, &dig.into_inner()).await.unwrap();
+
+            let mut acknowledged = false;
+            loop {
+                let frame = read_game_frame(&mut client).await;
+                let mut payload = PacketReader::new(&frame.payload);
+                if frame.id == play::SERVER_ACKNOWLEDGE_DIGGING_ID {
+                    assert_eq!(payload.read_varint().unwrap(), sequence);
+                    acknowledged = true;
+                } else if frame.id == play::SERVER_BLOCK_CHANGE_ID
+                    && payload.read_position().unwrap() == (x, y, z)
+                {
+                    assert!(acknowledged);
+                    assert_eq!(payload.read_varint().unwrap() as u32, expected);
+                    break;
+                }
+            }
+            assert_eq!(world.block_state(x, y, z).await.unwrap(), expected);
+        }
+
+        drop(client);
+        server.await.unwrap().unwrap();
+        std::fs::remove_dir_all(world.root()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn save_all_from_player_confirms_own_save_and_reports_write_errors() {
+        async fn save_all_feedback(client: &mut ServerTransport) -> Frame {
+            let mut command = PacketWriter::new();
+            command.put_string("save-all", 256).unwrap();
+            client
+                .write_frame(play::CLIENT_CHAT_COMMAND_ID, &command.into_inner())
+                .await
+                .unwrap();
+            timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let frame = read_game_frame(client).await;
+                    if frame.id == play::SERVER_SYSTEM_CHAT_ID
+                        && [b"Saved the game".as_slice(), b"Could not save players"]
+                            .iter()
+                            .any(|message| {
+                                frame.payload.windows(message.len()).any(|w| w == *message)
+                            })
+                    {
+                        return frame;
+                    }
+                }
+            })
+            .await
+            .expect("save-all should complete without waiting on its own connection")
+        }
+
+        let config = Config {
+            login: crate::config::LoginConfig {
+                online_mode: false,
+                compression_threshold: 8,
+                ..crate::config::LoginConfig::default()
+            },
+            ..Config::default()
+        };
+        let username = "SaveOperator";
+        let uuid = offline_uuid(username);
+        let admin = AdminStore::in_memory(false, 4);
+        admin.add_op(uuid, username, Some(4)).unwrap();
+        let login = LoginService::new(config.login.clone()).unwrap();
+        let (address, server, world) = spawn_server_with_admin(config, login, admin).await;
+        let mut client = connect_offline(address, username).await;
+        complete_configuration_and_play(&mut client).await;
+
+        let player_data = world.root().join("players").join(format!("{uuid}.rmp"));
+        assert!(!player_data.exists());
+        let success = save_all_feedback(&mut client).await;
+        assert!(
+            success
+                .payload
+                .windows(b"Saved the game".len())
+                .any(|part| part == b"Saved the game")
+        );
+        assert!(player_data.is_file());
+
+        // A directory at the record path makes the online player's write fail.
+        std::fs::rename(&player_data, player_data.with_extension("backup")).unwrap();
+        std::fs::create_dir(&player_data).unwrap();
+        let failure = save_all_feedback(&mut client).await;
+        let expected = b"Could not save players: SaveOperator (world I/O error:";
+        assert!(
+            failure
+                .payload
+                .windows(expected.len())
+                .any(|part| part == expected)
+        );
+        std::fs::remove_dir(&player_data).unwrap();
+
+        drop(client);
+        server.await.unwrap().unwrap();
+        std::fs::remove_dir_all(world.root()).unwrap();
     }
 
     #[tokio::test]

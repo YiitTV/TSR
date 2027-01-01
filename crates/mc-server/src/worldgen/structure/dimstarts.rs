@@ -16,7 +16,7 @@ use super::{
     portal,
     template::{BBox, JRandom},
 };
-use crate::{blocks, loot::LootKind, mobs::MobKind, nether_fortress, worldgen::memo::Memo};
+use crate::{blocks, loot::LootKind, mobs::MobKind, nether_fortress, worldgen::memo::SeededMemo};
 
 const NETHER_HEIGHT: i32 = 256;
 
@@ -25,7 +25,7 @@ fn cell(chunk: i32, spacing: i32) -> i32 {
 }
 
 fn start_bastion(cx: i32, cz: i32) -> Option<Arc<Start>> {
-    static CACHE: Memo<(i32, i32), Option<Arc<Start>>> = Memo::new(256);
+    static CACHE: SeededMemo<(i32, i32), Option<Arc<Start>>> = SeededMemo::new(256);
     CACHE.get_or_init((cx, cz), || {
         let set = data::set("nether_complexes")?;
         let def = data::data().structures.get("bastion_remnant")?;
@@ -35,7 +35,7 @@ fn start_bastion(cx: i32, cz: i32) -> Option<Arc<Start>> {
 }
 
 fn start_portal(cx: i32, cz: i32) -> Option<Arc<Start>> {
-    static CACHE: Memo<(i32, i32), Option<Arc<Start>>> = Memo::new(256);
+    static CACHE: SeededMemo<(i32, i32), Option<Arc<Start>>> = SeededMemo::new(256);
     CACHE.get_or_init((cx, cz), || {
         let set = data::set("ruined_portals")?;
         let def = data::data().structures.get("ruined_portal_nether")?;
@@ -47,7 +47,7 @@ fn start_portal(cx: i32, cz: i32) -> Option<Arc<Start>> {
 /// Every Nether structure start whose start chunk lies within `radius` chunks of `(cx, cz)`.
 pub fn starts_near(cx: i32, cz: i32, radius: i32) -> Arc<Vec<Arc<Start>>> {
     type Window = Arc<Vec<Arc<Start>>>;
-    static CACHE: Memo<(i32, i32, i32), Window> = Memo::new(512);
+    static CACHE: SeededMemo<(i32, i32, i32), Window> = SeededMemo::new(512);
     CACHE.get_or_init((cx, cz, radius), || {
         let mut out = Vec::new();
         if let Some(set) = data::set("nether_complexes") {
@@ -94,7 +94,7 @@ fn mob_kind(id: &str) -> Option<MobKind> {
 }
 
 fn clipped(start: &Arc<Start>) -> Arc<Clipped> {
-    static CACHE: Memo<(&'static str, i32, i32), Arc<Clipped>> = Memo::new(128);
+    static CACHE: SeededMemo<(&'static str, i32, i32), Arc<Clipped>> = SeededMemo::new(128);
     CACHE.get_or_init((start.structure, start.chunk.0, start.chunk.1), || {
         let mut c = Clipped { chunks: HashMap::new(), chests: HashMap::new(), mobs: Vec::new() };
         if let Body::Blocks(p) = &start.body {

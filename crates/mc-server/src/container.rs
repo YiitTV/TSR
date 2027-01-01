@@ -58,6 +58,7 @@ const MAX_CHESTS: i32 = 1_000_000;
 pub struct ChestStore {
     path: PathBuf,
     chests: Mutex<HashMap<BlockPos, [ItemStack; CHEST_SIZE]>>,
+    writable: bool,
 }
 
 impl ChestStore {
@@ -69,27 +70,47 @@ impl ChestStore {
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        stores
-            .entry(root.to_path_buf())
-            .or_insert_with(|| Arc::new(Self::open(root)))
-            .clone()
+        if let Some(store) = stores.get(root) {
+            return store.clone();
+        }
+        let store = Arc::new(Self::open(root));
+        if store.writable {
+            stores.insert(root.to_path_buf(), store.clone());
+        }
+        store
+    }
+
+    pub(crate) fn ensure_available(root: &Path) -> std::io::Result<()> {
+        let store = Self::shared(root);
+        if !store.writable {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unreadable chest store at {}", store.path.display()),
+            ));
+        }
+        Ok(())
     }
 
     pub fn open(root: &Path) -> Self {
         let path = root.join("containers.bin");
-        let chests = match fs::read(&path) {
+        let (chests, writable) = match fs::read(&path) {
             Ok(bytes) => match decode_chests(&bytes) {
-                Some(chests) => chests,
+                Some(chests) => (chests, true),
                 None => {
-                    warn!(path = %path.display(), "ignoring unreadable chest file");
-                    HashMap::new()
+                    warn!(path = %path.display(), "chest file is unreadable; preserving it and disabling writes");
+                    (HashMap::new(), false)
                 }
             },
-            Err(_) => HashMap::new(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (HashMap::new(), true),
+            Err(error) => {
+                warn!(path = %path.display(), %error, "could not read chest file; disabling writes");
+                (HashMap::new(), false)
+            }
         };
         Self {
             path,
             chests: Mutex::new(chests),
+            writable,
         }
     }
 
@@ -108,6 +129,10 @@ impl ChestStore {
     }
 
     pub fn set(&self, pos: BlockPos, items: [ItemStack; CHEST_SIZE]) {
+        if !self.writable {
+            warn!(path = %self.path.display(), "not saving chest contents because its existing file could not be read");
+            return;
+        }
         let mut chests = self.chests.lock().unwrap_or_else(|error| error.into_inner());
         if items.iter().all(|stack| stack.is_empty()) {
             if chests.remove(&pos).is_none() {
@@ -1140,7 +1165,8 @@ impl Session {
 
     /// Takes the queued chest lid open/close events.
     pub fn take_chest_events(&mut self) -> Vec<(BlockPos, bool)> {
-        std::mem::take(&mut self.chest_events)
+        // Vehicle inventories use virtual positions (y = i32::MIN) that have no lid to animate.
+        std::mem::take(&mut self.chest_events).into_iter().filter(|(pos, _)| pos.1 != i32::MIN).collect()
     }
 
     /// Switches the backing chest/furnace stores when a player changes dimension.
@@ -1306,7 +1332,7 @@ impl Session {
     }
 
     /// Closes the current window: grid items and the cursor stack go back to
-    /// the inventory (what does not fit is deleted).
+    /// the inventory, with any overflow queued to drop into the world.
     pub fn close(&mut self, inv: &mut Inventory) {
         self.save_chest();
         if let (Kind::Chest, Some(pos)) = (self.menu.kind, self.menu.chest_pos) {
@@ -1317,7 +1343,10 @@ impl Session {
             for slot in 1..10 {
                 let stack = std::mem::take(&mut self.menu.top[slot]);
                 if !stack.is_empty() {
-                    inv.insert(stack);
+                    let (rest, _) = inv.insert(stack);
+                    if !rest.is_empty() {
+                        dropped.push(rest);
+                    }
                 }
             }
         }
@@ -1332,10 +1361,13 @@ impl Session {
                 }
             }
         }
-        inv.return_crafting_items();
+        dropped.extend(inv.return_crafting_items());
         let cursor = std::mem::take(&mut self.menu.cursor);
         if !cursor.is_empty() {
-            inv.insert(cursor);
+            let (rest, _) = inv.insert(cursor);
+            if !rest.is_empty() {
+                dropped.push(rest);
+            }
         }
         self.menu = Menu::player(self.player_state_id);
         self.menu.dropped = dropped;
@@ -1347,7 +1379,9 @@ impl Session {
             self.close(inv);
         }
         let cursor = self.menu.cursor;
+        let dropped = std::mem::take(&mut self.menu.dropped);
         self.menu = Menu::player(self.player_state_id);
+        self.menu.dropped = dropped;
         self.menu.cursor = cursor;
         self.menu.kind = kind;
         self.menu.window_id = self.next_window_id;
@@ -1778,9 +1812,9 @@ impl Session {
         };
         let pos = (place.x, place.y, place.z);
         if kind == Kind::Chest && player.dimension == crate::world::Dimension::Overworld {
-            crate::loot::fill_generated_chest(&self.store, pos);
+            world.with_generation_seed(|| crate::loot::fill_generated_chest(&self.store, pos));
         } else if kind == Kind::Chest && player.dimension == crate::world::Dimension::Nether {
-            crate::loot::fill_generated_chest_nether(&self.store, pos);
+            world.with_generation_seed(|| crate::loot::fill_generated_chest_nether(&self.store, pos));
         }
         let bookshelves = if kind == Kind::Enchanting {
             bookshelves_around(world, player.dimension, pos).await?
@@ -1811,6 +1845,31 @@ impl Session {
         self.send_content(transport, &player.inventory).await?;
         self.furnace_sync(transport).await?;
         Ok(true)
+    }
+}
+
+impl Session {
+    /// Opens the inventory of a chest boat / chest minecart (3x9) or hopper
+    /// minecart, stored under the virtual position `pos` (`vehicles::virtual_chest_pos`).
+    pub async fn open_vehicle_inventory(
+        &mut self,
+        transport: &mut ServerTransport,
+        player: &mut PlayerState,
+        hopper: bool,
+        pos: BlockPos,
+    ) -> Result<(), ConnectionError> {
+        let (kind, menu_type, title) = if hopper {
+            (Kind::Hopper, play::MENU_HOPPER, "Minecart with Hopper")
+        } else {
+            (Kind::Chest, play::MENU_GENERIC_9X3, "Chest")
+        };
+        self.open(&mut player.inventory, kind, Some(pos));
+        self.menu.special.creative = player.game_mode == 1;
+        transport
+            .write_frame(play::SERVER_OPEN_SCREEN_ID, &play::encode_open_screen(self.menu.window_id, menu_type, title))
+            .await?;
+        self.send_content(transport, &player.inventory).await?;
+        Ok(())
     }
 }
 
@@ -2089,6 +2148,31 @@ mod tests {
     }
 
     #[test]
+    fn closing_full_inventory_drops_unreturned_grid_and_cursor_items() {
+        let mut inv = Inventory::default();
+        for slot in inventory::HOTBAR.chain(inventory::MAIN) {
+            inv.slots[slot] = ItemStack::new(inventory::items::COBBLESTONE, 64);
+        }
+        let mut menu = crafting_menu();
+        menu.top[1] = ItemStack::new(inventory::items::DIRT, 3);
+        menu.cursor = ItemStack::new(inventory::items::OAK_PLANKS, 2);
+        let store = Arc::new(ChestStore::open(&std::env::temp_dir().join("rustmc-full-close")));
+        let mut session = Session::new(store);
+        session.menu = menu;
+
+        session.close(&mut inv);
+
+        assert_eq!(session.menu.dropped, vec![
+            ItemStack::new(inventory::items::DIRT, 3),
+            ItemStack::new(inventory::items::OAK_PLANKS, 2),
+        ]);
+        assert!(inv.slots[1].is_empty());
+        assert!(session.menu.cursor.is_empty());
+        session.open(&mut inv, Kind::Crafting, None);
+        assert_eq!(session.menu.dropped.len(), 2);
+    }
+
+    #[test]
     fn chest_window_transfers_items_both_ways() {
         let mut inv = inv_with(&[(36, 28, 10)]);
         let mut menu = chest_menu();
@@ -2191,6 +2275,24 @@ mod tests {
         assert_eq!(reopened.get((0, 0, 0)), [ItemStack::EMPTY; CHEST_SIZE]);
         reopened.set((10, 64, -20), [ItemStack::EMPTY; CHEST_SIZE]);
         assert_eq!(ChestStore::open(&dir).get((10, 64, -20)), [ItemStack::EMPTY; CHEST_SIZE]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_chest_file_is_preserved_when_a_chest_is_changed() {
+        let dir = std::env::temp_dir().join(format!("rustmc-chest-corrupt-{}", rand::random::<u64>()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("containers.bin");
+        let original = b"unreadable chest save";
+        fs::write(&path, original).unwrap();
+        assert!(ChestStore::ensure_available(&dir).is_err());
+
+        let store = ChestStore::open(&dir);
+        store.set((1, 64, 1), [ItemStack::new(35, 1); CHEST_SIZE]);
+
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fs::remove_file(&path).unwrap();
+        ChestStore::ensure_available(&dir).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 

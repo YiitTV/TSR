@@ -245,6 +245,14 @@ fn special(
             ctx.entities.spawn_projectile_in(dim, state, origin, shoot_velocity(dir, power, uncertainty));
             Special::Done { give_back: None, launch: true }
         }
+        crate::bonemeal::ITEM_BONE_MEAL => {
+            if crate::bonemeal::dispense_bonemeal(ctx.world, ctx.players, ctx.entities, dim, front) {
+                fired.touched.push(front);
+                Special::Done { give_back: None, launch: false }
+            } else {
+                Special::Failed
+            }
+        }
         ITEM_FIRE_CHARGE => {
             let direction = [
                 f64::from(dir.0) + gauss() * 0.05,

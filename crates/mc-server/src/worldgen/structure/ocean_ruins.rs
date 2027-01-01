@@ -148,7 +148,7 @@ pub fn generate(seed: i64, cx: i32, cz: i32, warm: bool, ground: &dyn Ground, fl
         let y = adjusted_y(floor, [p.pos[0], y0, p.pos[2]], opposite, y0);
         let origin = [p.pos[0], y, p.pos[2]];
         let procs = [Processor::BlockRot(p.integrity)];
-        place::place_template(
+        place::place_template_ext(
             &t,
             &place::Settings {
                 rot: p.rot,
@@ -160,6 +160,7 @@ pub fn generate(seed: i64, cx: i32, cz: i32, warm: bool, ground: &dyn Ground, fl
                 ignore_air: true,
                 gravity: false,
             },
+            &place::PlaceExt { waterlog: true },
             ground,
             &mut placed,
         );
@@ -210,16 +211,23 @@ mod tests {
     #[test]
     fn ruins_generate_for_both_temperatures() {
         let mut chests = 0;
+        let mut waterlogged = 0;
         for (i, warm) in [false, true].into_iter().enumerate() {
             for cz in 0..30 {
                 let b = generate(11 + i as i64, 4, cz, warm, &Sea, &|_, _| 40).unwrap();
                 assert!(!b.placed.puts.is_empty());
                 assert!(b.bbox.min[1] >= 41);
                 chests += b.placed.chests.len();
+                waterlogged += b.placed.puts.iter().filter(|(_, y, _, state)| {
+                    *y > 40 && *y < 63 && blocks::by_state(*state)
+                        .is_some_and(|def| def.prop_index("waterlogged").is_some()
+                            && def.with_prop(*state, "waterlogged", "true") == *state)
+                }).count();
                 let again = generate(11 + i as i64, 4, cz, warm, &Sea, &|_, _| 40).unwrap();
                 assert_eq!(again.placed.puts, b.placed.puts);
             }
         }
         assert!(chests > 0, "no ruin chest in 60 ruins");
+        assert!(waterlogged > 0, "no submerged waterlogged ruin blocks");
     }
 }

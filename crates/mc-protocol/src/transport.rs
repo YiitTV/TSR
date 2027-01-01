@@ -17,6 +17,11 @@ pub struct Transport<S> {
     decryptor: Option<Decryptor<Aes128>>,
     encryptor: Option<Encryptor<Aes128>>,
     compression_threshold: Option<usize>,
+    // The play loop can cancel a read at any await point via tokio::select!.
+    prefix: u32,
+    prefix_len: usize,
+    incoming: Vec<u8>,
+    received: usize,
 }
 
 impl<S> Transport<S>
@@ -30,6 +35,10 @@ where
             decryptor: None,
             encryptor: None,
             compression_threshold: None,
+            prefix: 0,
+            prefix_len: 0,
+            incoming: Vec::new(),
+            received: 0,
         }
     }
 
@@ -50,26 +59,42 @@ where
     }
 
     pub async fn read_frame(&mut self) -> Result<Option<Frame>, TransportError> {
-        let Some(length) = self.read_varint().await? else {
-            return Ok(None);
-        };
-        if length < 0 {
-            return Err(CodecError::NegativePacketLength.into());
+        if self.incoming.is_empty() {
+            let Some(length) = self.read_varint().await? else {
+                return Ok(None);
+            };
+            if length < 0 {
+                return Err(CodecError::NegativePacketLength.into());
+            }
+            let length = length as usize;
+            if length > self.max_packet_size {
+                return Err(CodecError::PacketTooLarge(length, self.max_packet_size).into());
+            }
+            if length == 0 {
+                return Err(CodecError::MissingPacketId.into());
+            }
+            self.incoming.resize(length, 0);
         }
-        let length = length as usize;
-        if length > self.max_packet_size {
-            return Err(CodecError::PacketTooLarge(length, self.max_packet_size).into());
+        while self.received < self.incoming.len() {
+            let n = self
+                .stream
+                .read(&mut self.incoming[self.received..])
+                .await?;
+            if n == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
+            self.received += n;
         }
-        if length == 0 {
-            return Err(CodecError::MissingPacketId.into());
-        }
-
-        let mut bytes = vec![0; length];
-        self.stream.read_exact(&mut bytes).await?;
         if let Some(decryptor) = &mut self.decryptor {
-            decrypt_bytes(decryptor, &mut bytes);
+            decrypt_bytes(decryptor, &mut self.incoming);
         }
-        self.decode_frame(&bytes).map(Some)
+        let frame = self.decode_frame(&self.incoming);
+        self.received = 0;
+        self.incoming.clear();
+        if self.incoming.capacity() > 65536 {
+            self.incoming = Vec::new();
+        }
+        frame.map(Some)
     }
 
     pub async fn write_frame(&mut self, id: i32, payload: &[u8]) -> Result<(), TransportError> {
@@ -154,8 +179,8 @@ where
     }
 
     async fn read_varint(&mut self) -> Result<Option<i32>, TransportError> {
-        let mut value = 0_u32;
-        for index in 0..5 {
+        while self.prefix_len < 5 {
+            let index = self.prefix_len;
             let byte = match self.stream.read_u8().await {
                 Ok(byte) => byte,
                 Err(error) if index == 0 && error.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -168,9 +193,11 @@ where
                 decrypt_bytes(decryptor, &mut byte);
             }
             let byte = byte[0];
-            value |= u32::from(byte & 0x7f) << (index * 7);
+            self.prefix |= u32::from(byte & 0x7f) << (index * 7);
+            self.prefix_len += 1;
             if byte & 0x80 == 0 {
-                return Ok(Some(value as i32));
+                self.prefix_len = 0;
+                return Ok(Some(std::mem::take(&mut self.prefix) as i32));
             }
         }
         Err(CodecError::VarIntTooLong.into())
@@ -215,6 +242,46 @@ pub enum TransportError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_reads_resume_inside_encrypted_prefix_and_body() {
+        let (source, mut wire) = tokio::io::duplex(1024);
+        let mut sender = Transport::new(source, 1024);
+        sender.enable_encryption([7; 16]).unwrap();
+        sender.write_frame(9, &[42; 200]).await.unwrap();
+        sender.write_frame(4, &[1]).await.unwrap();
+        drop(sender);
+        let mut bytes = Vec::new();
+        wire.read_to_end(&mut bytes).await.unwrap();
+        let (mut socket, input) = tokio::io::duplex(1024);
+        let mut receiver = Transport::new(input, 1024);
+        receiver.enable_encryption([7; 16]).unwrap();
+        for part in [&bytes[..1], &bytes[1..12], &bytes[12..150]] {
+            socket.write_all(part).await.unwrap();
+            tokio::select! {
+                biased;
+                result = receiver.read_frame() => panic!("premature result: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        socket.write_all(&bytes[150..]).await.unwrap();
+        drop(socket);
+        assert_eq!(
+            receiver.read_frame().await.unwrap(),
+            Some(Frame {
+                id: 9,
+                payload: vec![42; 200]
+            })
+        );
+        assert_eq!(
+            receiver.read_frame().await.unwrap(),
+            Some(Frame {
+                id: 4,
+                payload: vec![1]
+            })
+        );
+        assert!(receiver.read_frame().await.unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn encrypted_compressed_round_trip() {

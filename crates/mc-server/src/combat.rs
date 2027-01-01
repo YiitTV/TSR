@@ -55,6 +55,8 @@ pub const DAMAGE_TYPE_CAMPFIRE: i32 = 3;
 pub const DAMAGE_TYPE_IN_FIRE: i32 = 21;
 pub const DAMAGE_TYPE_LAVA: i32 = 24;
 pub const DAMAGE_TYPE_ON_FIRE: i32 = 31;
+/// `minecraft:lightning_bolt` in the synced damage type registry.
+pub const DAMAGE_TYPE_LIGHTNING_BOLT: i32 = 25;
 
 pub const SURVIVAL_REACH: f64 = 4.5;
 pub const CREATIVE_REACH: f64 = 6.0;
@@ -371,6 +373,7 @@ pub enum DamageSource {
     OnFire,
     Lava,
     Campfire,
+    Lightning,
 }
 
 impl DamageSource {
@@ -388,6 +391,7 @@ impl DamageSource {
             DamageSource::OnFire => DAMAGE_TYPE_ON_FIRE,
             DamageSource::Lava => DAMAGE_TYPE_LAVA,
             DamageSource::Campfire => DAMAGE_TYPE_CAMPFIRE,
+            DamageSource::Lightning => DAMAGE_TYPE_LIGHTNING_BOLT,
         }
     }
 }
@@ -453,6 +457,7 @@ pub fn hurt_entity(entities: &EntityManager, id: i32, amount: f32, now: u64) -> 
             | EntityKind::Projectile(_)
             | EntityKind::Fireball(_)
             | EntityKind::End(_)
+            | EntityKind::Extra(_)
             | EntityKind::ExperienceOrb { .. }
     ) || entities.is_dying(id)
     {
@@ -589,6 +594,19 @@ pub fn handle_attack(
     ) {
         // Ender dragon parts and end crystals.
         if !result.accepted {
+            return false;
+        }
+    } else if let Some(accepted) = entities.attack_extra(
+        target,
+        state.dimension,
+        eye,
+        creative,
+        outcome.damage + crate::enchant::melee_bonus(&weapon, crate::enchant::MobTag::None) * cooldown,
+        entity_id,
+        now,
+    ) {
+        // Boats, minecarts, item frames, paintings, armor stands.
+        if !accepted {
             return false;
         }
     } else if let Some(entity) = entities.get(target) {

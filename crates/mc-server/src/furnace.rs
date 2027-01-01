@@ -161,7 +161,7 @@ impl Furnace {
             return Some(recipe);
         }
         let result = ItemStack::new(recipe.result, 1);
-        if output.item_id != recipe.result
+        if !output.same_item(result)
             || u16::from(output.count) + u16::from(recipe.count) > u16::from(result.max())
         {
             return None;
@@ -638,6 +638,20 @@ mod tests {
             f.tick();
         }
         assert_eq!(f.slots[2], ItemStack::new(IRON_INGOT, 64));
+    }
+
+    #[test]
+    fn refuses_to_merge_output_with_different_components() {
+        let mut f = furnace(CookKind::Smelting, ItemStack::new(RAW_IRON, 1), ItemStack::new(COAL, 1));
+        let mut damaged_ingot = ItemStack::new(IRON_INGOT, 1);
+        damaged_ingot.meta.damage = 1;
+        f.slots[2] = damaged_ingot;
+
+        f.tick();
+
+        assert!(!f.is_lit());
+        assert_eq!(f.slots[1], ItemStack::new(COAL, 1));
+        assert_eq!(f.slots[2], damaged_ingot);
     }
 
     #[test]

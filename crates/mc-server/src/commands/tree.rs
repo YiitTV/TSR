@@ -145,6 +145,7 @@ pub fn build_command_tree(permission_level: u8) -> Vec<CommandNode> {
     // ---- Level 2: gamemaster ----
     if permission_level >= 2 {
         b.literal(root, "seed", true);
+        b.literal(root, "tps", true);
 
         let gm = b.literal(root, "gamemode", false);
         let gm_mode = b.arg(gm, "gamemode", ArgumentParser::GameMode, true, None);
@@ -379,6 +380,32 @@ pub fn build_command_tree(permission_level: u8) -> Vec<CommandNode> {
         for mode in ["destroy", "keep", "hollow", "outline"] {
             b.literal(fill_block, mode, true);
         }
+
+        let clone_cmd = b.literal(root, "clone", false);
+        let clone_from = b.arg(clone_cmd, "begin", ArgumentParser::BlockPos, false, None);
+        let clone_to = b.arg(clone_from, "end", ArgumentParser::BlockPos, false, None);
+        let clone_dest = b.arg(clone_to, "destination", ArgumentParser::BlockPos, true, None);
+        for mode in ["replace", "masked"] {
+            let node = b.literal(clone_dest, mode, true);
+            b.literal(node, "normal", true);
+            b.literal(node, "force", true);
+        }
+        let locate = b.literal(root, "locate", false);
+        let locate_structure = b.literal(locate, "structure", false);
+        b.arg(locate_structure, "structure", ArgumentParser::String(StringBehavior::SingleWord), true, Some(ASK_SERVER));
+        let execute = b.literal(root, "execute", false);
+        for condition in ["if", "unless"] {
+            let condition_node = b.literal(execute, condition, false);
+            let block = b.literal(condition_node, "block", false);
+            let pos = b.arg(block, "pos", ArgumentParser::BlockPos, false, None);
+            let state = b.arg(pos, "block", ArgumentParser::BlockState, false, None);
+            let run = b.literal(state, "run", false);
+            b.arg(run, "command", ArgumentParser::String(StringBehavior::GreedyPhrase), true, Some(ASK_SERVER));
+        }
+        let data = b.literal(root, "data", false);
+        let data_get = b.literal(data, "get", false);
+        let data_block = b.literal(data_get, "block", false);
+        b.arg(data_block, "pos", ArgumentParser::BlockPos, true, None);
 
         // /effect give|clear ...
         let effect = b.literal(root, "effect", false);
@@ -782,6 +809,21 @@ pub fn suggest(
                         candidates.extend(extra::suggest_blocks(current_prefix, 64));
                     }
                 }
+                ("clone", 10) if level >= 2 => candidates.extend(["replace", "masked"].into_iter().map(str::to_owned)),
+                ("clone", 11) if level >= 2 => candidates.extend(["normal", "force"].into_iter().map(str::to_owned)),
+                ("locate", 1) if level >= 2 => candidates.push("structure".to_owned()),
+                ("locate", 2) if level >= 2 => {
+                    let with_ns = current_prefix.contains(':');
+                    candidates.extend(crate::worldgen::structure::data::data().structures.keys().map(|name| {
+                        if with_ns { format!("minecraft:{name}") } else { name.clone() }
+                    }));
+                }
+                ("execute", 1) if level >= 2 => candidates.extend(["if", "unless"].into_iter().map(str::to_owned)),
+                ("execute", 2) if level >= 2 => candidates.push("block".to_owned()),
+                ("execute", 6) if level >= 2 => candidates.extend(extra::suggest_blocks(current_prefix, 64)),
+                ("execute", 7) if level >= 2 => candidates.push("run".to_owned()),
+                ("data", 1) if level >= 2 => candidates.push("get".to_owned()),
+                ("data", 2) if level >= 2 => candidates.push("block".to_owned()),
                 ("effect", 1) if level >= 2 => {
                     candidates.extend(["give", "clear"].into_iter().map(str::to_owned));
                 }

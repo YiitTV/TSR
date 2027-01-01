@@ -22,9 +22,9 @@ pub mod simplex;
 pub mod surface;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::Arc,
 };
 
 use serde_json::Value;
@@ -40,6 +40,34 @@ pub const MIN_Y: i32 = -64;
 pub const HEIGHT: i32 = 384;
 pub const SEA_LEVEL: i32 = 63;
 pub(crate) const DATA: &str = include_str!("data/overworld_noise.json");
+
+/// Terrain generated before worlds could choose their own seed.
+pub(crate) const LEGACY_SEED: i64 = 0x2C6F_1D3A_9B57_E481;
+
+thread_local! {
+    static GENERATION_SEED: Cell<i64> = const { Cell::new(LEGACY_SEED) };
+}
+
+pub(crate) fn seed() -> i64 {
+    GENERATION_SEED.get()
+}
+
+/// The seed for synchronous generation and queries, restored when the call returns.
+pub(crate) fn with_seed<T>(configured: i64, f: impl FnOnce() -> T) -> T {
+    struct Restore(i64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GENERATION_SEED.set(self.0);
+        }
+    }
+
+    let effective = if configured == 0 { LEGACY_SEED } else { configured };
+    if seed() == effective {
+        return f();
+    }
+    let _restore = Restore(GENERATION_SEED.replace(effective));
+    f()
+}
 
 pub(crate) struct Ids {
     pub final_density: usize,
@@ -65,6 +93,7 @@ pub(crate) struct VeinBlocks {
 }
 
 pub struct NoiseRouter {
+    seed: i64,
     pub(crate) density: Density,
     pub(crate) ids: Ids,
     named: HashMap<String, usize>,
@@ -74,7 +103,7 @@ pub struct NoiseRouter {
 }
 
 thread_local! {
-    static SAMPLE_CTX: RefCell<Option<(usize, Ctx)>> = const { RefCell::new(None) };
+    static SAMPLE_CTX: RefCell<Option<(i64, Ctx)>> = const { RefCell::new(None) };
 }
 
 impl NoiseRouter {
@@ -119,6 +148,7 @@ impl NoiseRouter {
         let ore_factory = random.from_hash_of("minecraft:ore").fork_positional();
         let st = crate::wgblocks::state;
         Self {
+            seed,
             density,
             ids,
             named,
@@ -140,7 +170,7 @@ impl NoiseRouter {
     pub fn sample(&self, name: &str, x: i32, y: i32, z: i32) -> f64 {
         let name = if name == "weirdness" { "ridges" } else { name };
         let id = *self.named.get(name).unwrap_or_else(|| panic!("unknown router output {name}"));
-        let key = self as *const _ as usize;
+        let key = self.seed;
         SAMPLE_CTX.with(|cell| {
             let mut slot = cell.borrow_mut();
             if slot.as_ref().is_none_or(|(k, _)| *k != key) {
@@ -201,9 +231,9 @@ pub struct ChunkFill {
     pub surface: [i16; 256],
 }
 
-pub fn router() -> &'static NoiseRouter {
-    static ROUTER: OnceLock<NoiseRouter> = OnceLock::new();
-    ROUTER.get_or_init(|| NoiseRouter::new(crate::terrain::SEED as i64))
+pub fn router() -> Arc<NoiseRouter> {
+    static ROUTER: memo::SeededMemo<(), Arc<NoiseRouter>> = memo::SeededMemo::new(4);
+    ROUTER.get_or_init((), || Arc::new(NoiseRouter::new(seed())))
 }
 
 pub fn sample(name: &str, x: i32, y: i32, z: i32) -> f64 {
@@ -212,8 +242,8 @@ pub fn sample(name: &str, x: i32, y: i32, z: i32) -> f64 {
 
 type HeightMap = Arc<[i16; 256]>;
 
-static HEIGHTS: memo::Memo<(i32, i32), HeightMap> = memo::Memo::new(4096);
-static FILLS: memo::Memo<(i32, i32), Arc<ChunkFill>> = memo::Memo::new(128);
+static HEIGHTS: memo::SeededMemo<(i32, i32), HeightMap> = memo::SeededMemo::new(4096);
+static FILLS: memo::SeededMemo<(i32, i32), Arc<ChunkFill>> = memo::SeededMemo::new(128);
 
 /// Generates a chunk with the global router (uncached).
 pub fn fill_chunk(chunk_x: i32, chunk_z: i32) -> ChunkFill {
@@ -256,6 +286,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn seed_context_is_nested_and_thread_local() {
+        assert_eq!(seed(), LEGACY_SEED);
+        with_seed(-42, || {
+            let other = std::thread::spawn(|| with_seed(123, || (seed(), heights(7, -3))));
+            let a = heights(7, -3);
+            assert_eq!(with_seed(0, seed), LEGACY_SEED);
+            assert_eq!(seed(), -42);
+            let (other_seed, b) = other.join().unwrap();
+            assert_eq!(other_seed, 123);
+            assert_ne!(a, b);
+            assert_eq!(with_seed(123, || heights(7, -3)), b);
+            assert_eq!(heights(7, -3), a);
+        });
+        assert_eq!(seed(), LEGACY_SEED);
+    }
+
+    #[test]
     fn router_compiles_and_climate_is_sane() {
         let r = NoiseRouter::new(1234);
         for i in 0..40 {
@@ -284,7 +331,7 @@ mod tests {
 
     #[test]
     fn fill_chunk_is_vanilla_shaped() {
-        let r = NoiseRouter::new(crate::terrain::SEED as i64);
+        let r = NoiseRouter::new(LEGACY_SEED);
         let start = std::time::Instant::now();
         let fill = r.fill_chunk(3, -2);
         eprintln!("fill_chunk took {:?}", start.elapsed());

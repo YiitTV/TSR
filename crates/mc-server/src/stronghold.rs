@@ -16,7 +16,7 @@ use crate::{
     structures::{ChestSpot, SpawnerSpot},
     terrain,
     worldgen::{
-        memo::Memo,
+        memo::SeededMemo,
         random::Xoroshiro,
         structure::{
             self,
@@ -109,13 +109,13 @@ pub fn ring_candidates(seed: i64) -> (Vec<(i32, i32)>, Vec<Xoroshiro>) {
     (cands, rngs)
 }
 
-fn rings() -> &'static Rings {
-    static RINGS: OnceLock<Rings> = OnceLock::new();
-    RINGS.get_or_init(|| {
+fn rings() -> Arc<Rings> {
+    static RINGS: SeededMemo<(), Arc<Rings>> = SeededMemo::new(4);
+    RINGS.get_or_init((), || {
         let seed = structure::world_seed();
         let (cands, rngs) = ring_candidates(seed);
         let refined = (0..cands.len()).map(|_| OnceLock::new()).collect();
-        Rings { seed, cands, rngs, refined }
+        Arc::new(Rings { seed, cands, rngs, refined })
     })
 }
 
@@ -153,12 +153,11 @@ fn refined(i: usize) -> (i32, i32) {
 
 /// Ring slots whose unrefined candidate lies within `chunks` (Chebyshev) of `(cx, cz)`.
 fn candidates_near(cx: i32, cz: i32, chunks: i32) -> impl Iterator<Item = usize> {
-    rings()
-        .cands
-        .iter()
-        .enumerate()
-        .filter(move |(_, c)| (c.0 - cx).abs() <= chunks + SEARCH_CHUNKS && (c.1 - cz).abs() <= chunks + SEARCH_CHUNKS)
-        .map(|(i, _)| i)
+    let rings = rings();
+    (0..rings.cands.len()).filter(move |&i| {
+        let (x, z) = rings.cands[i];
+        (x - cx).abs() <= chunks + SEARCH_CHUNKS && (z - cz).abs() <= chunks + SEARCH_CHUNKS
+    })
 }
 
 /// Whether `(cx, cz)` is the start chunk of a stronghold.
@@ -167,7 +166,7 @@ pub fn is_stronghold_chunk(cx: i32, cz: i32) -> bool {
 }
 
 fn stronghold_at(cx: i32, cz: i32) -> Arc<Stronghold> {
-    static CACHE: Memo<(i32, i32), Arc<Stronghold>> = Memo::new(12);
+    static CACHE: SeededMemo<(i32, i32), Arc<Stronghold>> = SeededMemo::new(12);
     CACHE.get_or_init((cx, cz), || stronghold_pieces::generate(rings().seed, cx, cz))
 }
 

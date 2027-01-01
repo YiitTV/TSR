@@ -27,6 +27,8 @@ use crate::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
+    #[error("failed to restore world data: {0}")]
+    EntityStore(#[from] io::Error),
     #[error(transparent)]
     Authentication(#[from] crate::authentication::AuthenticationError),
     #[error(transparent)]
@@ -55,7 +57,12 @@ impl Server {
 
     pub fn with_root(config: Config, root: PathBuf) -> Result<Self, ServerError> {
         let login = Arc::new(LoginService::new(config.login.clone())?);
-        let world = Arc::new(World::open(config.world.clone())?);
+        let world = Arc::new(World::open_seeded(config.world.clone(), config.game.seed)?);
+        // Reject a damaged store before players can deposit items that won't persist.
+        use crate::world::Dimension;
+        for dim in [Dimension::Overworld, Dimension::Nether, Dimension::End] {
+            crate::container::ChestStore::ensure_available(&world.dim_root(dim))?;
+        }
         let game = GameState::load(&config.world.path, &config.game)?;
         let players = Arc::new(PlayerRegistry::new());
         let players_for_light = players.clone();
@@ -73,8 +80,13 @@ impl Server {
             config.admin.whitelist,
             config.admin.op_permission_level,
         )?;
-        let entities = EntityManager::with_game(players.clone(), world.clone(), game.clone());
-        let block_ticks = BlockTickManager::new(world.clone(), players.clone(), entities.clone());
+        let entities = EntityManager::try_with_game(players.clone(), world.clone(), game.clone())?;
+        let block_ticks = BlockTickManager::with_simulation_distance(
+            world.clone(),
+            players.clone(),
+            entities.clone(),
+            config.play.simulation_distance,
+        );
         block_ticks.redstone().set_game(game.clone());
         block_ticks.set_game(game.clone());
         Ok(Self {
@@ -99,14 +111,30 @@ impl Server {
         }
 
         {
-            let spawn = (self.config.world.spawn_x.floor() as i32 >> 4, self.config.world.spawn_z.floor() as i32 >> 4);
+            let state = self.world.spawn_state();
+            let spawn = (state.x.floor() as i32 >> 4, state.z.floor() as i32 >> 4);
             let radius = self.config.play.view_distance.min(10);
             crate::chunkgen::spawn_pregen(self.world.clone(), crate::world::Dimension::Overworld, spawn, radius);
         }
-        let game_tick = self.game.spawn_tick_task();
-        let entity_tick = self.entities.spawn_tick_task();
-        let block_tick = self.block_ticks.spawn_tick_task();
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let game_tick = self.game.spawn_tick_task_until(shutdown_rx.clone());
+        let entity_tick = self.entities.spawn_tick_task_until(shutdown_rx.clone());
+        let block_tick = self.block_ticks.spawn_tick_task_until(shutdown_rx.clone());
+        let game = self.game.clone();
+        let entities = self.entities.clone();
+        let autosave = crate::schedule::periodic(
+            shutdown_rx.clone(),
+            Duration::from_secs(60),
+            false,
+            move || {
+                let (game, entities) = (game.clone(), entities.clone());
+                async move {
+                    if let Err(error) = save_state(game, entities).await {
+                        warn!(%error, "autosave failed");
+                    }
+                }
+            },
+        );
         let (conn_done_tx, mut conn_done_rx) = mpsc::channel::<()>(1);
 
         let console_ctx = CommandContext {
@@ -189,17 +217,26 @@ impl Server {
         {
             warn!("timed out waiting for active connections to save during shutdown");
         }
-        game_tick.abort();
-        entity_tick.abort();
-        block_tick.abort();
-        if let Err(error) = self.entities.save() {
-            warn!(%error, "could not save entities");
+        // Aborting the async wrappers would leave blocking workers running
+        // concurrently with the final save.
+        for task in [game_tick, entity_tick, block_tick, autosave] {
+            if let Err(error) = task.await {
+                warn!(%error, "background task failed during shutdown");
+            }
         }
-        if let Err(error) = self.game.save() {
-            warn!(%error, "could not save level state");
-        }
-        Ok(())
+        save_state(self.game, self.entities).await
     }
+}
+
+pub(crate) async fn save_state(game: Arc<GameState>, entities: Arc<EntityManager>) -> io::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        // Always attempt both stores, even when one fails.
+        let level = game.save().inspect_err(|error| warn!(%error, "could not save level state"));
+        let mobs = entities.save().inspect_err(|error| warn!(%error, "could not save entities"));
+        level.and(mobs)
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 fn spawn_console_task(ctx: CommandContext) {

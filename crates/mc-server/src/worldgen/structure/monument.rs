@@ -1078,8 +1078,8 @@ pub fn start_biomes_ok(cx: i32, cz: i32, biome_at: &dyn Fn(i32, i32, i32) -> cra
 }
 
 fn start_at(cx: i32, cz: i32) -> Option<Arc<Monument>> {
-    use super::super::memo::Memo;
-    static CACHE: Memo<(i32, i32), Option<Arc<Monument>>> = Memo::new(32);
+    use super::super::memo::SeededMemo;
+    static CACHE: SeededMemo<(i32, i32), Option<Arc<Monument>>> = SeededMemo::new(32);
     CACHE.get_or_init((cx, cz), || {
         if !start_biomes_ok(cx, cz, &terrain::biome_at_block) {
             return None;

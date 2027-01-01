@@ -552,9 +552,10 @@ impl SurfaceSystem {
     }
 }
 
-pub fn system() -> &'static SurfaceSystem {
-    static SYSTEM: std::sync::OnceLock<SurfaceSystem> = std::sync::OnceLock::new();
-    SYSTEM.get_or_init(|| SurfaceSystem::new(crate::terrain::SEED as i64))
+pub fn system() -> std::sync::Arc<SurfaceSystem> {
+    use std::sync::Arc;
+    static SYSTEM: super::memo::SeededMemo<(), Arc<SurfaceSystem>> = super::memo::SeededMemo::new(4);
+    SYSTEM.get_or_init((), || Arc::new(SurfaceSystem::new(super::seed())))
 }
 
 #[cfg(test)]

@@ -7,10 +7,7 @@
 //! sky light; block light is computed from emissive blocks (lava, glowstone,
 //! fire, nether portal, torches).
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
-};
+use std::sync::Arc;
 
 use mc_protocol::{
     chunk::{
@@ -50,7 +47,7 @@ fn generate_blocks(chunk_x: i32, chunk_z: i32) -> ChunkBlocks {
 const CACHE_CAPACITY: usize = 192;
 
 fn chunk_blocks(chunk_x: i32, chunk_z: i32) -> Arc<ChunkBlocks> {
-    static CACHE: crate::worldgen::memo::Memo<(i32, i32), Arc<ChunkBlocks>> = crate::worldgen::memo::Memo::new(CACHE_CAPACITY);
+    static CACHE: crate::worldgen::memo::SeededMemo<(i32, i32), Arc<ChunkBlocks>> = crate::worldgen::memo::SeededMemo::new(CACHE_CAPACITY);
     CACHE.get_or_init((chunk_x, chunk_z), || Arc::new(generate_blocks(chunk_x, chunk_z)))
 }
 
@@ -226,6 +223,8 @@ fn compute_heightmaps_and_block_light(flat: &[u16]) -> (Heightmaps, Vec<Vec<u8>>
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
     use mc_protocol::codec::PacketReader;
 

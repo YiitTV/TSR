@@ -15,6 +15,7 @@ use crate::{
     blocks,
     inventory::ItemStack,
     players::PlayerRegistry,
+    spawn_protection::SpawnProtection,
     world::{Dimension, PlayerState, World, WorldError},
 };
 
@@ -527,6 +528,7 @@ pub async fn use_glass_bottle_in(
     player: &mut PlayerState,
     yaw: f32,
     pitch: f32,
+    protection: SpawnProtection,
 ) -> Result<Option<Vec<usize>>, WorldError> {
     let held = player.inventory.selected_slot();
     if held.is_empty() || held.item_id != crate::brewing::GLASS_BOTTLE {
@@ -539,6 +541,9 @@ pub async fn use_glass_bottle_in(
         return Ok(None);
     }
     let slot = player.inventory.selected_index();
+    if protection.contains(hit) {
+        return Ok(Some(vec![slot]));
+    }
     let water = crate::brewing::potion_stack(crate::brewing::POTION, crate::brewing::id::WATER);
     if player.game_mode == 1 {
         return Ok(Some(player.inventory.insert(water).1));
@@ -604,6 +609,7 @@ pub struct BucketOutcome {
     pub slot: usize,
     /// Set when a water bucket evaporated in the Nether.
     pub evaporated_at: Option<(i32, i32, i32)>,
+    pub denied_at: Option<(i32, i32, i32)>,
 }
 
 /// Right-click with a bucket in the Overworld.
@@ -614,7 +620,9 @@ pub async fn use_bucket(
     yaw: f32,
     pitch: f32,
 ) -> Result<Option<((i32, i32, i32, u32), usize)>, WorldError> {
-    let Some(outcome) = use_bucket_in(world, Dimension::Overworld, player, yaw, pitch).await? else {
+    let Some(outcome) =
+        use_bucket_in(world, Dimension::Overworld, player, yaw, pitch, SpawnProtection::default()).await?
+    else {
         return Ok(None);
     };
     Ok(outcome.changed.map(|c| (c, outcome.slot)))
@@ -628,6 +636,7 @@ pub async fn use_bucket_in(
     player: &mut PlayerState,
     yaw: f32,
     pitch: f32,
+    protection: SpawnProtection,
 ) -> Result<Option<BucketOutcome>, WorldError> {
     let slot = player.inventory.selected_index();
     let held = player.inventory.selected_slot();
@@ -635,6 +644,12 @@ pub async fn use_bucket_in(
         return Ok(None);
     }
     let creative = player.game_mode == 1;
+    let denied_at = |pos| BucketOutcome {
+        changed: None,
+        slot,
+        evaporated_at: None,
+        denied_at: Some(pos),
+    };
     match held.item_id {
         BUCKET => {
             let Some((hit, _)) = raycast(world, dim, player, yaw, pitch, true).await? else {
@@ -646,6 +661,9 @@ pub async fn use_bucket_in(
                 blocks::LAVA => LAVA_BUCKET,
                 _ => return Ok(None),
             };
+            if protection.contains(hit) {
+                return Ok(Some(denied_at(hit)));
+            }
             world.set_block_in(dim, hit.0, hit.1, hit.2, blocks::AIR).await?;
             if !creative {
                 player.inventory.slots[slot] = ItemStack::new(filled, 1);
@@ -654,6 +672,7 @@ pub async fn use_bucket_in(
                 changed: Some((hit.0, hit.1, hit.2, blocks::AIR)),
                 slot,
                 evaporated_at: None,
+                denied_at: None,
             }))
         }
         WATER_BUCKET | LAVA_BUCKET => {
@@ -665,6 +684,9 @@ pub async fn use_bucket_in(
             let target = if blocks::is_replaceable(hit_state) { hit } else { previous };
             if !(dim.min_y()..dim.max_y()).contains(&target.1) {
                 return Ok(None);
+            }
+            if protection.contains(hit) || protection.contains(target) {
+                return Ok(Some(denied_at(target)));
             }
             let current = world.block_state_in(dim, target.0, target.1, target.2).await?;
             if !blocks::is_replaceable(current) {
@@ -679,6 +701,7 @@ pub async fn use_bucket_in(
                     changed: None,
                     slot,
                     evaporated_at: Some(target),
+                    denied_at: None,
                 }));
             }
             let fluid = if held.item_id == WATER_BUCKET { blocks::WATER } else { blocks::LAVA };
@@ -694,6 +717,7 @@ pub async fn use_bucket_in(
                 changed: Some((target.0, target.1, target.2, fluid)),
                 slot,
                 evaporated_at: None,
+                denied_at: None,
             }))
         }
         _ => Ok(None),
@@ -851,7 +875,9 @@ mod tests {
             .await
             .unwrap();
         *state.inventory.selected_slot_mut() = ItemStack::new(WATER_BUCKET, 1);
-        let outcome = use_bucket_in(&world, Dimension::Nether, &mut state, 0.0, 90.0)
+        let outcome = use_bucket_in(
+            &world, Dimension::Nether, &mut state, 0.0, 90.0, SpawnProtection::default(),
+        )
             .await
             .unwrap()
             .unwrap();

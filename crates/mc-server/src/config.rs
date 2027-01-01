@@ -77,9 +77,9 @@ pub struct GameConfig {
     /// Applied at every start unless the stored difficulty is locked.
     pub difficulty: Difficulty,
     pub hardcore: bool,
-    /// World seed (read by terrain generation).
+    /// Seed for a new world. Zero keeps the terrain used by older versions.
     pub seed: i64,
-    /// Radius (blocks) around spawn where non-operators may not build.
+    /// Inclusive square radius around Overworld spawn. Zero or no operators disables it.
     pub spawn_protection: u32,
     /// Whether players can damage each other.
     pub pvp: bool,

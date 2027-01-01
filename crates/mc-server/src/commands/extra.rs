@@ -127,7 +127,7 @@ fn is_air_state(state: u32) -> bool {
 }
 
 fn valid_block_coords_in(dim: crate::world::Dimension, x: i32, y: i32, z: i32) -> bool {
-    x.abs() <= 30_000_000 && z.abs() <= 30_000_000 && (dim.min_y()..dim.max_y()).contains(&y)
+    x.unsigned_abs() <= 30_000_000 && z.unsigned_abs() <= 30_000_000 && (dim.min_y()..dim.max_y()).contains(&y)
 }
 
 fn sender_dim(ctx: &CommandContext, sender: &CommandSender) -> crate::world::Dimension {
@@ -162,6 +162,114 @@ fn parse_block_xyz(
     let z = parser::parse_block_coord(&args[2].value, origin.map(|p| p[2]))
         .map_err(|e| e.to_string())?;
     Ok((x, y, z))
+}
+
+pub fn execute_block_condition(ctx: &CommandContext, sender: &CommandSender, args: &[parser::Token]) -> Result<bool, String> {
+    let dim = sender_dim(ctx, sender);
+    let (x, y, z) = parse_block_xyz(&args[..3], sender_pos(ctx, sender))?;
+    if !valid_block_coords_in(dim, x, y, z) { return Err("That position is out of this world!".into()); }
+    let (_, expected) = parse_block_state(&args[3].value)?;
+    let actual = ctx.world.block_state_sync_in(dim, x, y, z).map_err(|e| e.to_string())?;
+    Ok(actual == expected)
+}
+
+pub fn cmd_data(ctx: &CommandContext, sender: &CommandSender, args: &[parser::Token]) -> CommandOutput {
+    if args.len() != 5 || args[0].value != "get" || args[1].value != "block" {
+        return Err("Usage: /data get block <pos> (sign text only)".into());
+    }
+    let dim = sender_dim(ctx, sender);
+    let (x, y, z) = parse_block_xyz(&args[2..5], sender_pos(ctx, sender))?;
+    if !valid_block_coords_in(dim, x, y, z) { return Err("That position is out of this world!".into()); }
+    let state = ctx.world.block_state_sync_in(dim, x, y, z).map_err(|e| e.to_string())?;
+    if !crate::signs::is_sign_state(state) {
+        return Err("Only sign text is supported by /data get block".into());
+    }
+    let text = ctx.world.signs.get(dim, (x, y, z)).unwrap_or_default();
+    let value = serde_json::json!({ "front": text.front, "back": text.back });
+    Ok(vec![Feedback::ok(format!("Sign text at {x}, {y}, {z}: {value}"))])
+}
+
+/// Copies block states only. Block entities are rejected to avoid losing their data.
+pub fn cmd_clone(ctx: &CommandContext, sender: &CommandSender, args: &[parser::Token]) -> CommandOutput {
+    if !(9..=11).contains(&args.len()) {
+        return Err("Usage: /clone <begin> <end> <destination> [replace|masked] [normal|force]".into());
+    }
+    let mode = args.get(9).map_or("replace", |t| t.value.as_str());
+    let overlap_mode = args.get(10).map_or("normal", |t| t.value.as_str());
+    if !matches!(mode, "replace" | "masked") || !matches!(overlap_mode, "normal" | "force") {
+        return Err("Supported clone modes: replace or masked; normal or force".into());
+    }
+    let dim = sender_dim(ctx, sender);
+    let origin = sender_pos(ctx, sender);
+    let a = parse_block_xyz(&args[0..3], origin)?;
+    let b = parse_block_xyz(&args[3..6], origin)?;
+    let dest = parse_block_xyz(&args[6..9], origin)?;
+    let min = (a.0.min(b.0), a.1.min(b.1), a.2.min(b.2));
+    let max = (a.0.max(b.0), a.1.max(b.1), a.2.max(b.2));
+    if !valid_block_coords_in(dim, min.0, min.1, min.2) || !valid_block_coords_in(dim, max.0, max.1, max.2) || !valid_block_coords_in(dim, dest.0, dest.1, dest.2) {
+        return Err("That position is out of this world!".into());
+    }
+    let size = (i64::from(max.0) - i64::from(min.0) + 1, i64::from(max.1) - i64::from(min.1) + 1, i64::from(max.2) - i64::from(min.2) + 1);
+    if size.0 * size.1 * size.2 > FILL_MAX_BLOCKS {
+        return Err(format!("Too many blocks (maximum {FILL_MAX_BLOCKS})"));
+    }
+    let end = (i64::from(dest.0) + size.0 - 1, i64::from(dest.1) + size.1 - 1, i64::from(dest.2) + size.2 - 1);
+    if end.0 > 30_000_000 || end.2 > 30_000_000 || end.1 >= i64::from(dim.max_y()) {
+        return Err("That position is out of this world!".into());
+    }
+    if overlap_mode == "normal" && i64::from(dest.0) <= i64::from(max.0) && end.0 >= i64::from(min.0)
+        && i64::from(dest.1) <= i64::from(max.1) && end.1 >= i64::from(min.1)
+        && i64::from(dest.2) <= i64::from(max.2) && end.2 >= i64::from(min.2) {
+        return Err("Source and destination overlap; use force".into());
+    }
+    let mut changes = Vec::new();
+    for x in min.0..=max.0 { for y in min.1..=max.1 { for z in min.2..=max.2 {
+        let state = ctx.world.block_state_sync_in(dim, x, y, z).map_err(|e| e.to_string())?;
+        if mode == "masked" && is_air_state(state) { continue; }
+        let (dx, dy, dz) = (dest.0 + (x - min.0), dest.1 + (y - min.1), dest.2 + (z - min.2));
+        let old = ctx.world.block_state_sync_in(dim, dx, dy, dz).map_err(|e| e.to_string())?;
+        if mc_protocol::block_entities::block_entity_type(state).is_some() || mc_protocol::block_entities::block_entity_type(old).is_some() {
+            return Err("Cloning block entities is not supported".into());
+        }
+        if old != state { changes.push((dx, dy, dz, state)); }
+    } } }
+    if changes.is_empty() { return Err("No blocks were changed".into()); }
+    for &(x, y, z, state) in &changes {
+        ctx.world.set_block_sync_in(dim, x, y, z, state).map_err(|e| e.to_string())?;
+        ctx.players.broadcast_block_change_in(dim, x, y, z, state, None);
+    }
+    Ok(vec![Feedback::ok(format!("Cloned {} blocks", changes.len()))])
+}
+
+/// Searches a bounded area, using the world's seed on the blocking worker.
+pub async fn cmd_locate(ctx: &CommandContext, sender: &CommandSender, args: &[parser::Token]) -> CommandOutput {
+    if args.len() != 2 || args[0].value != "structure" {
+        return Err("Usage: /locate structure <structure> (Overworld, within 8 chunks)".into());
+    }
+    if sender_dim(ctx, sender) != crate::world::Dimension::Overworld {
+        return Err("Structure search currently supports the Overworld only".into());
+    }
+    let name = args[1].value.strip_prefix("minecraft:").unwrap_or(&args[1].value).to_owned();
+    if !crate::worldgen::structure::data::data().structures.contains_key(&name) {
+        return Err(format!("Unknown structure '{name}'"));
+    }
+    let pos = sender_pos(ctx, sender).unwrap_or([0.0, 0.0, 0.0]);
+    let (x, z) = (pos[0].floor() as i32, pos[2].floor() as i32);
+    let world = ctx.world.clone();
+    let found = tokio::task::spawn_blocking(move || world.with_generation_seed(|| {
+        crate::worldgen::structure::starts_near(x.div_euclid(16), z.div_euclid(16), 8)
+            .iter().filter(|start| start.structure == name)
+            .map(|start| (start.chunk.0 * 16 + 8, start.chunk.1 * 16 + 8))
+            .min_by_key(|&(sx, sz)| {
+                let dx = i64::from(sx) - i64::from(x);
+                let dz = i64::from(sz) - i64::from(z);
+                dx * dx + dz * dz
+            })
+    })).await.map_err(|e| e.to_string())?;
+    match found {
+        Some((sx, sz)) => Ok(vec![Feedback::ok(format!("Nearest matching structure start within 8 chunks: {sx}, ~, {sz}"))]),
+        None => Err("No matching structure found within 8 chunks".into()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -254,7 +362,7 @@ enum FillMode {
     Outline,
 }
 
-pub fn cmd_fill(
+pub async fn cmd_fill(
     ctx: &CommandContext,
     sender: &CommandSender,
     args: &[parser::Token],
@@ -326,58 +434,53 @@ pub fn cmd_fill(
         ));
     }
 
-    let mut changes: Vec<(i32, i32, i32, u32)> = Vec::new();
-    for x in min_x..=max_x {
-        for y in min_y..=max_y {
-            for z in min_z..=max_z {
-                let is_shell = x == min_x
-                    || x == max_x
-                    || y == min_y
-                    || y == max_y
-                    || z == min_z
-                    || z == max_z;
-                let old_state = ctx
-                    .world
-                    .block_state_sync_in(dim, x, y, z)
-                    .map_err(|e| e.to_string())?;
-                let target_state = match mode {
-                    FillMode::Replace(None) => Some(new_state),
-                    FillMode::Replace(Some(filter_def)) => {
-                        let matches = blocks::by_state(old_state)
-                            .is_some_and(|b| b.name == filter_def.name);
-                        matches.then_some(new_state)
-                    }
-                    FillMode::Keep => is_air_state(old_state).then_some(new_state),
-                    FillMode::Destroy => {
-                        if !is_air_state(old_state) {
-                            drop_destroyed_block(ctx, dim, x, y, z, old_state);
-                        }
-                        Some(new_state)
-                    }
-                    FillMode::Hollow => Some(if is_shell { new_state } else { blocks::AIR }),
-                    FillMode::Outline => is_shell.then_some(new_state),
+    let ctx = ctx.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut count = 0;
+        for cx in min_x.div_euclid(16)..=max_x.div_euclid(16) {
+            for cz in min_z.div_euclid(16)..=max_z.div_euclid(16) {
+                let mut positions = Vec::new();
+                let shell = |(x, y, z)| {
+                    x == min_x || x == max_x || y == min_y || y == max_y || z == min_z || z == max_z
                 };
-
-                if let Some(state) = target_state {
-                    if old_state != state {
-                        ctx.world
-                            .set_block_sync_in(dim, x, y, z, state)
-                            .map_err(|e| e.to_string())?;
-                        changes.push((x, y, z, state));
+                for x in min_x.max(cx * 16)..=max_x.min(cx * 16 + 15) {
+                    for y in min_y..=max_y {
+                        for z in min_z.max(cz * 16)..=max_z.min(cz * 16 + 15) {
+                            if !matches!(mode, FillMode::Outline) || shell((x, y, z)) {
+                                positions.push((x, y, z));
+                            }
+                        }
                     }
                 }
+                if positions.is_empty() {
+                    continue;
+                }
+                let edits = ctx.world.edit_chunk(dim, (cx, cz), &positions, |pos, old| match mode {
+                    FillMode::Replace(Some(filter)) => blocks::by_state(old)
+                        .is_some_and(|b| b.name == filter.name)
+                        .then_some(new_state),
+                    FillMode::Keep => is_air_state(old).then_some(new_state),
+                    FillMode::Hollow if !shell(pos) => Some(blocks::AIR),
+                    _ => Some(new_state),
+                }).map_err(|error| format!("Fill stopped after {count} block(s): {error}"))?;
+                let mut changes = Vec::with_capacity(edits.len());
+                for (x, y, z, old, new) in edits {
+                    if matches!(mode, FillMode::Destroy) && !is_air_state(old) {
+                        drop_destroyed_block(&ctx, dim, x, y, z, old);
+                    }
+                    changes.push((x, y, z, new));
+                }
+                count += changes.len();
+                ctx.players.broadcast_block_changes_in(dim, &changes, None);
             }
         }
-    }
-
-    if changes.is_empty() {
-        return Err("No blocks were filled".into());
-    }
-    ctx.players.broadcast_block_changes_in(dim, &changes, None);
-    Ok(vec![Feedback::ok(format!(
-        "Successfully filled {} block(s)",
-        changes.len()
-    ))])
+        if count == 0 {
+            return Err("No blocks were filled".into());
+        }
+        Ok(vec![Feedback::ok(format!("Successfully filled {count} block(s)"))])
+    })
+    .await
+    .map_err(|error| format!("Fill task failed: {error}"))?
 }
 
 // ---------------------------------------------------------------------------
@@ -670,7 +773,6 @@ pub fn cmd_setworldspawn(
     if !matches!(args.len(), 0 | 3 | 4) {
         return Err("Usage: /setworldspawn [x y z] [angle]".into());
     }
-    let dim = sender_dim(ctx, sender);
     let origin = sender_pos(ctx, sender);
     let (x, y, z) = if args.len() >= 3 {
         parse_block_xyz(&args[0..3], origin)?
@@ -683,16 +785,15 @@ pub fn cmd_setworldspawn(
     } else {
         return Err("Console must specify coordinates: /setworldspawn <x> <y> <z> [angle]".into());
     };
-    if !valid_block_coords_in(dim, x, y, z) {
-        return Err("That position is out of this world!".into());
-    }
     let angle = match args.get(3) {
         Some(tok) => parser::parse_angle(&tok.value, sender_yaw(ctx, sender))
             .map_err(|e| e.to_string())?,
         None => 0.0,
     };
 
-    ctx.world.set_world_spawn(x, y, z, angle);
+    ctx.world
+        .set_world_spawn(x, y, z, angle)
+        .map_err(|error| format!("Could not set world spawn: {error}"))?;
     ctx.players.broadcast(
         Packet::new(
             play::SERVER_SPAWN_POSITION_ID,

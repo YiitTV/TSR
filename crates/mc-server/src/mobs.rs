@@ -101,8 +101,31 @@ const HOSTILE_SPAWN_INTERVAL: u64 = 20;
 // Mob kind definitions
 // ---------------------------------------------------------------------------
 
+/// Pattern matching every animal kind owned by `animals` (wave 9 B).
+macro_rules! animal_kinds {
+    () => {
+        MobKind::Rabbit
+            | MobKind::Wolf
+            | MobKind::Cat
+            | MobKind::Ocelot
+            | MobKind::Parrot
+            | MobKind::Fox
+            | MobKind::Horse
+            | MobKind::Donkey
+            | MobKind::Mule
+            | MobKind::Llama
+            | MobKind::TraderLlama
+            | MobKind::SkeletonHorse
+            | MobKind::ZombieHorse
+            | MobKind::Camel
+            | MobKind::Strider
+    };
+}
+pub(crate) use animal_kinds;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum MobKind {
+    Cod,
     Cow,
     Pig,
     Sheep,
@@ -130,10 +153,27 @@ pub enum MobKind {
     Witch,
     Vindicator,
     Evoker,
+    // Shared animals (see `animals`).
+    Rabbit,
+    Wolf,
+    Cat,
+    Ocelot,
+    Parrot,
+    Fox,
+    Horse,
+    Donkey,
+    Mule,
+    Llama,
+    TraderLlama,
+    SkeletonHorse,
+    ZombieHorse,
+    Camel,
+    Strider,
 }
 
 impl MobKind {
     pub const ALL: &'static [MobKind] = &[
+        MobKind::Cod,
         MobKind::Cow,
         MobKind::Pig,
         MobKind::Sheep,
@@ -157,6 +197,21 @@ impl MobKind {
         MobKind::Witch,
         MobKind::Vindicator,
         MobKind::Evoker,
+        MobKind::Rabbit,
+        MobKind::Wolf,
+        MobKind::Cat,
+        MobKind::Ocelot,
+        MobKind::Parrot,
+        MobKind::Fox,
+        MobKind::Horse,
+        MobKind::Donkey,
+        MobKind::Mule,
+        MobKind::Llama,
+        MobKind::TraderLlama,
+        MobKind::SkeletonHorse,
+        MobKind::ZombieHorse,
+        MobKind::Camel,
+        MobKind::Strider,
     ];
 
     pub const PASSIVE: &'static [MobKind] = &[
@@ -178,6 +233,7 @@ impl MobKind {
         let trimmed = raw.trim().to_ascii_lowercase();
         let name = trimmed.strip_prefix("minecraft:").unwrap_or(&trimmed);
         match name {
+            "cod" => Some(Self::Cod),
             "cow" => Some(Self::Cow),
             "pig" => Some(Self::Pig),
             "sheep" => Some(Self::Sheep),
@@ -201,12 +257,28 @@ impl MobKind {
             "witch" => Some(Self::Witch),
             "vindicator" => Some(Self::Vindicator),
             "evoker" => Some(Self::Evoker),
+            "rabbit" => Some(Self::Rabbit),
+            "wolf" => Some(Self::Wolf),
+            "cat" => Some(Self::Cat),
+            "ocelot" => Some(Self::Ocelot),
+            "parrot" => Some(Self::Parrot),
+            "fox" => Some(Self::Fox),
+            "horse" => Some(Self::Horse),
+            "donkey" => Some(Self::Donkey),
+            "mule" => Some(Self::Mule),
+            "llama" => Some(Self::Llama),
+            "trader_llama" => Some(Self::TraderLlama),
+            "skeleton_horse" => Some(Self::SkeletonHorse),
+            "zombie_horse" => Some(Self::ZombieHorse),
+            "camel" => Some(Self::Camel),
+            "strider" => Some(Self::Strider),
             _ => None,
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Cod => "cod",
             Self::Cow => "cow",
             Self::Pig => "pig",
             Self::Sheep => "sheep",
@@ -230,11 +302,13 @@ impl MobKind {
             Self::Witch => "witch",
             Self::Vindicator => "vindicator",
             Self::Evoker => "evoker",
+            k @ animal_kinds!() => crate::animals::name(k),
         }
     }
 
     pub fn display_name(self) -> &'static str {
         match self {
+            Self::Cod => "Cod",
             Self::Cow => "Cow",
             Self::Pig => "Pig",
             Self::Sheep => "Sheep",
@@ -258,11 +332,13 @@ impl MobKind {
             Self::Witch => "Witch",
             Self::Vindicator => "Vindicator",
             Self::Evoker => "Evoker",
+            k @ animal_kinds!() => crate::animals::display_name(k),
         }
     }
 
     pub fn type_id(self) -> i32 {
         match self {
+            Self::Cod => crate::aqua_mobs::AquaKind::Cod.type_id(),
             Self::Cow => ENTITY_TYPE_COW,
             Self::Pig => ENTITY_TYPE_PIG,
             Self::Sheep => ENTITY_TYPE_SHEEP,
@@ -286,12 +362,14 @@ impl MobKind {
             Self::Witch => crate::illager_mobs::ENTITY_TYPE_WITCH,
             Self::Vindicator => crate::illager_mobs::ENTITY_TYPE_VINDICATOR,
             Self::Evoker => crate::illager_mobs::ENTITY_TYPE_EVOKER,
+            k @ animal_kinds!() => crate::animals::type_id(k),
         }
     }
 
     /// Hitbox width from 1.21.11 `entities.json`.
     pub fn width(self) -> f64 {
         match self {
+            Self::Cod => crate::aqua_mobs::AquaKind::Cod.size().0,
             Self::Witch | Self::Vindicator | Self::Evoker => 0.6,
             Self::Chicken => 0.4,
             Self::Cow | Self::Pig | Self::Sheep => 0.9,
@@ -309,12 +387,14 @@ impl MobKind {
             Self::Silverfish => 0.4,
             Self::Guardian => 0.85,
             Self::ElderGuardian => 1.9975,
+            k @ animal_kinds!() => crate::animals::width(k),
         }
     }
 
     /// Hitbox height from 1.21.11 `entities.json`.
     pub fn height(self) -> f64 {
         match self {
+            Self::Cod => crate::aqua_mobs::AquaKind::Cod.size().1,
             Self::Witch | Self::Vindicator | Self::Evoker => 1.95,
             Self::Chicken => 0.7,
             Self::Cow => 1.4,
@@ -335,6 +415,7 @@ impl MobKind {
             Self::Silverfish => 0.3,
             Self::Guardian => 0.85,
             Self::ElderGuardian => 1.9975,
+            k @ animal_kinds!() => crate::animals::height(k),
         }
     }
 
@@ -344,6 +425,7 @@ impl MobKind {
 
     pub fn max_health(self) -> f32 {
         match self {
+            Self::Cod => crate::aqua_mobs::AquaKind::Cod.max_health(),
             Self::Witch => 26.0,
             Self::Vindicator => 24.0,
             Self::Evoker => 24.0,
@@ -363,6 +445,7 @@ impl MobKind {
             Self::Silverfish => 8.0,
             Self::Guardian => 30.0,
             Self::ElderGuardian => 80.0,
+            k @ animal_kinds!() => crate::animals::max_health(k),
         }
     }
 
@@ -401,6 +484,7 @@ impl MobKind {
     /// Walk speed in blocks per tick.
     pub fn walk_speed(self) -> f64 {
         match self {
+            Self::Cod => 0.08,
             Self::Witch => 0.125,
             Self::Vindicator => 0.175,
             Self::Evoker => 0.15,
@@ -420,6 +504,7 @@ impl MobKind {
             Self::Silverfish => 0.125,
             Self::Guardian => 0.1,
             Self::ElderGuardian => 0.08,
+            k @ animal_kinds!() => crate::animals::walk_speed(k),
         }
     }
 
@@ -504,6 +589,8 @@ pub struct MobState {
     pub fire: crate::fire::FireTicks,
     /// Guardian beam / elder curse state.
     pub sea: crate::sea_mobs::SeaMobState,
+    /// Shared animal state (age, love, variants, taming, leads; see `animals`).
+    pub animal: Option<Box<crate::animals::AnimalState>>,
 }
 
 impl MobState {
@@ -526,6 +613,8 @@ impl MobState {
                 .then(|| Box::new(crate::trading::VillagerData::random(&mut rand::thread_rng()))),
             fire: Default::default(),
             sea: Default::default(),
+            animal: crate::animals::is_animal(kind)
+                .then(|| Box::new(crate::animals::AnimalState::new(kind, &mut rand::thread_rng()))),
         }
     }
 
@@ -534,6 +623,15 @@ impl MobState {
         if self.kind == MobKind::Enderman && self.end.angry_at.is_none() && rng.gen_ratio(9, 10) {
             // Hurt by something other than a provoking player: blink away.
             self.end.teleport = Some(crate::end_mobs::TeleportRequest::Random);
+        }
+        if let Some(animal) = self.animal.as_mut() {
+            // Hurt wolves turn on whoever is nearby; tamed animals do not panic.
+            if self.kind == MobKind::Wolf && !animal.tamed {
+                animal.anger = crate::animals::WOLF_ANGER_TICKS;
+            }
+            if animal.tamed && matches!(self.kind, MobKind::Wolf | MobKind::Cat) {
+                return;
+            }
         }
         if self.kind.is_passive() {
             self.panic_ticks = PANIC_DURATION_TICKS;
@@ -561,12 +659,9 @@ pub fn encode_mob_spawn_metadata(id: i32, mob: &MobState, health: f32) -> Vec<u8
     writer.put_u8(META_LIVING_HEALTH);
     writer.put_varint(SERIALIZER_FLOAT);
     writer.put_f32(health);
-    if mob.kind == MobKind::Sheep {
-        // Index 17: Sheep wool color + sheared bit (byte, serializer 0)
-        writer.put_u8(META_SHEEP_WOOL);
-        writer.put_varint(SERIALIZER_BYTE);
-        writer.put_i8((mob.wool_color & 0x0f) as i8);
-    } else if mob.kind == MobKind::Creeper && mob.swelling {
+    // Ageable baby flag, sheep wool, variants, taming flags (see `animals`).
+    crate::animals::put_spawn_metadata(&mut writer, mob);
+    if mob.kind == MobKind::Creeper && mob.swelling {
         // Index 16: Creeper swell_dir (varint, serializer 1)
         writer.put_u8(META_CREEPER_SWELL_DIR);
         writer.put_varint(SERIALIZER_INT);
@@ -618,6 +713,9 @@ pub fn roll_loot(kind: MobKind, rng: &mut impl Rng) -> Vec<ItemStack> {
     if crate::illager_mobs::is_illager_kind(kind) {
         return crate::illager_mobs::roll_loot(kind, rng);
     }
+    if crate::animals::is_new_kind(kind) {
+        return crate::animals::roll_loot(kind, rng);
+    }
     let mut out = Vec::new();
     let mut push = |item_id: u32, min: u8, max: u8| {
         let count = if min == max {
@@ -630,6 +728,9 @@ pub fn roll_loot(kind: MobKind, rng: &mut impl Rng) -> Vec<ItemStack> {
         }
     };
     match kind {
+        MobKind::Cod => {
+            push(crate::farming::item_id("cod"), 1, 1);
+        }
         MobKind::Cow => {
             push(ITEM_BEEF, 1, 3);
             push(ITEM_LEATHER, 0, 2);
@@ -810,6 +911,12 @@ pub fn step_mob_ai_with_world(
         rng,
     ) {
         return outcome;
+    }
+
+    if mob.animal.is_some() && mob.panic_ticks == 0 {
+        if let Some(outcome) = crate::animals::step_animal_ai(mob, pos, current_yaw) {
+            return outcome;
+        }
     }
 
     if mob.kind.is_hostile() {
@@ -1367,6 +1474,66 @@ fn is_leaves_state(state: u32) -> bool {
     blocks::by_state(state).is_some_and(|b| b.name.ends_with("_leaves"))
 }
 
+/// Plan water-ambient spawns using the biome table, the active view area and
+/// water at both the fish's position and the block above it.
+pub fn plan_cod_spawns(
+    tick: u64,
+    players: &[PlayerSnapshot],
+    world: &World,
+    current: usize,
+    rng: &mut impl Rng,
+) -> Vec<[f64; 3]> {
+    use crate::aqua_mobs::{self, AquaKind, SpawnCategory};
+    if tick % 20 != 0 {
+        return Vec::new();
+    }
+    let active: Vec<_> = players.iter().filter(|p| matches!(p.game_mode, 0 | 2)).collect();
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let chunks = crate::random_ticks::tick_chunks(active.iter().map(|p| (p.chunk_pos(), p.view_distance)), 8);
+    let cap = SpawnCategory::WaterAmbient.cap(chunks.len());
+    if current >= cap {
+        return Vec::new();
+    }
+    let anchor = active[rng.gen_range(0..active.len())];
+    let angle = rng.gen_range(0.0..std::f64::consts::TAU);
+    let distance = rng.gen_range(24.0..=32.0);
+    let x = (anchor.x + angle.cos() * distance).floor() as i32;
+    let z = (anchor.z + angle.sin() * distance).floor() as i32;
+    if !chunks.contains(&(x.div_euclid(16), z.div_euclid(16))) || active.iter().any(|p| {
+        (p.x - (f64::from(x) + 0.5)).hypot(p.z - (f64::from(z) + 0.5)) < 24.0
+    }) {
+        return Vec::new();
+    }
+    let entries = aqua_mobs::spawn_entries(terrain::biome_at(x, z).name(), SpawnCategory::WaterAmbient);
+    let Some((AquaKind::Cod, group)) = aqua_mobs::pick_spawn(&entries, rng) else { return Vec::new() };
+    let y = rng.gen_range(50..=62);
+    let water = |x: i32, y: i32, z: i32| {
+        world.with_cached_chunk(Dimension::Overworld, (x.div_euclid(16), z.div_euclid(16)), |cache| {
+            cache.cell((x, y, z)).is_some_and(|cell| blocks::is_water_state(cell.0))
+        }).unwrap_or(false)
+    };
+    if !water(x, y, z) || !water(x, y + 1, z) {
+        return Vec::new();
+    }
+    // Each fish occupies its own cell; do not put an entire school at one point.
+    let mut out = Vec::new();
+    for dx in 0..i32::from(group) {
+        if out.len() >= cap - current { break; }
+        let px = x + dx;
+        if chunks.contains(&(px.div_euclid(16), z.div_euclid(16)))
+            && active.iter().all(|p| (p.x - (f64::from(px) + 0.5)).hypot(p.z - (f64::from(z) + 0.5)) >= 24.0)
+            && water(px, y, z)
+            && water(px, y + 1, z)
+            && terrain::biome_at(px, z).name() == terrain::biome_at(x, z).name()
+        {
+            out.push([f64::from(px) + 0.5, f64::from(y), f64::from(z) + 0.5]);
+        }
+    }
+    out
+}
+
 /// Plans natural passive and hostile mob spawns for this tick.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_natural_spawns(
@@ -1394,15 +1561,22 @@ pub fn plan_natural_spawns(
         let dist = rng.gen_range(PASSIVE_MIN_SPAWN_DIST..=PASSIVE_MAX_SPAWN_DIST);
         let cx = (anchor.x + angle.cos() * dist).floor() as i32;
         let cz = (anchor.z + angle.sin() * dist).floor() as i32;
-        let kind = MobKind::PASSIVE[rng.gen_range(0..MobKind::PASSIVE.len())];
-        let group_size = rng.gen_range(2..=4).min(remaining);
+        // Data-driven: weighted pick from the biome's `spawners.creature` list.
+        let spawn_biome = terrain::biome_at(cx, cz);
+        let (kind, group_size) = match crate::animals::pick_creature(spawn_biome.name(), rng) {
+            Some((kind, group)) => (kind, usize::from(group).min(remaining)),
+            None => (MobKind::Cow, 0),
+        };
         for _ in 0..group_size {
             let x = cx + rng.gen_range(-3..=3);
             let z = cz + rng.gen_range(-3..=3);
             let Some(surface_y) = find_surface_y(world, x, z) else {
                 continue;
             };
-            if world.block_state_sync(x, surface_y, z).ok() != Some(blocks::GRASS_BLOCK) {
+            let ground = world.block_state_sync(x, surface_y, z).ok();
+            let rabbit_ground = kind == MobKind::Rabbit
+                && matches!(ground, Some(blocks::SAND | blocks::SNOW_BLOCK));
+            if ground != Some(blocks::GRASS_BLOCK) && !rabbit_ground {
                 continue;
             }
             // Biome rules: none in deserts/oceans/rivers, more on plains and forests.
@@ -1461,13 +1635,20 @@ pub fn plan_natural_spawns(
                 if is_fluid_state(ground) || is_leaves_state(ground) {
                     continue;
                 }
-                let kind = if rng.gen_ratio(1, 25) {
-                    MobKind::Enderman
-                } else {
-                    MobKind::HOSTILE[rng.gen_range(0..MobKind::HOSTILE.len())]
+                // Use the biome's weighted monster table. Unsupported kinds are skipped
+                // rather than silently replaced with a different species.
+                let Some((name, _)) = crate::hostile_mobs::pick_monster(terrain::biome_at(x, z).name(), rng) else {
+                    continue;
+                };
+                let Some(kind) = MobKind::parse(name).filter(|kind| kind.is_hostile()) else {
+                    continue;
                 };
                 let foot_y = surface_y + 1;
                 if !is_clear_for_mob(world, x, foot_y, z, kind.height()) {
+                    continue;
+                }
+                // Overworld monsters require block light level zero, including at night.
+                if world.block_light_sync(x, foot_y, z) != 0 {
                     continue;
                 }
                 spawns.push((kind, [pos_xz[0], f64::from(foot_y), pos_xz[1]]));
@@ -1514,6 +1695,9 @@ mod tests {
 
     #[test]
     fn mob_kind_ids_health_and_parsing() {
+        assert_eq!(MobKind::parse("minecraft:cod"), Some(MobKind::Cod));
+        assert_eq!(MobKind::Cod.type_id(), 27);
+        assert_eq!(MobKind::Cod.max_health(), 3.0);
         assert_eq!(MobKind::Cow.type_id(), 30);
         assert_eq!(MobKind::Pig.type_id(), 100);
         assert_eq!(MobKind::Sheep.type_id(), 111);
@@ -1536,6 +1720,44 @@ mod tests {
         assert_eq!(MobKind::parse("minecraft:ZOMBIE"), Some(MobKind::Zombie));
         assert_eq!(MobKind::parse("minecraft:creeper"), Some(MobKind::Creeper));
         assert_eq!(MobKind::parse("ender_dragon"), None);
+    }
+
+    #[test]
+    fn cod_natural_spawns_obey_biome_water_and_cap() {
+        let world = World::open(WorldConfig {
+            path: std::env::temp_dir().join(format!("tsr-cod-spawn-{}", rand::random::<u64>())),
+            ..WorldConfig::default()
+        }).unwrap();
+        let ocean = world.with_generation_seed(|| {
+            (-16..=16).flat_map(|x| (-16..=16).map(move |z| (x * 128, z * 128)))
+                .find(|&(x, z)| {
+                    crate::aqua_mobs::spawn_entries(terrain::biome_at(x, z).name(), crate::aqua_mobs::SpawnCategory::WaterAmbient)
+                        .iter().any(|e| e.kind == crate::aqua_mobs::AquaKind::Cod)
+                        && terrain::column(x, z).height < 50
+                }).expect("a deep cod biome")
+        });
+        let players = vec![make_player(1, 0, [f64::from(ocean.0), 64.0, f64::from(ocean.1)])];
+        let (cx, cz) = (ocean.0.div_euclid(16), ocean.1.div_euclid(16));
+        for x in cx - 2..=cx + 2 {
+            for z in cz - 2..=cz + 2 {
+                world.chunk_packet_sync_in(Dimension::Overworld, x, z).unwrap();
+            }
+        }
+        let mut rng = StdRng::seed_from_u64(712);
+        let spawns = world.with_generation_seed(|| {
+            (0..1000).find_map(|n| {
+                let fish = plan_cod_spawns(n * 20, &players, &world, 0, &mut rng);
+                (!fish.is_empty()).then_some(fish)
+            }).expect("cod should spawn in a deep ocean")
+        });
+        for pos in spawns {
+            let (x, y, z) = (pos[0] as i32, pos[1] as i32, pos[2] as i32);
+            assert!(world.block_state_sync(x, y, z).is_ok_and(blocks::is_water_state));
+            assert!(crate::aqua_mobs::spawn_entries(terrain::biome_at(x, z).name(), crate::aqua_mobs::SpawnCategory::WaterAmbient)
+                .iter().any(|e| e.kind == crate::aqua_mobs::AquaKind::Cod));
+        }
+        assert!(plan_cod_spawns(20, &players, &world, usize::MAX, &mut rng).is_empty());
+        let _ = std::fs::remove_dir_all(world.root());
     }
 
     #[test]
@@ -1708,6 +1930,10 @@ mod tests {
         assert!(!hostile_spawns.is_empty());
         for (kind, pos) in hostile_spawns {
             assert!(kind.is_hostile());
+            let (x, y, z) = (pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
+            let biome = terrain::biome_at(x, z);
+            assert!(crate::hostile_mobs::monster_spawn_list(biome.name()).iter().any(|entry| entry.0 == kind.name()));
+            assert_eq!(world.block_light_sync(x, y, z), 0);
             let d = (pos[0] - 0.5).hypot(pos[2] - 0.5);
             assert!(d >= HOSTILE_MIN_SPAWN_DIST - 1.0 && d <= HOSTILE_MAX_SPAWN_DIST + 2.0, "dist = {d}");
         }
@@ -1782,7 +2008,8 @@ mod tests {
         let bytes = encode_mob_spawn_metadata(5, &sheep, 8.0);
         let mut expected = vec![5, META_LIVING_HEALTH, SERIALIZER_FLOAT as u8];
         expected.extend_from_slice(&8.0_f32.to_be_bytes());
-        expected.extend_from_slice(&[META_SHEEP_WOOL, SERIALIZER_BYTE as u8, 0, 0xff]);
+        // AgeableMob baby flag (16, boolean=false) precedes the wool byte.
+        expected.extend_from_slice(&[16, 8, 0, META_SHEEP_WOOL, SERIALIZER_BYTE as u8, 0, 0xff]);
         assert_eq!(bytes, expected);
 
         let swell = encode_creeper_swell_metadata(7, true);

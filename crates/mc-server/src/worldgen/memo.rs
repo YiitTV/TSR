@@ -86,6 +86,23 @@ impl<K: Hash + Eq + Clone, V: Clone> Memo<K, V> {
     }
 }
 
+/// Shared memo for results that depend on the active world's generation seed.
+pub(crate) struct SeededMemo<K, V>(Memo<(i64, K), V>);
+
+impl<K: Hash + Eq + Clone, V: Clone> SeededMemo<K, V> {
+    pub const fn new(capacity: usize) -> Self {
+        Self(Memo::new(capacity))
+    }
+
+    pub fn get_or_init(&self, key: K, f: impl FnOnce() -> V) -> V {
+        self.0.get_or_init((super::seed(), key), f)
+    }
+
+    pub fn peek(&self, key: &K) -> Option<V> {
+        self.0.peek(&(super::seed(), key.clone()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

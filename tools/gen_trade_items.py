@@ -10,7 +10,10 @@ NAMES = """emerald wheat potato carrot beetroot bread pumpkin pumpkin_pie apple 
 iron_helmet iron_chestplate iron_leggings iron_boots iron_ingot bell chainmail_boots chainmail_leggings iron_axe
 iron_sword stone_axe stone_shovel stone_pickaxe stone_hoe chicken porkchop rabbit rabbit_stew cooked_porkchop
 cooked_chicken rotten_flesh redstone gold_ingot lapis_lazuli stick arrow gravel flint bow map glass_pane
-enchanted_book""".split()
+enchanted_book melon cake golden_carrot ink_sac clock name_tag lava_bucket shield diamond diamond_chestplate
+diamond_helmet diamond_boots diamond_axe diamond_sword diamond_pickaxe diamond_hoe mutton cooked_rabbit
+dried_kelp_block cooked_mutton sweet_berries rabbit_foot glowstone ender_pearl experience_bottle string
+crossbow feather tipped_arrow compass item_frame globe_banner_pattern""".split()
 
 
 def main():
